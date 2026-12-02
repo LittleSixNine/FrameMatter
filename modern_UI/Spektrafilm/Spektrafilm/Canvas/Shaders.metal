@@ -67,6 +67,7 @@ struct CanvasUniforms {           // must match Renderer.swift
     uint compare;                 // 0 off, 1 split, 2 before-only
     float compareSplit;           // split position, 0…1 across the *output*
     float2 pivot;                 // crop tool's edit-space pivot, source-normalised
+    float4 paperPhotoRect;
 };
 
 //  Output uv → source uv. A transliteration of
@@ -495,6 +496,7 @@ vertex QuadOut canvasVertex(uint vid [[vertex_id]]) {
 fragment float4 canvasFragment(QuadOut in [[stage_in]],
                                texture2d<float> image [[texture(0)]],
                                texture2d<float> before [[texture(1)]],
+                               texture2d<float> paper [[texture(2)]],
                                constant CanvasUniforms &u [[buffer(0)]])
 {
     // Below 100 % the image is minified: linear. At or above 100 % every
@@ -526,7 +528,11 @@ fragment float4 canvasFragment(QuadOut in [[stage_in]],
         if (ouv.x < 0.0 || ouv.y < 0.0 || ouv.x > 1.0 || ouv.y > 1.0) {
             return float4(ground, 1);
         }
-        suv = geometryMap(ouv, u.geometry);
+        float2 photo = ouv;
+        if (u.paperPhotoRect.z > 0.0f) {
+            photo = saturate((ouv - u.paperPhotoRect.xy) / u.paperPhotoRect.zw);
+        }
+        suv = geometryMap(photo, u.geometry);
         if (suv.x < 0.0 || suv.y < 0.0 || suv.x > 1.0 || suv.y > 1.0) {
             return float4(ground, 1);
         }
@@ -553,6 +559,10 @@ fragment float4 canvasFragment(QuadOut in [[stage_in]],
     }
     if (u.editingCrop != 0 && u.geometry.active != 0 && !insideCrop(suv, u.geometry)) {
         c = mix(c, ground, 0.6);
+    }
+    if (u.paperPhotoRect.z > 0.0f) {
+        float4 ink = paper.sample(lin, ouv);
+        c = ink.rgb + c * (1.0f - ink.a);
     }
     return float4(c, 1);
 }

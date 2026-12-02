@@ -263,6 +263,7 @@ struct ExportPage: View {
         /// have — the proof is the file's pixels now, so anything that changes
         /// how many there are changes the proof. (It is a size, unlike the
         /// next field, and it comes from the recipe rather than the window.)
+        var paperBorder: PaperBorder?
         var outputSize: OutputSize
         /// Whether the centre has a pane to draw in — **not a render input but
         /// a cost input**, and the one thing here that does not change the
@@ -277,6 +278,7 @@ struct ExportPage: View {
         ProofKey(frame: session.selection,
                  space: recipe.wrappedValue.colorSpace,
                  takesColour: recipe.wrappedValue.format.takesColorSpace,
+                 paperBorder: session.paperBorder,
                  outputSize: recipe.wrappedValue.outputSize,
                  hasPane: paneSize.width > 1)
     }

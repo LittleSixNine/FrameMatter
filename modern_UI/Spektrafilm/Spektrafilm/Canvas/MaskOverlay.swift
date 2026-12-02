@@ -30,7 +30,7 @@ struct MaskOverlay: View {
 
     var body: some View {
         GeometryReader { _ in
-            let v = session.viewportSnapshot
+            let v = session.renderer.pictureViewport(session.viewportSnapshot)
             let size = session.sourceImageSize
             if size.width > 1, v.image.width > 1, let mask = session.selectedMask, mask.enabled {
                 ZStack {

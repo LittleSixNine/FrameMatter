@@ -628,6 +628,19 @@ They share preview/export and per-photo persistence; DI excludes them. Source-ca
 mapping means later geometry crops the appearance too. See API-SPEC §20 for
 orientation, resource checks and local-only provenance.
 
+**Paper Border / 相纸边框** is a per-photo output effect after the grade and crop.
+INS W, INS 2, INS 70 and 120 SG use upright paper with a centred, aspect-filled
+opening. The page keeps the cropped image’s long edge and respects the export
+recipe’s size. The canvas and ordinary export draw the same Metal fragment in
+the print working space. The crop tool and Original show the underlying photo.
+The optional sidecar field `paperBorder` is absent when off. Cineon DI masters
+use the dedicated negative export route.
+
+The local artwork under `Resources/PaperBorders` comes from the archived
+NOMO CAM 1.8.8 camera packages 1, 3, 46 and 16. The SG copy uses adjacent
+paper grain to replace the lower-right lettering while retaining the original
+alpha. FrameMatter has no recorded redistribution grant for these four images.
+
 ### 7.12 The half-frame pair
 
 - **A pair is a file**, `.spektrapair` JSON under `Sidecars/Pairs`, and its URL

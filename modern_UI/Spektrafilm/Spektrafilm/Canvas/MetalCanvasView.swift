@@ -302,7 +302,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
             scheduleDraw()
             return
         }
-        if host.pickerActive, let n = renderer.viewport.normalised(atView: p) {
+        if host.pickerActive, let n = renderer.photoPoint(atView: p, in: renderer.viewport) {
             host.picked(normalised: n)
             return
         }
@@ -369,7 +369,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
     /// The image-normalised point under a view point, without the 0…1 guard:
     /// a drag that leaves the picture is still a drag.
     private func unclampedNormalised(atView p: CGPoint, _ renderer: Renderer) -> CGPoint {
-        let v = renderer.viewport
+        let v = renderer.pictureViewport(renderer.viewport)
         let ip = v.imagePoint(atView: p)
         return CGPoint(x: ip.x / max(v.image.width, 1), y: ip.y / max(v.image.height, 1))
     }
@@ -381,7 +381,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         let handles = host.maskHandles
         guard !handles.isEmpty else { return nil }
         let size = host.sourceImageSize
-        let v = renderer.viewport
+        let v = renderer.pictureViewport(renderer.viewport)
         var best: (MaskHandle, CGFloat)?
         for h in handles {
             let o = host.geometry.outputPoint(forSource: h.position, imageSize: size)
@@ -458,7 +458,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         if let h = maskDrag {
             // Through the crop: the grip is anchored to the source and the
             // canvas is showing the output.
-            if let out = renderer.viewport.normalised(atView: p) {
+            if let out = renderer.photoPoint(atView: p, in: renderer.viewport) {
                 host.maskHandleDragged(h, to: host.geometry.sourcePoint(forOutput: out, imageSize: host.sourceImageSize))
             }
             return
@@ -534,7 +534,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         if placing { placing = false; pressPoint = nil; host?.placementEnded(); return }
         if let down = pressPoint, let renderer, let host, e.clickCount == 1 {
             let p = local(e)
-            if hypot(p.x - down.x, p.y - down.y) < 3 { host.clicked(normalised: renderer.viewport.normalised(atView: p)) }
+            if hypot(p.x - down.x, p.y - down.y) < 3 { host.clicked(normalised: renderer.photoPoint(atView: p, in: renderer.viewport)) }
         }
         pressPoint = nil
         dragStart = nil
@@ -571,7 +571,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
             host.hovered(normalised: (0...1).contains(n.x) && (0...1).contains(n.y) ? n : nil)
             cropCursor(at: p).set()
         } else {
-            host.hovered(normalised: renderer.viewport.normalised(atView: p))
+            host.hovered(normalised: renderer.photoPoint(atView: p, in: renderer.viewport))
         }
     }
 
@@ -661,7 +661,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
 
     override func rightMouseDown(with e: NSEvent) {
         // The thing under the pointer is what the menu is about.
-        if let renderer { host?.clicked(normalised: renderer.viewport.normalised(atView: local(e))) }
+        if let renderer { host?.clicked(normalised: renderer.photoPoint(atView: local(e), in: renderer.viewport)) }
         if let menu = host?.contextMenu() { NSMenu.popUpContextMenu(menu, with: e, for: self) }
     }
 

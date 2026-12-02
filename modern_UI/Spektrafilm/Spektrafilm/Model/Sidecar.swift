@@ -173,10 +173,11 @@ struct Sidecar: Codable, Equatable, Sendable {
     /// post-develop edits on it, on the canvas, the thumbnail and the export.
     /// The film settings are kept, so switching it off gives them back.
     var noFilm = false
+    var paperBorder: PaperBorder?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, decoder, decode, params, adjustments, geometry, masks, solvedEV, placementNeedsFit, state
-        case heldCrop, noFilm
+        case heldCrop, noFilm, paperBorder
         /// Which file these settings belong to (`Source`). Written from the
         /// store's first version; absent in every sidecar that predates it.
         case source
@@ -203,6 +204,7 @@ struct Sidecar: Codable, Equatable, Sendable {
         masks = try c.decodeIfPresent([EditMask].self, forKey: .masks) ?? []
         source = try c.decodeIfPresent(Source.self, forKey: .source)
         heldCrop = try c.decodeIfPresent(Geometry.self, forKey: .heldCrop)
+        paperBorder = try c.decodeIfPresent(PaperBorder.self, forKey: .paperBorder)
         noFilm = try c.decodeIfPresent(Bool.self, forKey: .noFilm) ?? false
         if let g = try c.decodeIfPresent(Geometry.self, forKey: .geometry) {
             geometry = g
@@ -229,6 +231,7 @@ struct Sidecar: Codable, Equatable, Sendable {
         try c.encodeIfPresent(solvedEV, forKey: .solvedEV)
         try c.encodeIfPresent(heldCrop, forKey: .heldCrop)
         if placementNeedsFit { try c.encode(placementNeedsFit, forKey: .placementNeedsFit) }
+        try c.encodeIfPresent(paperBorder, forKey: .paperBorder)
         if noFilm { try c.encode(noFilm, forKey: .noFilm) }
         try c.encode(state, forKey: .state)
     }

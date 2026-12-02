@@ -410,7 +410,17 @@ enum Exporter {
         // With a film edge the engine's print is the film canvas, already cut
         // from the crop (`Session.printGeometry`), and is written whole.
         let geometry = session.printGeometry
-        if !geometry.isIdentity {
+        if let paper = session.paperBorder {
+            let photo = geometry.outputSize(for: CGSize(width: current.width, height: current.height))
+            let page = paper.outputSize(for: photo)
+            let out = recipe.pixelSize(for: page) ?? page
+            let (dst, scratch) = try destination(width: Int(out.width.rounded()), height: Int(out.height.rounded()))
+            guard session.renderer.applyPaper(paper, geometry: geometry, to: current, into: dst)
+            else { throw ExportError.noPixels }
+            currentScratch?.giveBack()
+            current = dst
+            currentScratch = scratch
+        } else if !geometry.isIdentity {
             let out = geometry.outputSize(for: CGSize(width: current.width,
                                                       height: current.height))
             let (framedDestination, framedScratch) = try destination(width: Int(out.width),
@@ -427,7 +437,7 @@ enum Exporter {
         // straighten — so the long edge is the long edge of the picture that
         // is actually being written, and the other side follows from it
         // rather than from whatever a second field was left holding.
-        if let outputSize = recipe.pixelSize(for: CGSize(width: current.width,
+        if session.paperBorder == nil, let outputSize = recipe.pixelSize(for: CGSize(width: current.width,
                                                          height: current.height)) {
             let w = Int(outputSize.width.rounded()), h = Int(outputSize.height.rounded())
             if w != current.width || h != current.height {

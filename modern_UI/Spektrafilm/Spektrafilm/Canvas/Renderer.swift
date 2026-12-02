@@ -91,6 +91,13 @@ struct CanvasUniforms {
     /// is what keeps the frame still: while it is the crop's centre the
     /// photo turns under a level frame. Only read while `editingCrop != 0`.
     var pivot = SIMD2<Float>(0.5, 0.5)
+    /// xy = origin, zw = extent of the cropped photo on the sheet (zero when off).
+    var paperPhotoRect = SIMD4<Float>.zero
+
+    mutating func setPaper(_ style: PaperBorder, photo: CGSize) {
+        let r = style.photoRect(for: photo)
+        paperPhotoRect = SIMD4(Float(r.minX), Float(r.minY), Float(r.width), Float(r.height))
+    }
 }
 
 /// The before/after comparison, as the canvas understands it.
@@ -204,6 +211,35 @@ final class Renderer: NSObject {
     /// display. Nothing between Layer 2 and the drawable has to be re-run when
     /// something upstream changes.
     private var layer2Dirty = true
+
+    var paperBorder: PaperBorder? {
+        didSet {
+            guard oldValue != paperBorder else { return }
+            paperTexture = paperBorder?.texture(device: device)
+            refreshLogicalSize()
+            needsDraw?()
+        }
+    }
+    private var paperTexture: MTLTexture?
+    var displayedPaper: PaperBorder? {
+        !editingCrop && !showOriginal && paperTexture != nil ? paperBorder : nil
+    }
+    /// Photo tools address the cropped picture even when it occupies only the paper's opening.
+    func pictureViewport(_ page: ViewportState) -> ViewportState {
+        guard let style = displayedPaper, let sourceSize else { return page }
+        let r = style.photoRect(for: geometry.outputSize(for: sourceSize))
+        var photo = page
+        photo.offset = page.viewPoint(atImage: CGPoint(x: r.minX * page.image.width, y: r.minY * page.image.height))
+        photo.image = CGSize(width: r.width * page.image.width, height: r.height * page.image.height)
+        return photo
+    }
+
+    func photoPoint(atView p: CGPoint, in page: ViewportState) -> CGPoint? {
+        if let style = displayedPaper {
+            guard let uv = page.normalised(atView: p), style.openingRect.contains(uv) else { return nil }
+        }
+        return pictureViewport(page).normalised(atView: p)
+    }
 
     var viewport = ViewportState()
     var showOriginal = false { didSet { if oldValue != showOriginal { needsDraw?() } } }
@@ -874,6 +910,11 @@ final class Renderer: NSObject {
         let spanned = editingCrop ? CGFloat(shown.width) : CGFloat(shown.width) * geometry.crop.width
         u.magnification = Float(display.scale * backingScale * output / max(spanned, 1))
         u.geometry = geometry.uniform(for: CGSize(width: shown.width, height: shown.height))
+        if let paper = displayedPaper {
+            let photo = geometry.outputSize(for: CGSize(width: shown.width, height: shown.height))
+            u.setPaper(paper, photo: photo)
+            u.magnification = u.scale * u.imageSize.x * u.paperPhotoRect.z / max(1, Float(photo.width))
+        }
         u.editingCrop = editingCrop ? 1 : 0
         u.compare = compareMode.rawValue
         u.compareSplit = comparePosition
@@ -885,7 +926,9 @@ final class Renderer: NSObject {
     /// the whole frame while the crop is being edited, the crop's output
     /// otherwise. Fit and zoom then mean what they say in both states.
     func logicalSize(forSource size: CGSize) -> CGSize {
-        editingCrop ? size : geometry.outputSize(for: size)
+        if editingCrop { return size }
+        let photo = geometry.outputSize(for: size)
+        return (paperTexture == nil ? nil : paperBorder)?.outputSize(for: photo) ?? photo
     }
 
     func draw(in view: MTKView) {
@@ -945,22 +988,49 @@ final class Renderer: NSObject {
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: Double(u.surroundGray), green: Double(u.surroundGray), blue: Double(u.surroundGray), alpha: 1)
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return }
         if let shown {
-            enc.setRenderPipelineState(quadPipelineDrawable)
-            enc.setFragmentTexture(shown, index: 0)
-            // Always bound, even when nothing is being compared: an unbound
-            // fragment texture is a sampling of undefined memory the moment a
-            // branch is mispredicted into, and "the compare flag is off" is
-            // not a guarantee the GPU makes.
-            enc.setFragmentTexture(before, index: 1)
-            enc.setFragmentBytes(&u, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            encodeQuad(enc, pipeline: quadPipelineDrawable, image: shown, before: before ?? shown,
+                       paper: paperTexture, uniforms: &u)
         }
         enc.endEncoding()
         cb.present(drawable)
         cb.commit()
     }
 
+    private func encodeQuad(_ enc: MTLRenderCommandEncoder, pipeline: MTLRenderPipelineState,
+                            image: MTLTexture, before: MTLTexture,
+                            paper: MTLTexture?, uniforms: inout CanvasUniforms) {
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentTexture(image, index: 0)
+        enc.setFragmentTexture(before, index: 1)
+        enc.setFragmentTexture(paper ?? image, index: 2)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+    }
+
     // MARK: offscreen (export, snapshot, tests)
+
+    /// Draw the final page directly at the recipe's resolution with the same fragment as the canvas.
+    func applyPaper(_ style: PaperBorder, geometry: Geometry, to src: MTLTexture, into dst: MTLTexture) -> Bool {
+        guard let paper = style == paperBorder ? paperTexture : style.texture(device: device),
+              let cb = queue.makeCommandBuffer() else { return false }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = dst
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        let source = CGSize(width: src.width, height: src.height)
+        var u = CanvasUniforms()
+        u.viewportSize = SIMD2(Float(dst.width), Float(dst.height))
+        u.imageSize = u.viewportSize
+        u.magnification = 0
+        u.geometry = geometry.uniform(for: source)
+        u.setPaper(style, photo: geometry.outputSize(for: source))
+        encodeQuad(enc, pipeline: quadPipelineOffscreen, image: src, before: src, paper: paper, uniforms: &u)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return cb.status == .completed
+    }
 
     /// Run Layer 2 over any texture synchronously. Used by export at full
     /// resolution and by the tests.
@@ -1098,11 +1168,8 @@ final class Renderer: NSObject {
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: Double(u.surroundGray), green: Double(u.surroundGray), blue: Double(u.surroundGray), alpha: 1)
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
         if let shown {
-            enc.setRenderPipelineState(quadPipelineOffscreen)
-            enc.setFragmentTexture(shown, index: 0)
-            enc.setFragmentTexture(before, index: 1)
-            enc.setFragmentBytes(&u, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            encodeQuad(enc, pipeline: quadPipelineOffscreen, image: shown, before: before ?? shown,
+                       paper: paperTexture, uniforms: &u)
         }
         enc.endEncoding()
         cb.commit()

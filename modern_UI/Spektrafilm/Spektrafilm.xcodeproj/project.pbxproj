@@ -180,6 +180,7 @@
 		92B323B5F485830133567446 /* LightLeaks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LightLeaks.swift"; sourceTree = "<group>"; };
 		BD3FA299D7EB9C019C5EB676 /* Mask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Mask.swift"; sourceTree = "<group>"; };
 		3F2C9BA27FFBE8EB37617301 /* OpticalEffects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpticalEffects.swift"; sourceTree = "<group>"; };
+		62F53F858CDF8A55422BFD4B /* PaperBorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PaperBorder.swift"; sourceTree = "<group>"; };
 		2AFE54D96D2505F69D272CBC /* Params.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Params.swift"; sourceTree = "<group>"; };
 		EAFEC317CB9BAF9E218E0DB3 /* RawPerspective.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RawPerspective.swift"; sourceTree = "<group>"; };
 		7CF62F1A128C34E4124DFC38 /* Scratch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Scratch.swift"; sourceTree = "<group>"; };
@@ -210,6 +211,7 @@
 				92B323B5F485830133567446 /* LightLeaks.swift */,
 				BD3FA299D7EB9C019C5EB676 /* Mask.swift */,
 				3F2C9BA27FFBE8EB37617301 /* OpticalEffects.swift */,
+				62F53F858CDF8A55422BFD4B /* PaperBorder.swift */,
 				2AFE54D96D2505F69D272CBC /* Params.swift */,
 				EAFEC317CB9BAF9E218E0DB3 /* RawPerspective.swift */,
 				7CF62F1A128C34E4124DFC38 /* Scratch.swift */,
@@ -240,6 +242,7 @@
 		AAE77600C4DB8964A93036B8 /* NavigatorSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NavigatorSection.swift"; sourceTree = "<group>"; };
 		D02DD6CF75007A3D25713E77 /* OpticalEffectsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OpticalEffectsSection.swift"; sourceTree = "<group>"; };
 		6F4A151AC41077EF596D04AE /* PairSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PairSection.swift"; sourceTree = "<group>"; };
+		0E2CBE0FD217DB26D17B2774 /* PaperBorderSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PaperBorderSection.swift"; sourceTree = "<group>"; };
 		31604E276003EFAFDCC77A76 /* ParameterSections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ParameterSections.swift"; sourceTree = "<group>"; };
 		CBC3A4A2D1A91A9075EFE386 /* PrintProfileSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PrintProfileSection.swift"; sourceTree = "<group>"; };
 		31CECD7A983BF62235F8F909 /* RightSections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RightSections.swift"; sourceTree = "<group>"; };
@@ -263,6 +266,7 @@
 				AAE77600C4DB8964A93036B8 /* NavigatorSection.swift */,
 				D02DD6CF75007A3D25713E77 /* OpticalEffectsSection.swift */,
 				6F4A151AC41077EF596D04AE /* PairSection.swift */,
+				0E2CBE0FD217DB26D17B2774 /* PaperBorderSection.swift */,
 				31604E276003EFAFDCC77A76 /* ParameterSections.swift */,
 				CBC3A4A2D1A91A9075EFE386 /* PrintProfileSection.swift */,
 				31CECD7A983BF62235F8F909 /* RightSections.swift */,
@@ -760,6 +764,7 @@
 		3BD68BB443433158F8AC33B1 /* LightLeaks.swift */ = {isa = PBXBuildFile; fileRef = 92B323B5F485830133567446; };
 		A19ACBE78BD64D5DB3012243 /* Mask.swift */ = {isa = PBXBuildFile; fileRef = BD3FA299D7EB9C019C5EB676; };
 		D4556ABCEBD8CCB46DD3A83C /* OpticalEffects.swift */ = {isa = PBXBuildFile; fileRef = 3F2C9BA27FFBE8EB37617301; };
+		6AD9EACB7BC8F1D9D0240162 /* PaperBorder.swift */ = {isa = PBXBuildFile; fileRef = 62F53F858CDF8A55422BFD4B; };
 		6822B6E3426D49DCE0044D28 /* Params.swift */ = {isa = PBXBuildFile; fileRef = 2AFE54D96D2505F69D272CBC; };
 		DB15DC05164D69139BDE5A4C /* RawPerspective.swift */ = {isa = PBXBuildFile; fileRef = EAFEC317CB9BAF9E218E0DB3; };
 		D0FDAFBDB9AD3B9BB4B23176 /* Scratch.swift */ = {isa = PBXBuildFile; fileRef = 7CF62F1A128C34E4124DFC38; };
@@ -786,6 +791,7 @@
 		0CCA806D2F95EB2D2949855E /* NavigatorSection.swift */ = {isa = PBXBuildFile; fileRef = AAE77600C4DB8964A93036B8; };
 		5EF3A853BBCEC5AB36949321 /* OpticalEffectsSection.swift */ = {isa = PBXBuildFile; fileRef = D02DD6CF75007A3D25713E77; };
 		6D4F7CDBC30F2321A525E63F /* PairSection.swift */ = {isa = PBXBuildFile; fileRef = 6F4A151AC41077EF596D04AE; };
+		240669863D75505E6AA3480B /* PaperBorderSection.swift */ = {isa = PBXBuildFile; fileRef = 0E2CBE0FD217DB26D17B2774; };
 		1009C9B8473A8FBBE2957EAD /* ParameterSections.swift */ = {isa = PBXBuildFile; fileRef = 31604E276003EFAFDCC77A76; };
 		384534AC4F4E049FF3365CE8 /* PrintProfileSection.swift */ = {isa = PBXBuildFile; fileRef = CBC3A4A2D1A91A9075EFE386; };
 		5EE5B3916E48CC0C5AA7CA44 /* RightSections.swift */ = {isa = PBXBuildFile; fileRef = 31CECD7A983BF62235F8F909; };
@@ -911,6 +917,7 @@
 				3BD68BB443433158F8AC33B1 /* LightLeaks.swift */,
 				A19ACBE78BD64D5DB3012243 /* Mask.swift */,
 				D4556ABCEBD8CCB46DD3A83C /* OpticalEffects.swift */,
+				6AD9EACB7BC8F1D9D0240162 /* PaperBorder.swift */,
 				6822B6E3426D49DCE0044D28 /* Params.swift */,
 				DB15DC05164D69139BDE5A4C /* RawPerspective.swift */,
 				D0FDAFBDB9AD3B9BB4B23176 /* Scratch.swift */,
@@ -937,6 +944,7 @@
 				0CCA806D2F95EB2D2949855E /* NavigatorSection.swift */,
 				5EF3A853BBCEC5AB36949321 /* OpticalEffectsSection.swift */,
 				6D4F7CDBC30F2321A525E63F /* PairSection.swift */,
+				240669863D75505E6AA3480B /* PaperBorderSection.swift */,
 				1009C9B8473A8FBBE2957EAD /* ParameterSections.swift */,
 				384534AC4F4E049FF3365CE8 /* PrintProfileSection.swift */,
 				5EE5B3916E48CC0C5AA7CA44 /* RightSections.swift */,
@@ -1162,6 +1170,7 @@
 		D8511DB6366DA94C7F73C7E6 /* LightLeaks.swift */ = {isa = PBXBuildFile; fileRef = 92B323B5F485830133567446; };
 		6B8029673A50DF9EFFE45066 /* Mask.swift */ = {isa = PBXBuildFile; fileRef = BD3FA299D7EB9C019C5EB676; };
 		FD597BA9BA8D3FB4FDF5E051 /* OpticalEffects.swift */ = {isa = PBXBuildFile; fileRef = 3F2C9BA27FFBE8EB37617301; };
+		ECD36124F8775278572E1E36 /* PaperBorder.swift */ = {isa = PBXBuildFile; fileRef = 62F53F858CDF8A55422BFD4B; };
 		E90F7C134FA143167A66ED5F /* Params.swift */ = {isa = PBXBuildFile; fileRef = 2AFE54D96D2505F69D272CBC; };
 		E882E26EF400B52CF04AA585 /* RawPerspective.swift */ = {isa = PBXBuildFile; fileRef = EAFEC317CB9BAF9E218E0DB3; };
 		4BD9D205D8843746F5730026 /* Scratch.swift */ = {isa = PBXBuildFile; fileRef = 7CF62F1A128C34E4124DFC38; };
@@ -1188,6 +1197,7 @@
 		6AAD8973CE3B98DD57053895 /* NavigatorSection.swift */ = {isa = PBXBuildFile; fileRef = AAE77600C4DB8964A93036B8; };
 		739CB15A09C15C0D0B7DC6E9 /* OpticalEffectsSection.swift */ = {isa = PBXBuildFile; fileRef = D02DD6CF75007A3D25713E77; };
 		E70873AE9A7409C519D329AB /* PairSection.swift */ = {isa = PBXBuildFile; fileRef = 6F4A151AC41077EF596D04AE; };
+		2F5F9BC4609780E52B3A6916 /* PaperBorderSection.swift */ = {isa = PBXBuildFile; fileRef = 0E2CBE0FD217DB26D17B2774; };
 		167E76A7FC4DDCE7012A39C0 /* ParameterSections.swift */ = {isa = PBXBuildFile; fileRef = 31604E276003EFAFDCC77A76; };
 		9476B966137052CD34C19AE8 /* PrintProfileSection.swift */ = {isa = PBXBuildFile; fileRef = CBC3A4A2D1A91A9075EFE386; };
 		131A1550D28F76CE987D3BA4 /* RightSections.swift */ = {isa = PBXBuildFile; fileRef = 31CECD7A983BF62235F8F909; };
@@ -1394,6 +1404,7 @@
 				D8511DB6366DA94C7F73C7E6 /* LightLeaks.swift */,
 				6B8029673A50DF9EFFE45066 /* Mask.swift */,
 				FD597BA9BA8D3FB4FDF5E051 /* OpticalEffects.swift */,
+				ECD36124F8775278572E1E36 /* PaperBorder.swift */,
 				E90F7C134FA143167A66ED5F /* Params.swift */,
 				E882E26EF400B52CF04AA585 /* RawPerspective.swift */,
 				4BD9D205D8843746F5730026 /* Scratch.swift */,
@@ -1420,6 +1431,7 @@
 				6AAD8973CE3B98DD57053895 /* NavigatorSection.swift */,
 				739CB15A09C15C0D0B7DC6E9 /* OpticalEffectsSection.swift */,
 				E70873AE9A7409C519D329AB /* PairSection.swift */,
+				2F5F9BC4609780E52B3A6916 /* PaperBorderSection.swift */,
 				167E76A7FC4DDCE7012A39C0 /* ParameterSections.swift */,
 				9476B966137052CD34C19AE8 /* PrintProfileSection.swift */,
 				131A1550D28F76CE987D3BA4 /* RightSections.swift */,

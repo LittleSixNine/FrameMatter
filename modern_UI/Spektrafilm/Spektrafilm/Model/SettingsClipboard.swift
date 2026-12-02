@@ -78,6 +78,7 @@ enum ClipboardGroup: String, CaseIterable, Codable, Sendable, Identifiable {
     static let notCopied: [String: String] = [
         "decode.lensCorrection": "a property of the lens, not of the look",
         "geometry": "crop and framing belong to the photograph (PRD §7)",
+        "paperBorder": "The final paper framing belongs to the photograph",
         "heldCrop": "the photograph's own crop, kept while Film Edge frames it",
         "noFilm": "Don't Apply Film Simulation is the frame's own choice, like its crop",
         // Undecided (answer sheet F10 is open): whether Film Edge and Date Back

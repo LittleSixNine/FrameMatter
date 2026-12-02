@@ -16,7 +16,7 @@ struct PairOverlay: View {
 
     var body: some View {
         GeometryReader { geo in
-            let v = session.viewportSnapshot
+            let v = session.renderer.pictureViewport(session.viewportSnapshot)
             let rects = session.pairHoleRects
             if let pair = session.pair, v.image.width > 1 {
                 ZStack(alignment: .topLeading) {
@@ -136,14 +136,14 @@ struct PairDrop: ViewModifier {
         func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
 
         func dropUpdated(info: DropInfo) -> DropProposal? {
-            let n = session.viewportSnapshot.normalised(atView: info.location)
+            let n = session.renderer.photoPoint(atView: info.location, in: session.viewportSnapshot)
             session.clicked(normalised: n)
             return DropProposal(operation: .copy)
         }
 
         func performDrop(info: DropInfo) -> Bool {
             guard let provider = info.itemProviders(for: [.fileURL]).first else { return false }
-            let n = session.viewportSnapshot.normalised(atView: info.location)
+            let n = session.renderer.photoPoint(atView: info.location, in: session.viewportSnapshot)
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url else { return }
                 Task { @MainActor in

@@ -550,7 +550,13 @@ extension Session {
     /// native render's when it has landed, else the estimate from the live
     /// print). For naming and captions; the export measures its own texture.
     var printPixelSize: CGSize {
-        if params.cutsFrame {
+        let photo = unborderedPrintSize
+        guard photo.width > 0 else { return .zero }
+        return paperBorder?.outputSize(for: photo) ?? photo
+    }
+
+    private var unborderedPrintSize: CGSize {
+        if params.cutsFrame && !noFilm {
             if let full = renderer.fullRender { return CGSize(width: full.width, height: full.height) }
             if let live = renderer.live { return filmCanvasLogicalSize(for: live, frame: nativeSourceSize) }
         }

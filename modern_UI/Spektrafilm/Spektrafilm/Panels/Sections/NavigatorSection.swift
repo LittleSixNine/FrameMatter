@@ -27,6 +27,7 @@ struct NavigatorSection: View {
     private struct Framing: Equatable {
         let image: ObjectIdentifier?
         let geometry: Geometry
+        let paper: PaperBorder?
     }
 
     var body: some View {
@@ -45,8 +46,11 @@ struct NavigatorSection: View {
         .accessibilityIdentifier("canvas.navigator")
         .task(id: session.selection) { await load() }
         .task(id: Framing(image: image.map(ObjectIdentifier.init),
-                          geometry: session.tool == .crop ? .default : session.canvasGeometry)) {
-            framed = image.flatMap { Self.frame($0, by: session.tool == .crop ? .default : session.canvasGeometry) }
+                          geometry: session.tool == .crop ? .default : session.canvasGeometry,
+                          paper: session.tool == .crop || session.showingOriginal ? nil : session.paperBorder)) {
+            let photo = image.flatMap { Self.frame($0, by: session.tool == .crop ? .default : session.canvasGeometry) }
+            if let photo, let paper = session.renderer.displayedPaper { framed = paper.thumbnail(around: photo) }
+            else { framed = photo }
         }
         .onReceive(NotificationCenter.default.publisher(for: .thumbnailUpdated)) { n in
             guard let url = session.selection, (n.object as? URL) == url else { return }

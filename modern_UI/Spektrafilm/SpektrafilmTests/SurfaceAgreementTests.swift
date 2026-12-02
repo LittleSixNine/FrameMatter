@@ -404,6 +404,80 @@ final class SurfaceAgreementTests: XCTestCase {
         XCTAssertEqual(reopened.thumbnailGeometry(for: urls[0]), g, "a new session does not read the saved crop")
     }
 
+    func testFourPaperBordersMatchCanvasAndExport() async throws {
+        let (session, url) = try await developedSession(try copied("tests/Test_image/_smoke_1mp.tif"))
+        session.noFilm = true
+        var crop = Geometry()
+        crop.crop = CropRect(x: 0.1, y: 0.1, width: 0.7, height: 0.65)
+        crop.quarterTurns = 1
+        session.geometry = crop
+        let renderer = session.renderer
+        var recipe = ExportRecipe()
+        recipe.colorSpace = .builtIn(CGColorSpace.rommrgb as String)
+        recipe.format = .tiff
+        recipe.outputSize = .longEdge(320)
+        recipe.folder = .fixed(path: url.deletingLastPathComponent().path)
+        renderer.viewport.backingScale = 1
+        for style in PaperBorder.allCases {
+            session.paperBorder = style
+            recipe.subfolder = style.rawValue
+            let file = try await export(session, url, recipe)
+            let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
+            let written = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let page = CGSize(width: written.width, height: written.height)
+            XCTAssertEqual(max(page.width, page.height), 320)
+            let native = try XCTUnwrap(renderer.logicalImageSize)
+            XCTAssertEqual(page.width / page.height, native.width / native.height, accuracy: 0.005)
+            // Compare at the file's exact pixel grid. Fitting an independently rounded native
+            // aspect into a 320-pixel rectangle can shift fine paper grain by half a texel.
+            renderer.viewport.resize(viewport: page, image: page)
+            renderer.viewport.fit()
+            let screen = try XCTUnwrap(renderer.renderOffscreen(size: page, backingScale: 1)?.makeCGImage())
+            for (x, y) in [(0.5, 0.45), (0.35, 0.65), (0.5, 0.86), (0.75, 0.86), (0.01, 0.03)] {
+                let col = Int(x * page.width), row = Int(y * page.height)
+                let a = try rgb(screen, x: col, y: row), b = try rgb(written, x: col, y: row)
+                XCTAssertEqual(a.r, b.r, accuracy: 0.025, style.title)
+                XCTAssertEqual(a.g, b.g, accuracy: 0.025, style.title)
+                XCTAssertEqual(a.b, b.b, accuracy: 0.025, style.title)
+            }
+            let paper = try rgb(written, x: written.width / 2, y: Int(page.height * 0.86))
+            XCTAssertGreaterThan(min(paper.r, paper.g, paper.b), 0.75, style.title)
+            let corner = try rgb(written, x: 2, y: 2)
+            if style == .sg120 { XCTAssertLessThan(corner.r, 0.2) } else { XCTAssertGreaterThan(corner.r, 0.8) }
+            let saved = try JSONDecoder().decode(Sidecar.self, from: JSONEncoder().encode(session.sidecar))
+            XCTAssertEqual(saved.paperBorder, style)
+        }
+        session.paperBorder = nil
+        XCTAssertEqual(renderer.logicalImageSize, crop.outputSize(for: try XCTUnwrap(renderer.sourceSize)))
+        XCTAssertNil(try JSONDecoder().decode(Sidecar.self, from: Data("{}".utf8)).paperBorder)
+
+        // Reopen a developed print, including the normal film pipeline and output soft proof.
+        session.noFilm = false
+        var params = session.params
+        params.grainActive = false
+        params.glareActive = false
+        session.params = params
+        session.paperBorder = .sg120
+        session.flushSave()
+        await session.client.stop()
+        let reopened = Session()
+        reopened.open(urls: [url])
+        let reopenedID = await reopened.ensureDeveloped()
+        XCTAssertNotNil(reopenedID, reopened.status)
+        XCTAssertEqual(reopened.paperBorder, .sg120)
+        XCTAssertEqual(reopened.renderer.displayedPaper, .sg120)
+        let result = await reopened.softProof(recipe: recipe)
+        let proof = try XCTUnwrap(result)
+        recipe.subfolder = "reopened"
+        let file = try await export(reopened, url, recipe)
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
+        let written = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(written.width, written.height)
+        XCTAssertEqual(try pixels(written), try pixels(proof.image))
+        XCTAssertLessThan(try rgb(proof.image, x: 2, y: 2).r, 0.2)
+        await reopened.client.stop()
+    }
+
     // MARK: - fixtures and helpers
 
     private func pixels(_ image: CGImage) throws -> Data {

@@ -94,6 +94,7 @@ struct RightPanel: View {
             s.append(("diffusion", AnyView(DiffusionSection(session: session))))
             s.append(("doubleExposure", AnyView(DoubleExposureSection(session: session))))
             s.append((FilmEdgeSection.key, AnyView(FilmEdgeSection(session: session))))
+            s.append((PaperBorderSection.key, AnyView(PaperBorderSection(session: session))))
             s.append((LightLeakSection.key, AnyView(LightLeakSection(session: session))))
             s.append((DateBackSection.key, AnyView(DateBackSection(session: session))))
             s.append((ScratchSection.key, AnyView(ScratchSection(session: session))))

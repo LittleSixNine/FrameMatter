@@ -89,7 +89,20 @@ final class Session: CanvasHost {
 
     // MARK: the current frame
     var sidecar = Sidecar() {
-        didSet { if oldValue.noFilm != sidecar.noFilm { applyNoFilm() } }
+        didSet {
+            if oldValue.noFilm != sidecar.noFilm { applyNoFilm() }
+            if oldValue.paperBorder != sidecar.paperBorder { renderer.paperBorder = sidecar.paperBorder }
+        }
+    }
+
+    var paperBorder: PaperBorder? {
+        get { sidecar.paperBorder }
+        set {
+            guard newValue != sidecar.paperBorder else { return }
+            pushUndo()
+            sidecar.paperBorder = newValue
+            scheduleSave()
+        }
     }
     /// "Don't apply film simulation" (`Sidecar.noFilm`), for the menu.
     var noFilm: Bool {
