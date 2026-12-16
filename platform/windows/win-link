@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+dir="$(cd "$(dirname "$0")" && pwd)"
+args=()
+for arg in "$@"; do
+ case "$arg" in
+  rsbegin.o|rsend.o) args+=("$dir/$arg");;
+  *) args+=("$arg");;
+ esac
+done
+exec x86_64-w64-mingw32-gcc "${args[@]}"
