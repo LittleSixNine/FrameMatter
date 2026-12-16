@@ -48,9 +48,15 @@ Dust and fibers
 
 ## Download and install
 
+### Windows x64
+
+Download [Windows 0.1](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1) for x64 PCs with Microsoft Edge WebView2 Runtime and a Vulkan-capable GPU and driver. Run the Setup executable or extract the whole ZIP and open `FrameMatter.exe`. Both builds are unsigned. Verify the download against `SHA256SUMS.txt`. See [Windows builds](platform/windows/README.md) and [half-frame transfers](platform/windows/PairTransfer.md).
+
+### macOS
+
 Download the DMG from the [releases page](https://github.com/LittleSixNine/FrameMatter/releases/latest), open it, and drag FrameMatter into Applications. The installer requires an Apple silicon Mac running macOS 15 or later.
 
-Current releases use ad-hoc signing and are not notarized by Apple. macOS may block the first launch; only proceed through the system's Privacy & Security prompts after verifying that you trust the download and its source.
+Current Mac releases use ad-hoc signing and are not notarized by Apple. macOS may block the first launch; only proceed through the system's Privacy & Security prompts after verifying that you trust the download and its source.
 
 ## Build and test
 
