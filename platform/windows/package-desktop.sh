@@ -2,6 +2,8 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../../build/win-lab"
+packages="$PWD/packages"
+mkdir -p "$packages"
 stage="$(mktemp -d "$PWD/ui-stage.XXXXXX")"
 name=FrameMatter-Windows-0.1-x64
 dir="$stage/$name"
@@ -41,8 +43,6 @@ test -s host/engine/spektrafilm_constants.bin
 set -- host/engine/vulkan/*.spv
 test "$#" -eq 47
 for shader in "$@"; do spirv-val --target-env vulkan1.0 "$shader"; done
-mkdir -p "$PWD/packages"
-packages="$PWD/packages"
 cd "$stage"
 zip -q -X -r "$name.zip" "$name" -x '*.DS_Store' '*/._*'
 unzip -tq "$name.zip"
