@@ -1,0 +1,354 @@
+#version 450
+// Windows Vulkan adaptation of overscan.metal · spk_wide_light_leak
+layout(local_size_x=256) in;
+layout(std430,set=0,binding=0) readonly buffer Slot0 { float rgb[]; };
+layout(std430,set=0,binding=1) readonly buffer Slot1 { float P[]; };
+layout(std430,set=0,binding=2) readonly buffer Slot2 { uint texels[]; };
+layout(std430,set=0,binding=3) readonly buffer Slot3 { float geometry[]; };
+layout(std430,set=0,binding=4) buffer Slot4 { float dst[]; };
+uint getShort(uint i){return (texels[i/2u]>>((i%2u)*16u))&65535u;}
+uint P_CW = 0u;
+uint P_CH = 1u;
+uint P_PX = 2u;
+uint P_FW = 3u;
+uint P_FH = 4u;
+uint P_A00 = 5u;
+uint P_A01 = 6u;
+uint P_A10 = 7u;
+uint P_A11 = 8u;
+uint P_CS = 9u;
+uint P_CT = 10u;
+uint P_CU = 11u;
+uint P_CV = 12u;
+uint P_VERTICAL = 13u;
+uint P_GS0 = 14u;
+uint P_GT0 = 15u;
+uint P_GW = 16u;
+uint P_GH = 17u;
+uint P_CORNER = 18u;
+uint P_PENUMBRA = 19u;
+uint P_WOB_A = 20u;
+uint P_WOB_PH = 32u;
+uint P_FILM_W = 44u;
+uint P_FOG_AMP = 45u;
+uint P_FOG_WIDTH = 46u;
+uint P_FOG_SEED = 47u;
+uint P_FOG_PERIOD = 48u;
+uint P_FOG_R = 49u;
+uint P_FOG_G = 50u;
+uint P_FOG_B = 51u;
+uint P_N_LEAKS = 52u;
+uint P_PERFORATED = 83u;
+uint P_PERF_PITCH = 84u;
+uint P_PERF_W = 85u;
+uint P_PERF_H = 86u;
+uint P_PERF_EDGE = 87u;
+uint P_PERF_R = 88u;
+uint P_PERF_PHASE = 89u;
+uint P_HOLE_C = 90u;
+uint P_HOLE_M = 91u;
+uint P_HOLE_Y = 92u;
+uint P_FLARE_AMP = 93u;
+uint P_FLARE_WIDTH = 94u;
+uint P_GATE_R = 95u;
+uint P_N_Q = 99u;
+uint P_Q = 100u;
+uint P_ROUGH_AMP = 180u;
+uint P_ROUGH_PERIOD = 181u;
+uint P_ROUGH_SEED = 182u;
+uint P_HOLES_LIGHT = 183u;
+uint P_LIGHT_R = 184u;
+uint P_LIGHT_G = 185u;
+uint P_LIGHT_B = 186u;
+uint P_PERF_SEED = 187u;
+uint P_LIGHT_FALL = 188u;
+uint P_LIGHT_DIR = 189u;
+uint P_WALL_T = 190u;
+uint P_WALL_VS = 191u;
+uint P_WALL_VT = 192u;
+uint P_WALL_PAR = 193u;
+uint P_BASE_R = 194u;
+uint P_BASE_G = 195u;
+uint P_BASE_B = 196u;
+uint P_WALL_GLOW = 197u;
+uint P_WALL_SCATTER = 198u;
+uint P_CARRIER = 199u;
+uint P_LEAKS = 200u;
+uint P_PAIR_ADV = 260u;
+uint P_SCRATCH_STRENGTH = 261u;
+uint P_SCRATCH_LONG = 262u;
+uint P_SCRATCH_SEED = 263u;
+uint P_SCRATCH_EDGE = 264u;
+uint P_PERF_LEAK = 265u;
+uint P_PERF_LEAK_SPREAD = 266u;
+uint P_FULL_WIDTH = 267u;
+uint P_DUST_AMOUNT = 268u;
+uint P_DUST_SIZE = 269u;
+uint P_DUST_STRENGTH = 270u;
+uint P_DUST_FULL_FRAME = 271u;
+uint P_DUST_FIBER_RATIO = 272u;
+uint P_PERF_LEAK_STYLE = 273u;
+uint P_PERF_LEAK_COVERAGE = 274u;
+uint P_PERF_LEAK_SOFTNESS = 275u;
+uint P_PERF_LEAK_SEED = 276u;
+uint P_PERF_DT = 277u;
+uint P_PERF_SHAPE = 278u;
+uint P_PERF_ROWS = 279u;
+uint P_PERF_RMIN = 280u;
+uint P_PERF_RMAX = 281u;
+uint P_PERF_JIT = 282u;
+uint P_NB_PREV = 283u;
+uint P_NB_NEXT = 284u;
+uint P_MEASURED_GATE = 285u;
+uint P_GATE_EDGE_DATA = 286u;
+const uint kQStride = 10u;
+vec2 canvas_to_film(float x, float y) {
+    float u = (x + 0.5f) * geometry[P_PX] - geometry[P_CU];
+    float v = (y + 0.5f) * geometry[P_PX] - geometry[P_CV];
+    return vec2(geometry[P_A00] * u + geometry[P_A01] * v + geometry[P_CS], geometry[P_A10] * u + geometry[P_A11] * v + geometry[P_CT]);
+}
+uint hash_u(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+float hash_f(int i, uint seed) { return float(hash_u(uint(i) * 0x9E3779B9u ^ seed)) * (1.0f / 4294967295.0f); }
+float value_noise(float x, uint seed) {
+    float i0 = floor(x), f = x - i0;
+    float w = f * f * (3.0f - 2.0f * f);
+    return mix(hash_f(int(i0), seed), hash_f(int(i0) + 1, seed), w);
+}
+float sd_quad(vec2 p, uint q) {
+    vec2 v[4] = vec2[4](vec2(geometry[q+0], geometry[q+1]), vec2(geometry[q+2], geometry[q+3]), vec2(geometry[q+4], geometry[q+5]), vec2(geometry[q+6], geometry[q+7]));
+    float d = dot(p - v[0], p - v[0]);
+    float sgn = 1.0f;
+    for (uint i = 0u, j = 3u; i < 4u; j = i, ++i) {
+        vec2 e = v[j] - v[i], w = p - v[i];
+        float ee = dot(e, e);
+        if (ee < 1e-12f) continue;
+        vec2 b = w - e * clamp(dot(w, e) / ee, 0.0f, 1.0f);
+        d = min(d, dot(b, b));
+        bool c0 = p.y >= v[i].y, c1 = p.y < v[j].y, c2 = e.x * w.y > e.y * w.x;
+        if ((c0 && c1 && c2) || (!c0 && !c1 && !c2)) sgn = -sgn;
+    }
+    return sgn * sqrt(d);
+}
+float gate_sdf(vec2 st) {
+    float hw = 0.5f * geometry[P_GW], hh = 0.5f * geometry[P_GH];
+    float ds = st.x - (geometry[P_GS0] + hw), dt = st.y - (geometry[P_GT0] + hh);
+    float r = ds > 0.0f ? (dt > 0.0f ? geometry[P_GATE_R + 2u] : geometry[P_GATE_R + 1u])
+                              : (dt > 0.0f ? geometry[P_GATE_R + 3u] : geometry[P_GATE_R + 0u]);
+    float qs = abs(ds) - (hw - r), qt = abs(dt) - (hh - r);
+    float d = length(max(vec2(qs, qt), 0.0f)) + min(max(qs, qt), 0.0f) - r;
+    uint side; float along, len;
+    if (qs > qt) { side = ds > 0.0f ? 1u : 3u; along = dt + hh; len = 2.0f * hh; }
+    else         { side = dt > 0.0f ? 2u : 0u; along = ds + hw; len = 2.0f * hw; }
+    float u = clamp(along / len, 0.0f, 1.0f);
+    if (geometry[P_MEASURED_GATE] > 0.5f) {
+        float x = u * 1023.0f;
+        uint k = min(uint(x), 1022u);
+        uint edge = P_GATE_EDGE_DATA + side * 1024u;
+        return d + mix(geometry[edge+k], geometry[edge+k + 1u], x - float(k));
+    }
+    float w = 0.0f;
+    for (uint k = 0; k < 3u; ++k)
+        w += geometry[P_WOB_A + side * 3u + k] * sin(float(k + 1u) * 3.141592653589793 * u + geometry[P_WOB_PH + side * 3u + k]);
+    d -= w * sin(3.141592653589793 * u);
+    uint nq = uint(geometry[P_N_Q]);
+    for (uint k = 0; k < nq; ++k) {
+        uint q = P_Q + kQStride * k;
+        float dq;
+        if (abs(geometry[q+9]) > 1.5f) {
+            vec2 r = max(vec2(geometry[q+2], geometry[q+3]), vec2(1e-4f));
+            dq = (length((st - vec2(geometry[q+0], geometry[q+1])) / r) - 1.0f) * min(r.x, r.y);
+        } else {
+            dq = sd_quad(st, q) - geometry[q+8];
+        }
+        d = geometry[q+9] > 0.0f ? min(d, dq) : max(d, -dq);
+    }
+    if (geometry[P_ROUGH_AMP] > 0.0f) {
+        uint seed = uint(geometry[P_ROUGH_SEED]);
+        float per = max(geometry[P_ROUGH_PERIOD], 1e-3f);
+        d += geometry[P_ROUGH_AMP] * (value_noise(st.x / per, seed) + value_noise(st.y / per, seed ^ 0x5bd1e995u) - 1.0f);
+    }
+    return d;
+}
+float exposure_gate_sdf(vec2 st) {
+    if (geometry[P_FULL_WIDTH] > 0.5f) return -1e6f;
+    return gate_sdf(st);
+}
+float penumbra(float d, float r) {
+    if (r <= 1e-6f) return d < 0.0f ? 1.0f : 0.0f;
+    float u = clamp(-d / r, -1.0f, 1.0f);
+    return 0.5f + (u * sqrt(max(1.0f - u * u, 0.0f)) + asin(u)) * (1.0f / 3.141592653589793);
+}
+float perf_sdf(vec2 st, out uint hole) {
+    float W = geometry[P_FILM_W];
+    float pitch = geometry[P_PERF_PITCH], ph = geometry[P_PERF_PHASE];
+    float k = floor((st.x - ph - 0.5f * geometry[P_PERF_W]) / pitch + 0.5f);
+    bool top = st.y < 0.5f * W;
+    if ((geometry[P_PERF_ROWS] > 0.5f && geometry[P_PERF_ROWS] < 1.5f && !top) || (geometry[P_PERF_ROWS] > 1.5f && top)) {
+        hole = 0u;
+        return 1.0e3f;
+    }
+    uint seed = uint(geometry[P_PERF_SEED]);
+    float jit = geometry[P_PERF_JIT] > 0.0f ? geometry[P_PERF_JIT] : 1.0f;
+    float rmin = geometry[P_PERF_RMIN] > 0.0f ? geometry[P_PERF_RMIN] : 0.3f, rmax = geometry[P_PERF_RMAX] > 0.0f ? geometry[P_PERF_RMAX] : 0.6f;
+    hole = hash_u(uint(int(k) * 2 + (top ? 0 : 1)) * 0x9E3779B9u ^ seed);
+    float j0 = hash_f(int(hole & 0xFFFFu), seed ^ 0x1u) - 0.5f, j1 = hash_f(int(hole & 0xFFFFu), seed ^ 0x2u) - 0.5f;
+    float j2 = hash_f(int(hole & 0xFFFFu), seed ^ 0x3u) - 0.5f, j3 = hash_f(int(hole & 0xFFFFu), seed ^ 0x4u) - 0.5f;
+    float j4 = hash_f(int(hole & 0xFFFFu), seed ^ 0x5u) - 0.5f;
+    float wa = geometry[P_PERF_W] + 0.016f * jit * j2, hc = geometry[P_PERF_H] + 0.016f * jit * j3;
+    float r = clamp(geometry[P_PERF_R] + 0.08f * jit * j4, rmin, rmax);
+    float sc = ph + k * pitch + 0.5f * geometry[P_PERF_W] + 0.020f * jit * j0;
+    float tc = (top ? geometry[P_PERF_EDGE] + 0.5f * geometry[P_PERF_H] : W - geometry[P_PERF_EDGE] - 0.5f * geometry[P_PERF_H]) + 0.024f * jit * j1 +
+                     geometry[P_PERF_DT];
+    float d;
+    if (geometry[P_PERF_SHAPE] > 0.5f) {
+        vec2 pd = vec2(st.x - sc, st.y - tc);
+        d = max(length(pd) - (0.5f * hc - r), abs(pd.x) - (0.5f * wa - r)) - r;
+    } else {
+        vec2 q = abs(vec2(st.x - sc, st.y - tc)) - vec2(0.5f * wa - r, 0.5f * hc - r);
+        d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+    }
+    float rough = 0.001f + 0.003f * hash_f(int(hole & 0xFFFFu), seed ^ 0x6u);
+    d += rough * (value_noise(st.x / 0.05f, seed ^ 0x77u) + value_noise(st.y / 0.05f, seed ^ 0x99u) - 1.0f) * 2.0f;
+    if (hash_f(int(hole & 0xFFFFu), seed ^ 0x7u) < 0.25f) {
+        vec2 pb = vec2(sc - 0.5f * wa, tc);
+        float sig = 0.020f + 0.030f * hash_f(int(hole & 0xFFFFu), seed ^ 0x9u);
+        float amp = -(0.006f + 0.010f * hash_f(int(hole & 0xFFFFu), seed ^ 0xBu));
+        d += amp * exp(-dot(st - pb, st - pb) / (sig * sig));
+    }
+    float wear = geometry[P_SCRATCH_EDGE];
+    vec2 contact = vec2(sc - 0.5f * wa, tc);
+    vec2 qwear = st - contact;
+    if (wear > 0.0f && abs(qwear.x) < 0.20f && abs(qwear.y) < 0.18f) {
+        uint ws = uint(geometry[P_SCRATCH_SEED]) ^ hole ^ 0xD271u;
+        if (hash_f(0, ws ^ 0x7u) < 0.75f) {
+            vec2 sig = vec2(0.025f + 0.020f * hash_f(0, ws ^ 0x8u),
+                                      0.035f + 0.040f * hash_f(0, ws ^ 0x9u));
+            float amp = -wear * (0.015f + 0.035f * hash_f(0, ws ^ 0xBu));
+            vec2 z = qwear / sig;
+            float end = 1.0f - smoothstep(0.10f, 0.18f, abs(qwear.y));
+            d += amp * exp(-dot(z,z)) * end *
+                 (0.75f + 0.25f * value_noise(qwear.y / 0.012f, ws ^ 0x77u));
+        }
+    }
+    return d;
+}
+const float kHoleEdgeSigma = 0.017f;
+float erf_as(float x) {
+    float t = 1.0f / (1.0f + 0.3275911f * abs(x));
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-x * x);
+    return x < 0.0f ? -y : y;
+}
+float film_alpha(vec2 st) {
+    float W = geometry[P_FILM_W], px = geometry[P_PX];
+    float a = geometry[P_CARRIER] > 1.5f ? 1.0f : clamp(min(st.y, W - st.y) / px + 0.5f, 0.0f, 1.0f);
+    if (geometry[P_PERFORATED] > 0.5f) {
+        uint hole;
+        float sigma = sqrt(kHoleEdgeSigma * kHoleEdgeSigma + 0.0961f * px * px);
+        a *= 0.5f + 0.5f * erf_as(perf_sdf(st, hole) / (1.41421356f * sigma));
+    }
+    return a;
+}
+vec3 wide_sample(uint w, uint h, vec2 uv) {
+    vec2 p = clamp(uv, 0.0f, 1.0f) * vec2(w-1u, h-1u);
+    uvec2 a = uvec2(floor(p)), b = min(a+1u, uvec2(w-1u,h-1u));
+    vec2 f = fract(p);
+    uint i00=3u*(a.y*w+a.x), i10=3u*(a.y*w+b.x), i01=3u*(b.y*w+a.x), i11=3u*(b.y*w+b.x);
+    vec3 c00=vec3(getShort(i00),getShort(i00+1),getShort(i00+2)) / 65535.0f;
+    vec3 c10=vec3(getShort(i10),getShort(i10+1),getShort(i10+2)) / 65535.0f;
+    vec3 c01=vec3(getShort(i01),getShort(i01+1),getShort(i01+2)) / 65535.0f;
+    vec3 c11=vec3(getShort(i11),getShort(i11+1),getShort(i11+2)) / 65535.0f;
+    return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+}
+vec3 wide_matrix(vec3 c, uint m) {
+    return vec3(dot(c,vec3(P[m+0],P[m+1],P[m+2])),dot(c,vec3(P[m+3],P[m+4],P[m+5])),dot(c,vec3(P[m+6],P[m+7],P[m+8])));
+}
+vec3 wide_encode(vec3 c) {
+    return mix(12.92f*c,1.055f*pow(max(c,0.0f),vec3(1.0f/2.4f))-0.055f,greaterThan(c,vec3(0.0031308f)));
+}
+vec3 wide_decode(vec3 c) {
+    return mix(c/12.92f,pow(max((c+0.055f)/1.055f,0.0f),vec3(2.4f)),greaterThan(c,vec3(0.04045f)));
+}
+void main() {
+    uint i=(gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x), w=uint(P[0]), h=uint(P[1]);
+    if (i>=w*h) return;
+    vec3 original=vec3(rgb[3*i],rgb[3*i+1],rgb[3*i+2]);
+    vec2 pixel=vec2(float(i%w)+0.5f,float(i/w)+0.5f);
+    float film=1.0f;
+    if (P[12]>0.5f) film=film_alpha(canvas_to_film(pixel.x-0.5f,pixel.y-0.5f));
+    bool aging=P[35]>0.5f;
+    if (aging && P[37]>0.5f) {
+        vec2 st=canvas_to_film(pixel.x-0.5f,pixel.y-0.5f);
+        float gate=exposure_gate_sdf(st);
+        if (geometry[P_PAIR_ADV]>0.0f)
+            gate=min(gate,exposure_gate_sdf(st-vec2(geometry[P_PAIR_ADV],0.0f)));
+        film*=smoothstep(0.0f,max(geometry[P_PX],1e-6f),gate);
+    }
+    vec2 q=pixel, span=vec2(w,h);
+    if (aging) {
+        uint mirror=uint(P[34]);
+        if ((mirror&1u)!=0u) q.x=span.x-q.x;
+        if ((mirror&2u)!=0u) q.y=span.y-q.y;
+        int turns=(h>w ? 1 : 0)+int(P[36]);
+        for (int turn=0;turn<turns;++turn) { q=vec2(q.y,span.x-q.x); span=span.yx; }
+    }
+    if (P[31]<0.5f) {
+        int direction=int(P[7]);
+        if (direction==1) q.x=span.x-q.x;
+        else if (direction==2) { q=vec2(pixel.y,float(w)-pixel.x); span=vec2(h,w); }
+        else if (direction==3) { q=vec2(float(h)-pixel.y,pixel.x); span=vec2(h,w); }
+    }
+    vec2 ts=vec2(P[2],P[3]);
+    uint seed=uint(P[9]);
+    float jitter=0.03f*(hash_f(0,seed^0xA31u)-0.5f);
+    float vertical=0.03f*(hash_f(0,seed^0xA32u)-0.5f);
+    vec2 uv;
+    if (P[31]>0.5f) {
+        float aspect=span.x/span.y, textureAspect=ts.x/ts.y;
+        vec2 window=vec2(min(1.0f,aspect/textureAspect),min(1.0f,textureAspect/aspect));
+        vec2 unit=q/span;
+        uint flip=uint(P[34]);
+        if (!aging && (flip&1u)!=0u) unit.x=1.0f-unit.x;
+        if (!aging && (flip&2u)!=0u) unit.y=1.0f-unit.y;
+        uv=(1.0f-window)*vec2(P[32],P[33])+unit*window;
+    } else if (P[10]>0.5f) {
+        float scale=max(span.x/ts.x,span.y/ts.y)*P[6]/1.2f;
+        uv=((q-(span-ts*scale)*0.5f)/scale)/ts+vec2(jitter,vertical);
+    } else {
+        float scale=span.y/ts.y*P[6];
+        uv=vec2((q.x-(P[5]+jitter)*span.x)/(scale*ts.x)+P[11],
+                  (q.y-(span.y-ts.y*scale)*0.5f)/(scale*ts.y)+vertical);
+    }
+    vec3 light=wide_sample(uint(ts.x),uint(ts.y),uv);
+    if (aging) {
+        float aspect=span.x/span.y, textureAspect=ts.x/ts.y;
+        vec2 window=vec2(min(1.0f,aspect/textureAspect),min(1.0f,textureAspect/aspect));
+        vec2 footprint=0.25f*window/span;
+        light=0.25f*(wide_sample(uint(ts.x),uint(ts.y),uv+footprint)+
+                    wide_sample(uint(ts.x),uint(ts.y),uv-footprint)+
+                    wide_sample(uint(ts.x),uint(ts.y),uv+vec2(footprint.x,-footprint.y))+
+                    wide_sample(uint(ts.x),uint(ts.y),uv+vec2(-footprint.x,footprint.y)));
+    }
+    if (P[8]>0.0f && !aging) {
+        float radius=0.025f*min(ts.x,ts.y)*P[8]*P[8];
+        vec2 dx=vec2(radius/ts.x,0),dy=vec2(0,radius/ts.y);
+        light=0.4f*light+0.15f*(wide_sample(uint(ts.x),uint(ts.y),uv-dx)+
+              wide_sample(uint(ts.x),uint(ts.y),uv+dx)+wide_sample(uint(ts.x),uint(ts.y),uv-dy)+
+              wide_sample(uint(ts.x),uint(ts.y),uv+dy));
+    }
+    vec3 result=original;
+    float peak=max(light.x,max(light.y,light.z));
+    if (film>1e-6f && peak>1e-8f) {
+        float strength=P[4];
+        float tail=aging ? 0.0f : clamp((strength-0.7f)/0.3f,0.0f,1.0f);
+        float gain=aging ? strength : min(strength/0.7f,1.0f)+3.0f*tail*tail;
+        vec3 encoded=wide_encode(wide_matrix(original,13u));
+        vec3 screen=encoded+max(1.0f-encoded,0.0f)*clamp(light*gain,0.0f,1.0f);
+        float white=smoothstep(0.0f,1.0f,tail)*smoothstep(0.12f,0.65f,peak);
+        screen=mix(screen,max(screen,1.0f),white);
+        result=mix(original,wide_matrix(wide_decode(screen),22u),film);
+    }
+    dst[3*i]=result.x;dst[3*i+1]=result.y;dst[3*i+2]=result.z;
+}

@@ -1,0 +1,27 @@
+#version 450
+// Windows Vulkan adaptation of nodes.metal · spk_highlight_headroom
+layout(local_size_x=256) in;
+layout(std430,set=0,binding=0) readonly buffer Slot0 { float x[]; };
+layout(std430,set=0,binding=1) readonly buffer Slot1 { float p[]; };
+layout(std430,set=0,binding=2) readonly buffer Slot2 { uint n[]; };
+layout(std430,set=0,binding=3) buffer Slot3 { float dst[]; };
+float spk_smoothstep01(float t) {
+    t = clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+void main() {
+    uint i = (gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x);
+    if (i >= n[0]) return;
+    vec3 v = vec3(x[3 * i], x[3 * i + 1], x[3 * i + 2]);
+    float m = max(v.x, max(v.y, v.z));
+    float g = 1.0f;
+    if (m > 0.0f) {
+        float lm = log2(m);
+        float near_clip = spk_smoothstep01((lm + log2(p[0]) - p[1]) * p[2]);
+        float over_floor = spk_smoothstep01((lm + log2(p[4]) - p[5]) * p[6]);
+        g = exp2(p[3] * near_clip * over_floor);
+    }
+    dst[3 * i] = v.x * g;
+    dst[3 * i + 1] = v.y * g;
+    dst[3 * i + 2] = v.z * g;
+}
