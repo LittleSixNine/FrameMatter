@@ -1,3 +1,5 @@
+import {useActionMenu} from '../controls/controls';
+import {cropGeometry,printGeometry} from '@shared/effects';
 // Canvas.tsx — the picture: WebGL2 draw, fit / 100 % / zoom / pan, the crop
 // tool's overlay, the before/after split, the histogram and the tier badge.
 //
@@ -13,7 +15,7 @@ import {
   type Point,
   GEOMETRY_DEFAULT,
   centre,
-  handleAt,
+  handleAt,constrained,straightened,unrotated,MIN_SIDE,
   moved,
   outputPoint,
   outputSize,
@@ -29,7 +31,7 @@ import { clamp } from '@shared/params';
 import { GLRenderer, type DrawState } from './glRenderer';
 import { frameImages } from '../state/frames';
 import {
-  beginGesture,pickAt,
+  beginGesture,replaceSlot,pickAt,zoomToFit,zoomTo,resetCrop,setPages,
   noteFitZoom,
   noteCanvasPx,
   sessionStore,
@@ -88,6 +90,7 @@ export function computeLayout(
 }
 
 export function Canvas() {
+  const actions=useActionMenu();
   const { tz } = useI18n();
   const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -97,8 +100,9 @@ export function Canvas() {
   const [histogram, setHistogram] = useState<Histogram | null>(null);
   const uploaded = useRef({ print: null as unknown, original: null as unknown });
 
+  const exposureGain=useSession(s=>s.exposureGain);
   const imageVersion = useSession((s) => s.imageVersion);
-  const geometry = useSession((s) => s.sidecar.geometry);
+  const geometry = useSession((s) => s.tool==='crop'?cropGeometry(s.sidecar):printGeometry(s.sidecar));
   const picker=useSession(s=>s.picker);
   const adjustments = useSession(s=>finalGrade(s.sidecar.params,s.sidecar.adjustments));
   const nativeSize = useSession((s) => s.nativeSize);
@@ -108,6 +112,7 @@ export function Canvas() {
   const comparePosition = useSession((s) => s.comparePosition);
   const showingOriginal = useSession((s) => s.showingOriginal);
   const badge = useSession((s) => s.badge);
+  const hasFrames = useSession(s => s.frames.length > 0);
   const selection = useSession((s) => s.selection);
   const batch = useSession((s) => s.batchExporting);
   const exportOpen = useSession((s) => s.exportOpen);
@@ -144,7 +149,7 @@ export function Canvas() {
   const paper=sheet?.id===id&&!cropping?sheet:undefined;
   const img=frameImages.print;
   const factor=img&&nativeSize?Math.max(nativeSize.width,nativeSize.height)/Math.max(img.width,img.height):1;
-  const native = edge&&img?{width:Math.round(img.width*factor),height:Math.round(img.height*factor)}:nativeSize ?? (frameImages.print ? { width: frameImages.print.width, height: frameImages.print.height } : null);
+  const native = edge&&!cropping&&img?{width:Math.round(img.width*factor),height:Math.round(img.height*factor)}:nativeSize ?? (frameImages.print ? { width: frameImages.print.width, height: frameImages.print.height } : null);
   const layout =
     native && size.width > 0
       ? computeLayout(
@@ -206,11 +211,11 @@ export function Canvas() {
       sourceSize: layout.native,
       adjustments,
       compare: showingOriginal ? 2 : comparing ? 1 : 0,
-      split: comparePosition,
+      exposureGain,split: comparePosition,
       surround: SURROUND,
     };
     r.draw(state);
-  }, [imageVersion, layout?.zoom, layout?.offset.x, layout?.offset.y, size, geometry, adjustments, cropping, comparing, comparePosition, showingOriginal, layout,paper]);
+  }, [exposureGain,imageVersion, layout?.zoom, layout?.offset.x, layout?.offset.y, size, geometry, adjustments, cropping, comparing, comparePosition, showingOriginal, layout,paper]);
 
   // The output, small: navigator and histogram (the canvas's frame, trap 33).
   useEffect(() => {
@@ -256,7 +261,7 @@ export function Canvas() {
           sourceSize: layout.native,
           adjustments,
           compare: showingOriginal ? 2 : comparing ? 1 : 0,
-          split: comparePosition,
+          exposureGain,split: comparePosition,
           surround: SURROUND,
         });
     }, 60);
@@ -267,6 +272,7 @@ export function Canvas() {
   // ---- pointer
   const drag = useRef<
     | null
+    | {kind:'draw'|'rotate'; start:Point;g:Geometry}
     | { kind: 'pan'; x: number; y: number; cx: number; cy: number }
     | { kind: 'crop'; handle: CropHandle; start: Point; g: Geometry }
     | {kind:'overlay';start:Point;x:number;y:number}
@@ -291,11 +297,49 @@ export function Canvas() {
   );
 
   const isEffects=useSettings(s=>s.inspector==='effects'&&!s.rightCollapsed);
+  const slotAt=useCallback((x:number,y:number)=>{
+    const pair=sessionStore.getState().sidecar.params.pair;
+    if(!pair||!isEffects||batch||cropping||!wrap.current?.contains(document.elementFromPoint(x,y)))return;
+    const pos=toSource(x,y);
+    if(!pos||pos.x<0||pos.x>1||pos.y<0||pos.y>1)return;
+    return (pair.turned?pos.y:pos.x)<.5?'left' as const:'right' as const;
+  },[isEffects,batch,cropping,toSource]);
+  useEffect(()=>{
+    function drop(event:Event){
+      const {x,y,path}=(event as CustomEvent).detail;
+      const slot=slotAt(x,y);
+      if(slot){event.preventDefault();void replaceSlot(slot,path)}
+    }
+    window.addEventListener('framematter-photo-drop',drop);
+    return ()=>window.removeEventListener('framematter-photo-drop',drop);
+  },[slotAt]);
+  const [turnCursor,setTurnCursor]=useState(false);
+  const [alt,setAlt]=useState(false);
+  const pickDelay=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  useEffect(()=>()=>clearTimeout(pickDelay.current),[selection,picker]);
+  useEffect(()=>{
+    if(!cropping){setTurnCursor(false);setAlt(false);return}
+    const key=(e:KeyboardEvent)=>setAlt(e.altKey);
+    const clear=()=>setAlt(false);
+    window.addEventListener('keydown',key);window.addEventListener('keyup',key);window.addEventListener('blur',clear);
+    return ()=>{window.removeEventListener('keydown',key);window.removeEventListener('keyup',key);window.removeEventListener('blur',clear)};
+  },[cropping]);
+  function hover(pos:Point|null){
+    const frame=frameImages.print;
+    let hoverValue:number|undefined;
+    if(frame&&pos&&pos.x>=0&&pos.x<=1&&pos.y>=0&&pos.y<=1){
+      const i=4*(Math.floor(pos.y*(frame.height-1))*frame.width+Math.floor(pos.x*(frame.width-1)));
+      hoverValue=(.2126*frame.data[i]!+.7152*frame.data[i+1]!+.0722*frame.data[i+2]!)/255;
+    }
+    if(sessionStore.getState().hoverValue!==hoverValue)sessionStore.setState({hoverValue});
+  }
+  const pickStart=useRef<{x:number;y:number;selection:typeof selection}|null>(null);
   const onPointerDown = (e: React.PointerEvent) => {
     if (!layout || batch) return;
     if(picker&&e.button===0){
-      const pos=toSource(e.clientX,e.clientY);
-      if(pos)void pickAt(pos.x,pos.y);
+      clearTimeout(pickDelay.current);
+      pickStart.current={x:e.clientX,y:e.clientY,selection};
+      e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
     (e.target as Element).setPointerCapture?.(e.pointerId);
@@ -304,10 +348,10 @@ export function Canvas() {
       if (!s) return;
       const tol = (12 * size.dpr) / layout.zoom;
       const h = handleAt(geometry, s, layout.native, tol);
-      if (h) {
-        beginGesture();
-        drag.current = { kind: 'crop', handle: h, start: s, g: geometry };
-      }
+      beginGesture();
+      drag.current = e.altKey||!h
+        ? {kind:e.altKey?'draw':'rotate',start:s,g:geometry}
+        : {kind:'crop',handle:h,start:s,g:geometry};
       return;
     }
     const pair=sessionStore.getState().sidecar.params.pair;
@@ -338,7 +382,34 @@ export function Canvas() {
 
   const onPointerMove = (e: React.PointerEvent) => {
     const d = drag.current;
-    if (!d || !layout) return;
+    if(!layout)return;
+    if(!d){
+      const pos=toSource(e.clientX,e.clientY);
+      if(cropping){
+        setAlt(e.altKey);
+        setTurnCursor(!!pos&&!handleAt(geometry,pos,layout.native,12*size.dpr/layout.zoom));
+      }
+      hover(pos);return;
+    }
+    if(d.kind==='draw'||d.kind==='rotate'){
+      const pos=toSource(e.clientX,e.clientY);
+      if(!pos)return;
+      const g=d.g,img=layout.native;
+      if(d.kind==='rotate'){
+        const c=centre(g);
+        const bearing=(pt:Point)=>Math.atan2((pt.y-c.y)*img.height,(pt.x-c.x)*img.width);
+        const delta=(bearing(pos)-bearing(d.start))*180/Math.PI;
+        const angle=g.angle-((delta+540)%360-180);
+        setGeometry(()=>straightened(g,angle,img),{coalesce:true});
+      }else{
+        const a=unrotated(g,d.start,img),b=unrotated(g,pos,img);
+        const w=Math.abs(a.x-b.x),h=Math.abs(a.y-b.y);
+        if(w*img.width<=MIN_SIDE||h*img.height<=MIN_SIDE)return;
+        const x=(d.start.x+pos.x-w)/2,y=(d.start.y+pos.y-h)/2;
+        setGeometry(()=>constrained({...g,crop:{x,y,width:w,height:h}},img),{coalesce:true});
+      }
+      return;
+    }
     if(d.kind==='overlay'){
       const pos=toSource(e.clientX,e.clientY);
       if(pos)setParams(p=>({...p,doubleExposure:{...p.doubleExposure,
@@ -376,27 +447,42 @@ export function Canvas() {
     }
   };
 
-  const onPointerUp = () => {
+  const onPointerUp = (e:React.PointerEvent) => {
+    const start=pickStart.current;pickStart.current=null;
+    if(start&&picker&&start.selection===selection&&e.type==='pointerup'&&Math.hypot(e.clientX-start.x,e.clientY-start.y)<3){
+      const pos=toSource(e.clientX,e.clientY);
+      if(pos&&e.detail<2)pickDelay.current=setTimeout(()=>{
+        if(sessionStore.getState().selection===selection&&sessionStore.getState().picker===picker)void pickAt(pos.x,pos.y);
+      },260);
+    }
     drag.current = null;
   };
 
-  const onWheel = (e: React.WheelEvent) => {
+  const changeZoom = (e: React.MouseEvent, factor:number, absolute=false) => {
     if (!layout || cropping || !wrap.current) return;
     const rect = wrap.current.getBoundingClientRect();
     const px = (e.clientX - rect.left) * size.dpr;
     const py = (e.clientY - rect.top) * size.dpr;
     const ou = { x: (px - layout.offset.x) / layout.outSize.width, y: (py - layout.offset.y) / layout.outSize.height };
-    const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
+
     const zoom = clamp(layout.zoom * factor, Math.min(layout.fitZoom, 0.05), 16);
     const outW = layout.out.width * zoom;
     const outH = layout.out.height * zoom;
     // Keep the output point under the pointer where it is.
     const cx = clamp(ou.x - (px - layout.viewport.width / 2) / outW, 0, 1);
     const cy = clamp(ou.y - (py - layout.viewport.height / 2) / outH, 0, 1);
-    if (zoom <= layout.fitZoom * 1.0001 && factor < 1) setView({ fit: true, cx: 0.5, cy: 0.5 });
+    if (!absolute && zoom <= layout.fitZoom * 1.0001 && factor < 1) setView({ fit: true, cx: 0.5, cy: 0.5 });
     else setView({ fit: false, zoom, cx, cy });
   };
 
+  const onWheel=(e:React.WheelEvent)=>{
+    if(!layout||cropping||batch)return;
+    if(e.ctrlKey||e.altKey||e.metaKey){changeZoom(e,Math.exp(-e.deltaY*(e.ctrlKey?.01:.0015)));return}
+    if(view.fit)return;
+    const unit=e.deltaMode===1?16:e.deltaMode===2?layout.viewport.height:1;
+    const dx=e.shiftKey&&!e.deltaX?e.deltaY:e.deltaX,dy=e.shiftKey&&!e.deltaX?0:e.deltaY;
+    setView({cx:clamp(view.cx+dx*size.dpr*unit/layout.outSize.width,0,1),cy:clamp(view.cy+dy*size.dpr*unit/layout.outSize.height,0,1)});
+  };
   // Space held: the original (one draw).
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -416,7 +502,9 @@ export function Canvas() {
     };
   }, []);
 
-  const cursor = picker||cropping ? 'crosshair' : tool === 'hand' ? 'grab' : 'default';
+  const cursor = cropping&&turnCursor&&!alt&&!picker
+    ? 'url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2224%22 height=%2224%22%3E%3Cpath fill=%22none%22 stroke=%22black%22 stroke-width=%224%22 d=%22M19 14A8 8 0 1 1 18 7M18 1V8H11%22/%3E%3Cpath fill=%22none%22 stroke=%22white%22 stroke-width=%222%22 d=%22M19 14A8 8 0 1 1 18 7M18 1V8H11%22/%3E%3C/svg%3E") 12 12, crosshair'
+    : picker||cropping ? 'crosshair' : tool === 'hand' ? 'grab' : 'default';
   const css = (v: number) => v / size.dpr;
 
   return (
@@ -428,12 +516,39 @@ export function Canvas() {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onPointerLeave={()=>{hover(null);setTurnCursor(false)}}
       onWheel={onWheel}
+      onDoubleClick={e=>{clearTimeout(pickDelay.current);if(layout&&!batch&&!cropping&&selection){
+        if(!view.fit&&view.zoom===1)zoomToFit();else changeZoom(e,1/layout.zoom,true);
+      }}}
+      onContextMenu={e=>{
+        const slot=slotAt(e.clientX,e.clientY),pair=sessionStore.getState().sidecar.params.pair;
+        if(pair&&slot){
+          sessionStore.setState({hole:slot});
+          const other=slot==='left'?'right':'left';
+          actions.show(e,[
+            {label:tz('Replace photo…','替换照片…'),run:()=>void replaceSlot(slot)},
+            {label:tz('Swap','换位'),run:()=>setParams(p=>p.pair===pair?{...p,pair:{...pair,left:pair.right,right:pair.left}}:p)},
+            {label:tz('Clear frame','清空这一格'),disabled:!pair[other]||!pair[slot],run:()=>setParams(p=>p.pair===pair?{...p,pair:{...pair,[slot]:null}}:p)}
+          ]);return;
+        }
+        if(selection&&!batch&&!cropping)actions.show(e,[
+        {label:tz('Fit','适合窗口'),run:zoomToFit},
+        {label:'100%',run:()=>zoomTo(1)},
+        {label:tz('Reset crop','重置裁剪'),run:resetCrop},
+        {label:tz('Export…','导出…'),run:()=>setPages({exportOpen:true})}
+      ])}}
       data-testid="canvas"
     >
+      {actions.menu}
       <canvas ref={canvas} className="canvas-gl" />
       {glError && <div className="canvas-message">{tz('This display cannot draw the picture (WebGL2): ', '此显示无法绘制画面（WebGL2）：') + glError}</div>}
-      {!selection && !glError && <div className="canvas-message">{tz('Open a folder or drop photographs here (Ctrl+O).', '打开文件夹或把照片拖到这里（Ctrl+O）。')}</div>}
+      {!selection && !glError && (hasFrames
+        ? <div className="canvas-message">{tz('Select a photograph below.', '请在下方选择一张照片。')}</div>
+        : <div className="canvas-message empty-canvas" data-testid="empty-canvas">
+            {tz('Drop photos here', '将照片拖放至此')}
+          </div>
+      )}
       {layout && cropping && <CropOverlay layout={layout} geometry={geometry} dpr={size.dpr} />}
       {layout && comparing && !cropping && (
         <div

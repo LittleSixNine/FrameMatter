@@ -30,7 +30,24 @@
 #include <unordered_map>
 #include <vector>
 
+#include <atomic>
+#include <map>
 namespace spk::gpu {
+using TimingTotals=std::map<std::string,std::pair<uint64_t,double>>;
+static TimingTotals node_totals;
+static std::mutex node_mutex;
+static std::atomic<bool> timing_available{false}, time_nodes{false};
+TimingTotals node_timings(int action,bool& supported,bool& enabled) {
+    std::lock_guard lock(node_mutex);
+    supported=timing_available;
+    if(action>=0) {
+        time_nodes=action && supported;
+        node_totals.clear();
+    }
+    enabled=time_nodes;
+    return node_totals;
+}
+
 
 struct Buffer {
     VkBuffer handle = VK_NULL_HANDLE;
@@ -135,6 +152,7 @@ public:
                 if (p.layout) vkDestroyPipelineLayout(device_, p.layout, nullptr);
                 if (p.descriptors) vkDestroyDescriptorSetLayout(device_, p.descriptors, nullptr);
             }
+            if (timestamps_) vkDestroyQueryPool(device_,timestamps_,nullptr);
             if (command_pool_) vkDestroyCommandPool(device_, command_pool_, nullptr);
             vkDestroyDevice(device_, nullptr);
         }
@@ -205,6 +223,8 @@ public:
                     best_score = score;
                     physical_ = candidate;
                     queue_family_ = i;
+                    timestamp_bits_=families[i].timestampValidBits;
+                    timing_available=timestamp_bits_!=0 && properties.limits.timestampPeriod>0;
                     properties_ = properties;
                 }
                 break;
@@ -585,15 +605,43 @@ public:
         }
         vkUpdateDescriptorSets(device_, uint32_t(writes.size()), writes.data(), 0, nullptr);
 
+        // Dispatch is synchronous, and dispatch_mutex_ covers query reuse.
+        if(time_nodes && timestamp_bits_ && !timestamps_){
+            VkQueryPoolCreateInfo info{};
+            info.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            info.queryType=VK_QUERY_TYPE_TIMESTAMP;
+            info.queryCount=2;
+            if(vkCreateQueryPool(device_,&info,nullptr,&timestamps_)!=VK_SUCCESS){
+                timestamps_=VK_NULL_HANDLE; timing_available=false;time_nodes=false;
+            }
+        }
+        const bool sample=time_nodes && timestamps_;
         const bool submitted = submit_sync([&](VkCommandBuffer command) {
                 device_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                 vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout,
                                         0, 1, &set, 0, nullptr);
+                if(sample){
+                    vkCmdResetQueryPool(command,timestamps_,0,2);
+                    vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamps_,0);
+                }
                 vkCmdDispatch(command, uint32_t(groups_x), uint32_t(groups_y), 1);
+                if(sample)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamps_,1);
             }, "Vulkan compute dispatch", error);
         vkDestroyDescriptorPool(device_, descriptor_pool, nullptr);
+        if(submitted && sample){
+            uint64_t ticks[2]{};
+            if(vkGetQueryPoolResults(device_,timestamps_,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS){
+                const uint64_t mask=UINT64_MAX>>(64-timestamp_bits_);
+                const double ms=double((ticks[1]-ticks[0])&mask)*properties_.limits.timestampPeriod/1e6;
+                std::lock_guard record(node_mutex);
+                if(time_nodes){
+                    auto& t=node_totals[kernel];
+                    ++t.first;t.second+=ms;
+                }
+            }
+        }
         return submitted;
     }
 
@@ -1019,6 +1067,8 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
+    uint32_t timestamp_bits_ = 0;
+    VkQueryPool timestamps_=VK_NULL_HANDLE;
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     std::unordered_map<std::string, ComputePipeline> pipelines_;
     mutable std::mutex buffers_mutex_;

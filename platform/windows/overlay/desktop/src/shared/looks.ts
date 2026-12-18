@@ -1,4 +1,4 @@
-import {applyClip,CLIPBOARD_GROUPS,type ClipboardGroup} from './clipboard';
+import {applyClip,DEFAULT_GROUPS,CLIPBOARD_GROUPS,type ClipboardGroup} from './clipboard';
 import {decodeSidecar,newSidecar,type Sidecar} from './sidecar';
 import {jsonEqual} from './params';
 
@@ -12,7 +12,7 @@ export function capture(sc:Sidecar,includeSecond=false):Sidecar {
   const {params,adjustments,decode}=sc;
   const clean=newSidecar();
   return {...clean,params:{...params,pair:null,doubleExposure:includeSecond?params.doubleExposure:clean.params.doubleExposure,filmEdge:{...params.filmEdge,
-    frameNumber:0,frameSeed:1,cameraSeed:1,seeded:false,framing:'',pair:false,edgeText:''}},
+    gateCrop:undefined,frameNumber:0,frameSeed:1,cameraSeed:1,seeded:false,framing:'',pair:false,edgeText:''}},
     adjustments,decode};
 }
 export function readLooks(text:string):Look[]{
@@ -23,7 +23,11 @@ export function readLooks(text:string):Look[]{
     if(!x||typeof x.id!=='string'||ids.has(x.id)||typeof x.name!=='string'||!x.name.trim()||
         !(x.settings??x).params?.filmStock)throw Error('Invalid preset');
     ids.add(x.id);
-    const groups:Scope[]=x.groups??(x.includedGroups?[...x.includedGroups,...(x.includesEffects?['effects']:[])]:x.settings?[...CLIPBOARD_GROUPS,'postDev']:standard);
+    const groups:Scope[]=x.groups??(x.settings||x.includedGroups?[
+      ...(x.includedGroups??[...DEFAULT_GROUPS,'postDev']),
+      ...(x.includesEffects===true?['effects']:[]),
+      ...(x.includesSecondPhoto===true?['secondPhoto']:[]),
+    ]:standard);
     if(!Array.isArray(groups)||!groups.length||groups.some(g=>![...CLIPBOARD_GROUPS,'effects','postDev','secondPhoto'].includes(g)))throw Error('Unknown preset group');
     return {id:x.id,name:x.name,category:typeof x.category==='string'?x.category:'',star:!!(x.star??x.favorite),groups,
       legacy:x.legacy??!x.settings,settings:capture(decodeSidecar(x.settings??x),groups.includes('secondPhoto'))};
@@ -31,7 +35,7 @@ export function readLooks(text:string):Look[]{
 }
 export function projectLook(look:Look,target:Sidecar):Sidecar{
   const has=(group:Scope)=>look.groups.includes(group);
-  const groups=CLIPBOARD_GROUPS.filter(has);
+  const groups=DEFAULT_GROUPS.filter(has);
   const out=applyClip({groups,settings:look.settings,sourceName:look.name},target);
   const s=look.settings.params, t=target.params;
   const p={...out.params};
@@ -39,13 +43,13 @@ export function projectLook(look:Look,target:Sidecar):Sidecar{
   // These fields travelled inside the broad r07 clipboard groups. New
   // presets have a separate effects switch; frame identity always stays local.
   const fx=has('effects')?s:t;
-  const {frameNumber,frameSeed,cameraSeed,seeded,edgeText,framing,pair}=t.filmEdge;
-  p.filmEdge={...fx.filmEdge,frameNumber,frameSeed,cameraSeed,seeded,edgeText,framing,pair};
-  p.diffusion=fx.diffusion;p.scratches=fx.scratches;p.paperBorder=fx.paperBorder;
+  const {frameNumber,frameSeed,cameraSeed,gateSeed,gateSampleDivisor,rollOffset,seeded,edgeText,framing,pair}=t.filmEdge;
+  p.filmEdge={...fx.filmEdge,gateCrop:t.filmEdge.gateCrop,frameNumber,frameSeed,cameraSeed,gateSeed,gateSampleDivisor,rollOffset,seeded,edgeText,framing,pair};
+  p.diffusion=fx.diffusion;p.scratches=fx.scratches;p.paperBorder=t.paperBorder;
   p.doubleExposure=has('secondPhoto')?s.doubleExposure:t.doubleExposure;p.pair=t.pair;
   p.dateBack=look.legacy?s.dateBack:t.dateBack;
   p.contrastMask=look.legacy?s.contrastMask:t.contrastMask;
-  p.ageAmount=fx.ageAmount;p.ageIndex=fx.ageIndex;p.leakAmount=fx.leakAmount;p.leakIndex=fx.leakIndex;
+  p.leaksEnabled=fx.leaksEnabled;p.wideEnabled=fx.wideEnabled;p.ageEnabled=fx.ageEnabled;p.ageFlip=fx.ageFlip;p.ageBorder=fx.ageBorder;p.ageRotation=fx.ageRotation;p.wide=fx.wide;p.ageAmount=fx.ageAmount;p.ageIndex=fx.ageIndex;p.leakAmount=fx.leakAmount;p.leakIndex=fx.leakIndex;
   if(has('scenePlacement')){
     const sl=s.placementIsRight?s.sceneLatitudeOther:s.sceneLatitude;
     const key=t.placementIsRight?'sceneLatitudeOther':'sceneLatitude';

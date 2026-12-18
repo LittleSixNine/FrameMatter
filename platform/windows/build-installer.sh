@@ -8,8 +8,9 @@ if test -x "$tool/bin/makensis"; then
   export PATH="$tool/bin:$PATH"
 fi
 work="$(mktemp -d "$PWD/setup.XXXXXX")"
-unzip -q "$PWD/packages/FrameMatter-Windows-0.1-x64.zip" -d "$work"
-app="$work/FrameMatter-Windows-0.1-x64"
+trap 'rm -rf -- "$work"' EXIT
+unzip -q "$PWD/packages/FrameMatter-Windows-0.1.1-x64.zip" -d "$work"
+app="$work/FrameMatter-Windows-0.1.1-x64"
 python3 - "$app" > "$work/files.nsh" <<'PY'
 from pathlib import Path
 import sys
@@ -19,7 +20,7 @@ for p in sorted(base.rglob('*'),reverse=True):
     assert '$' not in rel and '"' not in rel
     print(('RMDir' if p.is_dir() else 'Delete')+' "$INSTDIR\\'+rel+'"')
 PY
-out="$PWD/packages/FrameMatter-Windows-0.1-x64-Setup.exe"
+out="$PWD/packages/FrameMatter-Windows-0.1.1-x64-Setup.exe"
 makensis -V2 -DAPPDIR="$app" -DOUTFILE="$out" -DMANIFEST="$work/files.nsh" -DICON="$PWD/snapshot/desktop/src-tauri/icons/icon.ico" "$here/installer.nsi"
 file "$out"
 shasum -a 256 "$out"

@@ -56,7 +56,14 @@ export function tauriPlatform(): Platform {
     },
     onDrop(cb) {
       const un = getCurrentWebview().onDragDropEvent((e) => {
-        if (e.payload.type === 'drop') cb(e.payload.paths);
+        if(e.payload.type!=='drop')return;
+        const {paths,position}=e.payload;
+        if(paths.length===1&&position){
+          const event=new CustomEvent('framematter-photo-drop',{cancelable:true,
+            detail:{path:paths[0],x:position.x/window.devicePixelRatio,y:position.y/window.devicePixelRatio}});
+          if(!window.dispatchEvent(event))return;
+        }
+        cb(paths);
       });
       return () => void un.then((f) => f());
     },

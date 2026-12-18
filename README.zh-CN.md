@@ -54,7 +54,7 @@ FrameMatter 是基于 **Hanze Qiu** 的 [SpektraLab](https://github.com/JamesQiu
 
 ### Windows x64
 
-从 [Windows 0.1 发布页](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1) 下载安装程序，或完整解压便携版 ZIP 后运行 `FrameMatter.exe`。需要 Microsoft Edge WebView2 运行时和支持 Vulkan 的显卡及驱动。两种发行包均未签名，请核对 `SHA256SUMS.txt`。另见 [Windows 构建说明](platform/windows/README.md)和[半格文件互通](platform/windows/PairTransfer.md)。
+从 [Windows 0.1.1 发布页](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1.1) 下载安装程序，或完整解压便携版 ZIP 后运行 `FrameMatter.exe`。需要 Microsoft Edge WebView2 运行时和支持 Vulkan 的显卡及驱动。两种发行包均未签名，请核对 `SHA256SUMS.txt`。另见 [Windows 构建说明](platform/windows/README.md)和[半格文件互通](platform/windows/PairTransfer.md)。
 
 ### macOS
 

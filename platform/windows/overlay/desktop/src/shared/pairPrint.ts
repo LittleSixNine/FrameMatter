@@ -87,7 +87,7 @@ export async function finishPair<T extends Uint8Array|Uint16Array>(session:strin
   }
 }
 export async function pairPreview(sid:string,p:FilmParams,a:Adjustments,tier:'full'|'live',reprint=false){
-  const render=(again:boolean)=>host().render(sid,tier,{noFilm:p.noFilm,reprint:again});
+  const render=(again:boolean)=>host().render(sid,tier,{noFilm:p.noFilm,pictureMask:p.filmEdge.active&&!p.noFilm&&!p.pair,reprint:again});
   const frame=await render(reprint);
 
   await finishPair(sid,p,a,frame.data,frame.width,frame.height,frame.displayLut?PROPHOTO_MID_GREY:SRGB_MID_GREY,async()=>(await render(true)).data);

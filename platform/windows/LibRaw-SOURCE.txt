@@ -1,1 +1,1 @@
-FrameMatter Windows links LibRaw 0.22.2 under LGPL 2.1. Source and rebuild instructions for the host and replacement library are available at https://github.com/LittleSixNine/FrameMatter/tree/windows-v0.1/platform/windows and https://github.com/LibRaw/LibRaw/tree/0.22.2 .
+FrameMatter Windows links LibRaw 0.22.2 under LGPL 2.1. Source and rebuild instructions for the host and replacement library are available at https://github.com/LittleSixNine/FrameMatter/tree/main/platform/windows and https://github.com/LibRaw/LibRaw/tree/0.22.2 .

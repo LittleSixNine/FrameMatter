@@ -1,6 +1,6 @@
+import {useActionMenu} from '../controls/controls';
 import { settingsStore, useSettings } from '../state/settings';
-import { openDialog } from './actions';
-import { TransferGlyph } from './TopBar';
+import { openDialog, openFilesDialog } from './actions';
 // Filmstrip.tsx — one cell per frame (`Panels/Filmstrip.swift`). Each shows
 // the **whole** photograph, turned and flipped, with the outside of the crop
 // under an 82 % mask (Capture One's behaviour; ARCHITECTURE §7.7): the live
@@ -17,8 +17,23 @@ import { type Geometry, GEOMETRY_DEFAULT } from '@shared/geometry';
 import { thumbnailGeometryPlan } from '@shared/surfaces';
 import { t, tz } from '../i18n';
 
-import {createPair} from '../state/session';
+import {platform} from '../platform';
+import {createPair,forgetPair,sessionStore,select,resetOtherFrame,resetParams,resetAdjustments} from '../state/session';
+function StripIcon({path}: {path:string}) {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+    strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={path}/>
+  </svg>;
+}
+
 export function Filmstrip() {
+  const actions=useActionMenu();
+  const importButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const show = () => importButton.current?.click();
+    window.addEventListener('framematter-import', show);
+    return () => window.removeEventListener('framematter-import', show);
+  }, []);
   const all = useSession(s => s.frames);
   const processed = useSession(s => s.processed);
   const current = useSession(s => s.sidecar.state);
@@ -31,33 +46,37 @@ export function Filmstrip() {
   const live = useSession((s) => s.sidecar.geometry);
   const saved = useSession((s) => s.savedGeometry);
   const batch = useSession((s) => s.batchExporting);
-  useSyncExternalStore(
-    (cb) => thumbs.onChange(cb),
-    () => thumbVersion(),
-  );
-  const drag=useRef<{path:string;x:number}|null>(null);
+  useThumbUpdates();
+  const drag=useRef<{path:string;x:number;last?:string}|null>(null);
   const moved=useRef(false);
   const strip = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = strip.current?.querySelector('.thumb.open');
-    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    el?.scrollIntoView({ block: 'nearest', inline: 'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth' });
   }, [selection,collapsed,sort,filter]);
   return (
     <footer data-testid="filmstrip">
       <div className="strip-controls">
-        <button onClick={() => void openDialog()} disabled={batch} data-testid="open-button" title={t('helpOpen')+' (Ctrl+O)'}><TransferGlyph down/>{tz('Import','导入')}</button>
+        <button ref={importButton} aria-haspopup="menu" onClick={e => actions.show(e, [
+          {label:tz('Open Photographs…','打开照片…'), run:() => void openFilesDialog()},
+          {label:tz('Open Folder…','打开文件夹…'), run:() => void openDialog()},
+        ])} disabled={batch} data-testid="open-button" title={t('helpOpen')+' (Ctrl+O)'}><StripIcon path="M8 1.5v8m-3-3 3 3 3-3M2 9v3q0 1.5 1.5 1.5h9Q14 13.5 14 12V9"/>{tz('Import','导入')}</button>
         <label>
-          <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor"><path d="M0 4H16M3 8h10m-8 4h6"/></svg>
+          <StripIcon path="M1.5 4h13M4 8h8M6.5 12h3"/>
           <select value={filter} aria-label={tz('Filter','筛选')} onChange={e => settingsStore.getState().set('stripFilter',e.target.value as typeof filter)}>
             <option value="all">{tz('All photos','全部照片')}</option>
             <option value="processed">{tz('Processed','已处理')}</option>
             <option value="pending">{tz('Pending','待处理')}</option>
           </select>
         </label>
-        <label>
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"><path d="M4 15V1L1 4m3-3 3 3m5-3v14l-3-3m3 3 3-3"/></svg>
+        <label className="strip-sort" data-order={sort}>
+          <StripIcon path={sort==='manual' ? 'M2 4h12M2 8h12M2 12h12' :
+            sort==='asc' ? 'M2 4h3M2 8h5M2 12h7M12 13V3m-2.5 2.5L12 3l2.5 2.5' :
+            'M2 4h7M2 8h5M2 12h3M12 3v10m-2.5-2.5L12 13l2.5-2.5'}/>
+          <span aria-hidden="true">{sort==='manual' ? tz('Custom order','自定义顺序') : tz('Filename','文件名')}</span>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeLinecap="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
           <select value={sort} aria-label={tz('Sort','排序')} onChange={e => settingsStore.getState().set('stripSort',e.target.value as typeof sort)}>
-            <option value="asc">{tz('Filename ↑','文件名 ↑')}</option><option value="desc">{tz('Filename ↓','文件名 ↓')}</option><option value="manual">{tz('Custom order','自定义顺序')}</option>
+            <option value="asc">{tz('Filename (ascending)','文件名（升序）')}</option><option value="desc">{tz('Filename (descending)','文件名（降序）')}</option><option value="manual">{tz('Custom order','自定义顺序')}</option>
           </select>
         </label>
         <button className="btn" data-testid="pair" disabled={batch||!selection||selection.endsWith('.spektrapair')} onClick={()=>void createPair()}>＋ {tz('Half frame','半格')}</button>
@@ -70,19 +89,49 @@ export function Filmstrip() {
       <button className="strip-chevron" onClick={() => selectRelative(-1)} disabled={batch} aria-label="Previous">
         <ChevronLeft />
       </button>
+      {actions.menu}
       <div className="filmstrip-cells" ref={strip}>
         {frames.length === 0 && <span className="caption">{all.length ? tz('No matching frames','没有符合条件的照片') : t('statusEmptyFilmstrip').replace('⌘O', 'Ctrl+O')}</span>}
         {frames.map((f) => (
           <div
+            onContextMenu={e=>{
+              if(batch)return;
+              const activate=async(run:()=>void)=>{
+                if(f.path!==selection)await select(f.path);
+                if(sessionStore.getState().selection===f.path)run();
+              };
+              actions.show(e,[
+                {label:tz('Show in folder','在文件夹中显示'),run:()=>void platform().reveal(f.path)},
+                f.path.endsWith('.spektrapair')?
+                  {label:tz('Remove pair from list','从列表移除半格'),run:()=>void activate(forgetPair)}:
+                  {label:tz('New half-frame pair','新建半格拼接'),run:()=>void activate(()=>void createPair())},
+                {label:tz('Reset settings','重置设置'),run:()=>{
+                  if(sessionStore.getState().selection!==f.path)void resetOtherFrame(f.path);
+                  else {resetParams();resetAdjustments()}
+                }}
+              ]);
+            }}
             key={f.path}
             className={'thumb' + (f.path === selection ? ' open' : '') + (picked.includes(f.path) ? ' picked' : '')}
             onPointerDown={e=>{moved.current=false;if(!batch&&e.button===0){drag.current={path:f.path,x:e.clientX};e.currentTarget.setPointerCapture(e.pointerId)}}}
             onPointerCancel={()=>{drag.current=null}}
-            onPointerUp={e=>{
-              const start=drag.current;drag.current=null;
+            onPointerUp={()=>{drag.current=null}}
+            onPointerMove={e=>{
+              const start=drag.current;
+              if(!start||Math.abs(e.clientX-start.x)<=6&&!moved.current)return;
               const target=document.elementFromPoint(e.clientX,e.clientY)?.closest<HTMLElement>('.thumb')?.dataset.path;
-              if(start&&target&&start.path!==target&&Math.abs(e.clientX-start.x)>6){
+              if(!target||target===start.last)return;
+              start.last=target;
+              if(start.path!==target){
+                const strip=e.currentTarget.parentElement!;
+                const old=new Map(Array.from(strip.children,item=>[item,item.getBoundingClientRect().left] as const));
                 moved.current=true;moveFrame(start.path,target);
+                if(!matchMedia('(prefers-reduced-motion: reduce)').matches)requestAnimationFrame(()=>{
+                  old.forEach((x,item)=>{
+                    const dx=x-item.getBoundingClientRect().left;
+                    if(item.isConnected&&dx)item.animate([{transform:'translateX('+dx+'px)'},{transform:'none'}],{duration:150,easing:'ease-out'});
+                  });
+                });
               }
             }}
             onClick={(e)=>{if(!moved.current)click(f.path,e.ctrlKey||e.metaKey,e.shiftKey)}}
@@ -105,6 +154,10 @@ export function Filmstrip() {
 let version = 0;
 thumbs.onChange(() => version++);
 const thumbVersion = () => version;
+const listenThumbs=(cb:()=>void)=>thumbs.onChange(cb);
+export function useThumbUpdates(){
+  return useSyncExternalStore(listenThumbs,thumbVersion);
+}
 
 const CELL_H = 110;
 

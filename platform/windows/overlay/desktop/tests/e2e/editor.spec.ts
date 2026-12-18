@@ -4,6 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
 
 async function openRoll(page: Page) {
   await page.goto('/?open=&allFeatures=1');
+  await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full', { timeout: 20_000 });
 }
 
@@ -408,6 +409,9 @@ test('range, manual order, restart and half frame keyboard shortcut',async({page
   await frames.first().dragTo(frames.nth(2));
   await expect(frames.nth(2)).toHaveAttribute('data-path',name!);
   await page.reload();
+  await expect(page.locator('.thumb.open')).toHaveCount(0);
+  await frames.first().click();
+  await expect(page.getByTestId('tier-badge')).toHaveText('full');
   await expect(frames.nth(2)).toHaveAttribute('data-path',name!);
   await page.keyboard.press('Control+j');
   await expect(frames).toHaveCount(9);

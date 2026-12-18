@@ -5,10 +5,12 @@ import {useSettings} from '../state/settings';
 import {tz} from '../i18n';
 import {LookPreview} from './LookPreview';
 
+import {ClipboardSection} from './LeftRail';
 const storage='framematter.windows.looks.v1';
 const titles:Record<Scope,[string,string]>={
   filmAndPaper:['Film and paper','胶片与相纸'],exposure:['Exposure','曝光'],whiteBalance:['White balance','白平衡'],
   filmEffects:['Film effects','胶片效果'],printEffects:['Print effects','相纸效果'],scenePlacement:['Scene placement','场景置位'],
+  perspective:['RAW perspective','RAW 透视'],rawInterpretation:['RAW interpretation','RAW 解释'],
   secondPhoto:['Include second photo path','包含双重曝光第二张照片路径'],postDev:['Post-development','后期调色'],effects:['Effects · edges, leaks and wear','效果 · 片边、漏光与做旧'],
 };
 function load(){
@@ -56,7 +58,7 @@ export function Presets({creating,onClose}:{creating:boolean;onClose:()=>void}){
     const groups=data.getAll('scope') as Scope[];
     const id=editing&&!copy?editing.id:crypto.randomUUID();
     if(copy&&name===editing?.name)name+=tz(' Copy',' 副本');
-    if(!name||!groups.length||looks.some(x=>x.id!==id&&x.name.toLowerCase()===name.toLowerCase())){
+    if(!name||!groups.length||looks.some(x=>x.id!==id&&x.category.trim().toLowerCase()===String(data.get('category')).trim().toLowerCase()&&x.name.toLowerCase()===name.toLowerCase())){
       say(tz('Use a unique name and select at least one group.','请填写不重复的名称并至少选择一项。'));return;
     }
     const x:Look={name,id,category:String(data.get('category')).trim(),star:editing?.star??false,groups,settings:capture(sc,groups.includes('secondPhoto'))};
@@ -69,6 +71,7 @@ export function Presets({creating,onClose}:{creating:boolean;onClose:()=>void}){
   return <div className="presets" onKeyDown={e=>{
     if(e.key==='Escape'&&(menu||creating||editing)){e.stopPropagation();e.preventDefault();close()}
   }}>
+    <div className="clipboard-controls"><ClipboardSection/></div>
     <input type="search" placeholder={tz('Search presets','搜索预设')} value={search} onChange={e=>setSearch(e.target.value)}/>
     <div className="preset-filters">
       <button aria-pressed={!star} onClick={()=>setStar(false)}>{tz('All','全部')}</button>
@@ -111,7 +114,7 @@ export function Presets({creating,onClose}:{creating:boolean;onClose:()=>void}){
       <input name="category" list="categories" defaultValue={editing?.category??category} placeholder={tz('Category','分类 · 可输入新分类')}/>
       <datalist id="categories">{categories.map(c=><option key={c} value={c}/>)}</datalist>
       <b>{tz('Include adjustments','保存范围')}</b>
-      {(Object.keys(titles) as Scope[]).map(g=><label key={g}><input name="scope" type="checkbox" defaultChecked={(editing?.groups??standard).includes(g)} value={g}/>{tz(...titles[g])}</label>)}
+      {(Object.keys(titles) as Scope[]).filter(g=>g!=='perspective'&&g!=='rawInterpretation').map(g=><label key={g}><input name="scope" type="checkbox" defaultChecked={(editing?.groups??standard).includes(g)} value={g}/>{tz(...titles[g])}</label>)}
       <div className="look-actions"><button type="button" onClick={close}>{tz('Cancel','取消')}</button>
         {editing&&<button type="button" disabled={!ready} onClick={e=>commit(e.currentTarget.form!,true)}>{tz('Save as new','另存为')}</button>}
         <button type="submit" disabled={!ready}>{editing?tz('Update preset','更新原预设'):tz('Save','保存')}</button></div>

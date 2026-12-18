@@ -90,6 +90,7 @@ export function isRawPath(path: string): boolean {
 }
 
 export interface WireDecode {
+  lens_correction?: boolean;
   perspective?:{vertical:number;horizontal:number};
   composition?:unknown;
   white_balance?: { mode: 'as_shot' } | { mode: 'custom'; temperature_k: number; tint: number };
@@ -98,7 +99,10 @@ export interface WireDecode {
 /** `open.decode` / `redecode.decode` for a RAW; null for anything else (the host refuses it there). */
 export function decodeWire(d: DecodeSettings, isRaw: boolean): WireDecode | null {
   if (!isRaw) return null;
-  const correction=d.perspective&&(d.perspective.vertical||d.perspective.horizontal)?{perspective:d.perspective}:{};
+  const correction={
+    ...(d.lensCorrection ? {lens_correction:true} : {}),
+    ...(d.perspective && (d.perspective.vertical || d.perspective.horizontal) ? {perspective:d.perspective} : {}),
+  };
   if (modeOf(d) === 'As Shot') return { ...correction,white_balance: { mode: 'as_shot' } };
   const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
   return { ...correction,white_balance: { mode: 'custom', temperature_k: clamp(d.temperature, 2000, 50000), tint: clamp(d.tint, -150, 150) } };

@@ -34,10 +34,13 @@ export interface Settings {
   filmstripCollapsed: boolean;
   leftWidth: number;
   rightWidth: number;
+  sectionHeights: Record<string,number>;
   collapsedSections: Record<string, boolean>;
   lastFolder: string | null;
   stockList:boolean; fastPaper:boolean; alternate:boolean; artwork:Record<string,string>;
-  settingsPage: 'general' | 'memory' | 'covers' | 'rendering' | 'diagnostics';
+  jobLog:boolean;
+  gpuTimings:boolean;
+  settingsPage: 'agents'|'general' | 'memory' | 'covers' | 'rendering' | 'diagnostics';
 }
 
 export const SETTINGS_DEFAULT: Settings = {
@@ -54,13 +57,14 @@ export const SETTINGS_DEFAULT: Settings = {
   filmstripCollapsed: false,
   leftWidth: 254,
   rightWidth: 288,
+  sectionHeights:{},
   collapsedSections: {
     hsl:true, channelMixer:true, perspective:true, sceneCurve:true, film:true, print:true, grain:true, enlarger:true, wb2:true, exposure2:true, colorbalance:true,
     diffusion:true,double:true,wear:true,border:true,filmEdge:true, dateBack:true, textures:true, toneMask:true, clipboard:true, scenePlacement:true,
   },
   lastFolder: null,
   stockList:false, fastPaper:false, alternate:false, artwork:{},
-  settingsPage: 'general',
+  gpuTimings:false,jobLog:false,settingsPage: 'general',
 };
 
 const KEY = 'ui2.settings';
@@ -80,7 +84,7 @@ export function loadSettings(storage: Pick<Storage, 'getItem'> | null): Settings
     if (!inspectorTabs.includes(s.inspector) || s.inspector === 'crop') s.inspector = 'film';
     if(!['asc','desc','manual'].includes(s.stripSort))s.stripSort='asc';
     if(!['all','processed','pending'].includes(s.stripFilter))s.stripFilter='all';
-    if(!['general','covers','rendering','memory','diagnostics'].includes(s.settingsPage))s.settingsPage='general';
+    if(!['general','covers','rendering','memory','diagnostics','agents'].includes(s.settingsPage))s.settingsPage='general';
     if(![64,256,1024].includes(s.thumbLimit))s.thumbLimit=256;
     if(![0,128,512,2048].includes(s.diskMB))s.diskMB=512;
     s.rightWidth = railWidth(s.rightWidth);

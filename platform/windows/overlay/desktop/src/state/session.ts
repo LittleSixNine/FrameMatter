@@ -21,7 +21,7 @@ import { useStore } from 'zustand';
 import type { HelloResult, HostState, FileMetadata, Tier } from '@shared/protocol';
 import {
   type FeatureGate,
-  type FilmParams,
+  dateText, exposureLine,cameraFor,type FilmParams,
   type FilmSide,
   ALL_FEATURES,
   FILM_FRAME_CUSTOM,
@@ -39,9 +39,9 @@ import { type DecodeSettings, type Sidecar, decodeSidecar, encodeSidecar, newSid
 import {pairPreview,separate} from '@shared/pairPrint';
 import {invoke} from '@tauri-apps/api/core';
 import {encodePair,decodePair,pairSources} from '@shared/pairFile';
-import { holeDefault,sourceRequest,type Hole } from '@shared/effects';
+import { cutsFrame,gates,cropGeometry,onFilm,holeDefault,sourceRequest,type Hole } from '@shared/effects';
 import { isRawPath, modeOf } from '@shared/whiteBalance';
-import { type ClipboardGroup, type SettingsClip, CLIPBOARD_GROUPS, applyClip, clipChanges } from '@shared/clipboard';
+import { type ClipboardGroup, type SettingsClip, storedGroups, applyClip, clipChanges } from '@shared/clipboard';
 import { EMPTY_CATALOG, type StockCatalog, loadCatalog } from '@shared/stocks';
 import { HostCallError, host } from '../host/client';
 import { type FileEntry, joinPath, baseName, dirName, platform } from '../platform';
@@ -61,11 +61,10 @@ export interface ViewState {
   cy: number;
 }
 
-export interface UndoEntry {
-  params: FilmParams;
-  adjustments: Adjustments;
-  geometry: Geometry;
-  decode: DecodeSettings;
+export type UndoEntry = Pick<Sidecar,'params'|'adjustments'|'geometry'|'decode'|'solvedEV'|'placementNeedsFit'>;
+
+function historyEntry({params,adjustments,geometry,decode,solvedEV,placementNeedsFit}:Sidecar):UndoEntry {
+  return {params,adjustments,geometry,decode,solvedEV,placementNeedsFit};
 }
 
 export interface SessionState {
@@ -92,13 +91,17 @@ export interface SessionState {
   metadata: FileMetadata | null;
   /** The open frame's kind as the host decoded it (`raw`, `tiff`, …); null until it lands. */
   proPhoto:boolean;
+  hoverValue?:number;
   picker:'neutral'|'curve'|null;
   frameKind: string | null;
   /** A decode-setting change (white balance) is being re-decoded. */
   redecoding: boolean;
+  exposureGain?:number;
   imageVersion: number;
   badge: Tier | null;
   developing: boolean;
+  openingPath: string | null;
+  printActivity: 'running' | 'waiting' | null;
   status: string;
   lastError: string | null;
   // view
@@ -144,6 +147,8 @@ const INITIAL: SessionState = {
   imageVersion: 0,
   badge: null,
   developing: false,
+  openingPath: null,
+  printActivity: null,
   status: '',
   lastError: null,
   tool: 'select',
@@ -156,7 +161,7 @@ const INITIAL: SessionState = {
   undo: [],
   redo: [],
   clipboard: null,
-  clipboardGroups: [...CLIPBOARD_GROUPS],
+  clipboardGroups: storedGroups(),
   exportOpen: false,
   settingsOpen: false,
   aboutOpen: false,
@@ -176,12 +181,40 @@ const set = (p: Partial<SessionState>) => sessionStore.setState(p);
 // 400 ms after the last edit and is dropped if anything moved meanwhile.
 
 let sentParams: FilmParams | null = null;
+// Keep scrubs out of the document, undo stack and export path. Only the
+// canvas sees the gain, until a print with the committed exposure lands.
+let presentedEV:number|undefined;
+let exposureDraft: { sid: string; params: FilmParams; ev: number } | null = null;
+
+
+export function previewLatitude(sid: string, ev: number) {
+  const s = get();
+  if (sid !== s.engineSession || s.batchExporting || s.sidecar.params.pair || s.sidecar.params.noFilm) return;
+  if (exposureDraft?.sid === sid && exposureDraft.ev === ev) return;
+  exposureDraft = { sid, params: s.sidecar.params, ev };
+  set({exposureGain:2**((ev-(presentedEV??s.sidecar.params.exposureCompensationEV))/2.2)});
+}
+
+export function finishLatitude(sid: string, commit: boolean) {
+  if (exposureDraft?.sid !== sid) return;
+  const {params, ev} = exposureDraft;
+  exposureDraft = null;
+  const s = get();
+  if (s.engineSession !== sid) return;
+  if (commit && !s.batchExporting && s.sidecar.params === params && ev !== params.exposureCompensationEV) {
+    lastUndoAt = -Infinity;
+    setParams(p => ({ ...p, exposureCompensationEV: ev }));
+    lastUndoAt = -Infinity;
+  } else set({exposureGain:1});
+}
+
 let wantedGen = 0;
 let inFlight = false;
 let fullTimer: ReturnType<typeof setTimeout> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let lastUndoAt = 0;
 let openGen = 0;
+let selectionRequest = 0;
 const FULL_DELAY_MS = 400;
 
 function noteError(op: string, e: unknown) {
@@ -194,6 +227,7 @@ function previewEdge() {
   return settingsStore.getState().previewLongEdge;
 }
 
+const pairExif=new Map<string,FileMetadata>();
 function wireParams(p: FilmParams) {
   return { ...fullDelta(p, get().gate), preview_long_edge: previewEdge() };
 }
@@ -219,13 +253,41 @@ export async function requestPrint(): Promise<void> {
   const sid = get().engineSession;
   if (!sid) return;
   inFlight = true;
+  set({ printActivity: 'running' });
+  let needsFull = false;
   try {
     for (;;) {
       const gen = wantedGen;
       const s = get();
       if (s.engineSession !== sid) return;
-      const want = s.sidecar.params;
-      const {decode}=sourceRequest(s.selection!,s.sidecar,isRawFrame());
+      const framing=s.tool==='crop'&&cutsFrame(s.sidecar);
+      let params = s.sidecar.params;
+      const imprint=params.dateBack;
+      if(params.filmEdge.active||imprint.active){
+        let first=s.metadata,second:FileMetadata|null=null;
+        if(params.pair){
+          const lookup=async(path?:string)=>{
+            if(!path)return null;
+            const saved=pairExif.get(path);
+            if(saved)return saved;
+            const metadata=(await host().probe(path)).metadata;
+            if(get().engineSession===sid)pairExif.set(path,metadata);
+            return metadata;
+          };
+          [first,second]=await Promise.all([lookup(params.pair.left?.path),lookup(params.pair.right?.path)]);
+          if(get().engineSession!==sid)return;
+          if(gen!==wantedGen)continue;
+        }
+        const stamp=(m:FileMetadata|null)=>imprint.customText??(imprint.stamp||m?.datetime_original?dateText(imprint.stamp||m!.datetime_original!,imprint.order):imprint.text);
+        params={...params,filmEdge:{...params.filmEdge,fNumber:first?.aperture??0},
+          dateBack:{...imprint,camera:params.pair?'135_half':cameraFor(params.filmFormatMM,aspectOf()),
+            dataText:exposureLine(first)||imprint.dataText,text:stamp(first),
+            textB:params.pair?(imprint.face==='data'?exposureLine(second):stamp(second)):imprint.textB}};
+      }
+      const want = framing
+        ? {...params, dateBack:{...params.dateBack,active:false}, filmEdge:{...params.filmEdge,active:false}}
+        : params;
+      const {decode}=sourceRequest(s.selection!,{...s.sidecar,params:want},isRawFrame());
       const key=JSON.stringify(decode);
       const changed=key!==sentDecode&&(!!decode?.composition||!!sentDecode?.includes('"composition"'));
       if(changed){
@@ -235,6 +297,16 @@ export async function requestPrint(): Promise<void> {
           if(get().engineSession!==sid)return;
           sentDecode=key;
           set({nativeSize:{width:r.width,height:r.height},sourceError:false});
+          if(framing&&get().tool==='crop'&&onFilm(get().sidecar)){
+            const sc=get().sidecar,g=cropGeometry(sc);
+            const [a,b]=gates[sc.params.filmEdge.format]??gates['135']!;
+            const w=r.width*g.crop.width,h=r.height*g.crop.height;
+            const orientation=sc.params.filmEdge.orientation;
+            const ratio=(orientation?orientation>0:w>=h)?a/b:b/a;
+            const width=Math.min(w,h*ratio)/r.width,height=Math.min(h,w/ratio)/r.height;
+            const gateCrop={...g,lockedRatio:ratio,crop:{width,height,x:g.crop.x+(g.crop.width-width)/2,y:g.crop.y+(g.crop.height-height)/2}};
+            set({sidecar:{...sc,params:{...sc.params,filmEdge:{...sc.params.filmEdge,gateCrop}}}});
+          }
           void updateOriginal(sid,key);
           if(gen!==wantedGen)continue;
         }catch(e){
@@ -258,7 +330,7 @@ export async function requestPrint(): Promise<void> {
         await host().setParams(sid, d.delta);
         sentParams = want;
       }
-      if (refit && s.gate.sceneLatitude && (sl.highlightPullBack || sl.shadowPullBack || sl.active || s.sidecar.placementNeedsFit)) {
+      if (!framing && refit && s.gate.sceneLatitude && (sl.highlightPullBack || sl.shadowPullBack || sl.active || s.sidecar.placementNeedsFit)) {
         const response = await host().sceneLatitude(sid, { highlight_pull_back: sl.highlightPullBack, shadow_pull_back: sl.shadowPullBack });
         if (get().engineSession !== sid) return;
         if (get().sidecar.params !== want) continue;
@@ -317,18 +389,34 @@ export async function requestPrint(): Promise<void> {
       if(gen!==wantedGen)continue;
       if(!!r.displayLut!==get().proPhoto)set({proPhoto:!!r.displayLut});
       frameImages.print = r;
-      set({ imageVersion: get().imageVersion + 1, badge: 'preview', sourceError:false,status: '' });
-      if (gen === wantedGen) break;
+      presentedEV=want.exposureCompensationEV;
+      const exposureGain=exposureDraft?.sid===sid?2**((exposureDraft.ev-presentedEV)/2.2):1;
+      set({ exposureGain,imageVersion: get().imageVersion + 1, badge: 'preview', sourceError:false,status: '' });
+      const sc = get().sidecar;
+      if (!framing && gen === wantedGen && sc.state !== 'processed') {
+        set({ sidecar: { ...sc, state: 'processed' } });
+        scheduleSave();
+      }
+      if (gen === wantedGen) {
+        const size = get().nativeSize;
+        needsFull = !size || Math.max(size.width, size.height) > previewEdge();
+        break;
+      }
     }
   } catch (e) {
     if(get().engineSession===sid){
-      set({sourceError:true});
+      set({sourceError:true,exposureGain:1});
       noteError(tz('Render', '渲染'), e);
     }
     return;
   } finally {
     inFlight = false;
-    if(get().batchExporting)set({});
+    if (get().engineSession === sid) {
+      set({ printActivity: needsFull && !get().batchExporting ? 'waiting' : null });
+    } else if (get().engineSession) {
+      // A replacement frame may have opened while the old preview was draining.
+      void requestPrint();
+    }
   }
   scheduleFull();
 }
@@ -348,11 +436,12 @@ async function renderFull(gen: number) {
   const native = s.nativeSize;
   // A frame no larger than the preview edge is already at its own size.
   if (native && Math.max(native.width, native.height) <= previewEdge()) {
-    set({ badge: 'full' });
+    set({ badge: 'full', printActivity: null });
     await refreshThumb();
     return;
   }
   inFlight = true;
+  set({ printActivity: 'running' });
   try {
     const t0 = performance.now();
     const r = await pairPreview(sid,s.sidecar.params,s.sidecar.adjustments,'full');
@@ -360,14 +449,14 @@ async function renderFull(gen: number) {
     if (gen !== wantedGen || get().engineSession !== sid) return;
     frameImages.print = r;
     platform().log('info', `session: full render ${r.width}x${r.height} landed in ${Math.round(performance.now() - t0)} ms`);
-    set({ imageVersion: get().imageVersion + 1, badge: 'full' });
+    set({ imageVersion: get().imageVersion + 1, badge: 'full', printActivity: null });
     await refreshThumb();
   } catch (e) {
-    noteError(tz('Full render', '全尺寸渲染'), e);
+    if (gen === wantedGen && get().engineSession === sid) noteError(tz('Full render', '全尺寸渲染'), e);
   } finally {
     inFlight = false;
-    if(get().batchExporting)set({});
     if (gen !== wantedGen) void requestPrint();
+    else if (get().engineSession === sid) set({ printActivity: null });
   }
 }
 
@@ -383,24 +472,100 @@ async function refreshThumb() {
 
 // -------------------------------------------------------------- persistence
 
+let dirty = false;
+let saving: Promise<boolean> | null = null;
+
+// Poll only the active record's directory entry. Replacement by rename does
+// not invalidate the watch. Never reopen or hash the RAW on an idle tick.
+let acknowledged:unknown;
+let watching=false;
+function comparable(raw:unknown){
+  if(!raw||typeof raw!=='object')return null;
+  return {...raw,source:null};
+}
+function observeEdits(){
+  if(watching||platform().kind!=='tauri')return;
+  watching=true;
+  let key='',stamp='',changed=0,running=false;
+  setInterval(async()=>{
+    const s=get(),path=s.selection,gen=openGen;
+    if(running||!path||!s.engineSession||s.sidecar.params.pair||s.batchExporting||s.developing||s.redecoding||s.tool==='crop'||saving||dirty)return;
+    running=true;
+    try{
+      const at=String(gen)+':'+path;
+      const next=await invoke<string>('sidecar_stamp',{image:path});
+      if(get().selection!==path||openGen!==gen)return;
+      if(key!==at||next!==stamp){key=at;stamp=next;changed=performance.now();return}
+      if(!changed||performance.now()-changed<250)return;
+      const raw=await platform().sidecarLoad(path);
+      const current=get();
+      if(gen!==openGen||current.selection!==path||dirty||saving||current.batchExporting||current.sidecar!==s.sidecar)return;
+      changed=0;
+      if(!raw||jsonEqual(comparable(raw),acknowledged))return;
+      const fresh=decodeSidecar(raw);
+      if(fresh.params.pair)return;
+      await seedFrame(fresh,path,current.frames.findIndex(f=>f.path===path));
+      if(gen!==openGen||dirty||saving||get().batchExporting||get().sidecar!==current.sidecar){changed=performance.now();return}
+      acknowledged=comparable(raw);
+      if(jsonEqual(historyEntry(fresh),historyEntry(current.sidecar))&&jsonEqual(fresh.raw,current.sidecar.raw))return;
+      set({sidecar:fresh,savedGeometry:{...current.savedGeometry,[path]:fresh.geometry},undo:[],redo:[],status:tz('External edits loaded','已载入外部修改')});
+      if(!jsonEqual(fresh.decode,current.sidecar.decode))scheduleRedecode();
+      else void requestPrint();
+    }catch(e){
+      changed=0;
+      if(key!==String(gen)+':'+path){key=String(gen)+':'+path;noteError(tz('Watch settings','监听设置'),e)}
+    }finally{running=false}
+  },120);
+}
 function scheduleSave() {
+  dirty = true;
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => void flushSave(), 500);
 }
 
-export async function flushSave(): Promise<void> {
-  if (saveTimer) {
-    clearTimeout(saveTimer);
+// Serialize edits and include the write that a debounce timer already started.
+export async function flushSave(): Promise<boolean> {
+  while (dirty || saving) {
+    if (saving) {
+      if (!await saving) return false;
+      continue;
+    }
+    if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
-  } else return;
-  const s = get();
-  if (!s.selection) return;
-  try {
-    await platform().sidecarSave(s.selection, encodeSidecar(s.sidecar));
-    set({ savedGeometry: { ...get().savedGeometry, [s.selection]: s.sidecar.geometry } });
-  } catch (e) {
-    noteError(tz('Saving settings', '保存设置'), e);
+    dirty = false;
+    const {selection,sidecar} = get();
+    if (!selection) continue;
+    saving = saveFrame(selection,sidecar).finally(()=>{ saving=null; });
+    if (!await saving) return false;
   }
+  return true;
+}
+
+async function saveFrame(path:string,sidecar:Sidecar) {
+  try {
+    const encoded=encodeSidecar(sidecar);
+    await platform().sidecarSave(path,encoded);
+    if(path===get().selection)acknowledged=comparable(JSON.parse(JSON.stringify(encoded)));
+    set({savedGeometry:{...get().savedGeometry,[path]:sidecar.geometry}});
+    return true;
+  } catch(e) {
+    dirty = true;
+    noteError(tz('Saving settings','保存设置'),e);
+    return false;
+  }
+}
+
+export async function canLeaveFrame() {
+  if(await flushSave())return true;
+  const s=get();
+  const discard=await platform().confirm('FrameMatter',tz(
+    'Could not save edits. Discard unsaved changes and continue?',
+    '编辑未能保存。放弃未保存的改动并继续吗？'));
+  if(!discard || get().selection!==s.selection || get().sidecar!==s.sidecar)return false;
+  dirty=false;
+  if(saveTimer)clearTimeout(saveTimer);
+  saveTimer=null;
+  return true;
 }
 
 function pushUndo() {
@@ -408,7 +573,7 @@ function pushUndo() {
   if (now - lastUndoAt < 500) return;
   lastUndoAt = now;
   const sc = get().sidecar;
-  const undo = [...get().undo, { params: sc.params, adjustments: sc.adjustments, geometry: sc.geometry, decode: sc.decode }].slice(-60);
+  const undo = [...get().undo, historyEntry(sc)].slice(-60);
   set({ undo, redo: [] });
 }
 
@@ -437,6 +602,7 @@ export async function applyLook(look:Look,selected=false) {
         try {
           const raw=await platform().sidecarLoad(path);
           const target=raw?decodeSidecar(raw):newSidecar();
+  await seedFrame(target,path,get().frames.findIndex(f=>f.path===path));
           if(!changed(look,target))continue;
           const next=projectLook(look,target);
           await platform().sidecarSave(path,encodeSidecar({...next,state:'stale'}));
@@ -455,6 +621,7 @@ export function setParams(fn: (p: FilmParams) => FilmParams) {
   const s = get();
   if (s.batchExporting) return;
   const next = fn(s.sidecar.params);
+  if(next.pair?.left?.path!==s.sidecar.params.pair?.left?.path||next.pair?.right?.path!==s.sidecar.params.pair?.right?.path)pairExif.clear();
   if (jsonEqual(next, s.sidecar.params)) return;
   const old=s.sidecar.params;
   const discrete=old.filmStock!==next.filmStock||old.printStock!==next.printStock||
@@ -492,12 +659,24 @@ export function setAdjustments(fn: (a: Adjustments) => Adjustments) {
 /** A geometry edit: one draw (and the film format, when a crop re-maps it). */
 export function setGeometry(fn: (g: Geometry) => Geometry, opts: { coalesce?: boolean } = {}) {
   const s = get();
+  if(onFilm(s.sidecar)){
+    const old=cropGeometry(s.sidecar);
+    const gateCrop=fn(old);
+    if(jsonEqual(old,gateCrop))return;
+    if(!opts.coalesce)pushUndo();
+    const params=s.sidecar.params;
+    set({sidecar:{...s.sidecar,params:{...params,filmEdge:{...params.filmEdge,gateCrop}}}});
+    scheduleSave();
+    if(s.tool!=='crop')void requestPrint();
+    return;
+  }
   const next = fn(s.sidecar.geometry);
   if (jsonEqual(next, s.sidecar.geometry)) return;
   if (!opts.coalesce) pushUndo();
   set({ sidecar: { ...s.sidecar, geometry: next }, savedGeometry: s.selection ? { ...s.savedGeometry, [s.selection]: next } : s.savedGeometry });
   scheduleSave();
-  if (settingsStore.getState().recalculateEffectsAfterCrop) recomputeFilmFormat();
+  if(cutsFrame(s.sidecar)&&s.tool!=='crop')void requestPrint();
+  else if (settingsStore.getState().recalculateEffectsAfterCrop) recomputeFilmFormat();
 }
 
 /**
@@ -552,6 +731,7 @@ const REDECODE_DELAY_MS = 350;
 
 function scheduleRedecode() {
   if (decodeTimer) clearTimeout(decodeTimer);
+  if (get().printActivity === 'waiting') set({ printActivity: null });
   // Whatever full render was coming would show the old decode.
   if (fullTimer) clearTimeout(fullTimer);
   wantedGen++;
@@ -579,9 +759,9 @@ async function redecodeNow() {
     set({ nativeSize: { width: r.width, height: r.height }, metadata: r.metadata ?? get().metadata, status: '' });
     void requestPrint();
   } catch (e) {
-    noteError(tz('White balance', '白平衡'), e);
+    if (get().engineSession === sid) noteError(tz('White balance', '白平衡'), e);
   } finally {
-    set({ redecoding: false });
+    if (get().engineSession === sid) set({ redecoding: false });
   }
 }
 
@@ -599,7 +779,7 @@ export function beginGesture() {
 function restore(e: UndoEntry) {
   const s = get();
   const decodeMoved = !jsonEqual(e.decode, s.sidecar.decode);
-  set({ sidecar: { ...s.sidecar, params: e.params, adjustments: e.adjustments, geometry: e.geometry, decode: e.decode } });
+  set({ sidecar: { ...s.sidecar, ...e } });
   scheduleSave();
   if (decodeMoved) scheduleRedecode();
   else void requestPrint();
@@ -610,7 +790,7 @@ export function undo() {
   if (s.batchExporting || !s.selection) return;
   const prev = s.undo[s.undo.length - 1];
   if (!prev) return;
-  const cur = { params: s.sidecar.params, adjustments: s.sidecar.adjustments, geometry: s.sidecar.geometry, decode: s.sidecar.decode };
+  const cur = historyEntry(s.sidecar);
   set({ undo: s.undo.slice(0, -1), redo: [...s.redo, cur] });
   lastUndoAt = 0;
   restore(prev);
@@ -622,7 +802,7 @@ export function redo() {
   if (s.batchExporting || !s.selection) return;
   const next = s.redo[s.redo.length - 1];
   if (!next) return;
-  const cur = { params: s.sidecar.params, adjustments: s.sidecar.adjustments, geometry: s.sidecar.geometry, decode: s.sidecar.decode };
+  const cur = historyEntry(s.sidecar);
   set({ redo: s.redo.slice(0, -1), undo: [...s.undo, cur] });
   lastUndoAt = 0;
   restore(next);
@@ -630,7 +810,7 @@ export function redo() {
 
 // ------------------------------------------------------------ film format
 
-function aspectOf(): number {
+export function aspectOf(): number {
   const n = get().nativeSize;
   if (!n) return 1.5;
   const g = get().sidecar.geometry;
@@ -684,50 +864,89 @@ export function setSideLengthMM(mm: number) {
 
 // ------------------------------------------------------------------ library
 
-export async function openFolder(dir: string) {
-  if (get().batchExporting) return;
-  try {
-    const files = await platform().listImages(dir);
-    await setLibrary(dir, files);
-    settingsStore.getState().set('lastFolder', dir);
-    if (files[0]) await select(files[0].path);
-  } catch (e) {
-    noteError(tz('Opening the folder', '打开文件夹'), e);
-  }
-}
+// Explicit opens replace the roll. File drops build it one batch at a time.
+const pathKey = (path: string) => path.includes('\\') || /^[a-z]:\//i.test(path)
+  ? path.replaceAll('/', '\\').toLowerCase() : path;
 
-/** One door for dropped, argv and dialog paths (`Session.dropped(files:)`). */
-export async function openPaths(paths: string[]) {
-  if (get().batchExporting || !paths.length) return;
-  try {
-    const projects=paths.filter(p=>/\.spektrapair$/i.test(p));
-    if(projects.length){
-      for(const path of projects)await importPair(path);
+let dropQueue = Promise.resolve();
+export function dropPaths(paths: string[]) {
+  if (!paths.length || get().batchExporting) return Promise.resolve();
+  // Do not let two simultaneous directory expansions overwrite one another.
+  const task = dropQueue.then(async () => {
+    if (get().batchExporting) return;
+    const known = new Map(get().frames.map(f => [pathKey(f.path), f.path]));
+    if (paths.every(path => known.has(pathKey(path)))) {
+      if (paths.length === 1) click(known.get(pathKey(paths[0]!))!);
       return;
     }
-    const entries = await platform().expandPaths(paths);
-    if (!entries.length) {
+    await openSelection(paths, undefined, true);
+  });
+  dropQueue = task.catch(e => noteError(tz('Import', '导入'), e));
+  return dropQueue;
+}
+
+export function openFolder(dir: string) {
+  return openSelection([dir], dir);
+}
+
+export function openPaths(paths: string[]) {
+  return openSelection(paths);
+}
+
+let libraryRequest = 0;
+async function openSelection(paths: string[], directory?: string, append = false) {
+  if (get().batchExporting || !paths.length) return;
+  const request = ++libraryRequest;
+  try {
+    const project = paths.find(p => /\.spektrapair$/i.test(p));
+    if (project) return await importPair(project);
+    const expanded = directory ? await platform().listImages(directory) : await platform().expandPaths(paths);
+    if (request !== libraryRequest || get().batchExporting) return;
+    if (directory || (paths.length === 1 && expanded.length > 1)) {
+      expanded.sort((a,b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+    }
+    const unique = new Map<string, FileEntry>();
+    for (const file of expanded) {
+      const key = pathKey(file.path);
+      if (!unique.has(key)) unique.set(key, file);
+    }
+    const files = [...unique.values()];
+    const first = files[0];
+    if (!first) {
       set({ status: tz('Nothing there FrameMatter can open.', '没有 FrameMatter 能打开的文件。') });
       return;
     }
-    // One file is "edit this": its folder comes along around it.
-    if (entries.length === 1 && paths.length === 1 && paths[0] === entries[0]!.path) {
-      const dir = dirName(entries[0]!.path);
-      const all = await platform().listImages(dir).catch(() => entries);
-      await setLibrary(dir, all.length ? all : entries);
-      await select(entries[0]!.path);
+    if (append && get().frames.length) {
+      const seen = new Set(get().frames.map(f => pathKey(f.path)));
+      const additions = files.filter(f => !seen.has(pathKey(f.path)));
+      if (additions.length) {
+        const batch = await withPairs(additions);
+        if (request !== libraryRequest || get().batchExporting) return;
+        const state = get();
+        const prefs = settingsStore.getState();
+        const prior = orderedFrames(state, state.sidecar.state, 'all', prefs.stripSort);
+        const frames = prior.concat(batch.filter(f => !seen.has(pathKey(f.path))));
+        prefs.set('stripFilter', 'all');
+        prefs.set('stripSort', 'manual');
+        thumbs.index(frames);
+        set({ frames, thumbVersion: state.thumbVersion + 1 });
+        void platform().setTitle('FrameMatter — ' + tz(frames.length + ' files', frames.length + ' 个文件'));
+        readFrameStates(batch, libraryGeneration);
+      }
+      if (files.length === 1) {
+        const target = get().frames.find(f => pathKey(f.path) === pathKey(first.path));
+        if (target) await select(target.path);
+      }
       return;
     }
-    const known = new Set(get().frames.map((f) => f.path));
-    if (entries.every((e) => known.has(e.path))) {
-      await select(entries[0]!.path);
-      return;
-    }
-    const folder = paths.length === 1 ? paths[0]! : dirName(entries[0]!.path);
-    await setLibrary(folder, entries);
-    await select(entries[0]!.path);
+    const folder = directory ?? dirName(first.path);
+    const title = paths.length === 1 ? baseName(paths[0]!) : tz(files.length + ' files', files.length + ' 个文件');
+    if (!await setLibrary(folder, files, title, request)) return;
+    if (directory) settingsStore.getState().set('lastFolder', directory);
+    // Count the source photographs before inserting saved half-frame projects.
+    if (files.length === 1) await select(first.path);
   } catch (e) {
-    noteError(tz('Opening', '打开'), e);
+    if (request === libraryRequest) noteError(tz('Opening', '打开'), e);
   }
 }
 
@@ -760,9 +979,9 @@ export async function importPair(path?:string){
     const list=await pairs();
     await platform().sidecarSave(key,encodeSidecar(sc));
     await platform().storeWrite('Pairs','index.json',[...list,key]);
-    await setLibrary(home,await platform().listImages(home));
+    if (!await setLibrary(home,await platform().listImages(home))) return;
     await select(key);
-    settingsStore.getState().set('inspector','effects');
+    settingsStore.getState().set('inspector','crop');
     settingsStore.getState().set('rightCollapsed',false);
   }catch(e){noteError(tz('Import pair','导入半格'),e)}
 }
@@ -786,11 +1005,25 @@ export async function makeHole(path:string):Promise<Hole>{
   return {...holeDefault,path,geometry:sc.geometry,decode:sc.decode,ev:sc.params.exposureCompensationEV,auto:sc.params.autoExposure,
     meter:sc.params.autoExposureMethod??'adaptive'};
 }
+export async function replaceSlot(key:'left'|'right',file?:string){
+  const s=get(),pair=s.sidecar.params.pair;
+  if(!pair||s.batchExporting)return;
+  try{
+    const path=file??(await platform().pickFiles(tz('Choose a photo','选择照片')))[0];
+    if(!path)return;
+    await host().probe(path);
+    const hole=await makeHole(path);
+    const current=get();
+    if(current.selection!==s.selection||current.sidecar.params.pair!==pair||current.batchExporting)return;
+    set({hole:key});
+    setParams(p=>({...p,pair:{...pair,[key]:hole}}));
+  }catch(e){noteError(tz('Replace frame','替换照片'),e)}
+}
 export async function createPair(second?:string){
   const s=get(),first=s.selection;
   if(!first||!s.folder||s.sidecar.params.pair||s.batchExporting)return;
   try{
-    await flushSave();
+    if(!await canLeaveFrame())return;
     const other=second??s.picked.find(v=>v!==first&&!v.endsWith('.spektrapair'));
     const [left,right,list]=await Promise.all([makeHole(first),other?makeHole(other):null,pairs()]);
     const path=joinPath(s.folder,'Half-frame-'+Date.now()+'.spektrapair');
@@ -805,7 +1038,7 @@ export async function createPair(second?:string){
     await select(path);
     if(get().selection===path){
       const prefs=settingsStore.getState();
-      prefs.set('inspector','effects');prefs.set('rightCollapsed',false);
+      prefs.set('inspector','crop');prefs.set('rightCollapsed',false);
       if(prefs.collapsedSections.half)prefs.toggleSection('half');
       set({hole:right?'left':'right'});
     }
@@ -825,24 +1058,71 @@ export function sourceReady(){
   return !s.sourceError&&!s.redecoding&&!inFlight&&!!s.selection&&
     sentDecode===JSON.stringify(sourceRequest(s.selection,s.sidecar,isRawFrame()).decode);
 }
-async function setLibrary(folder: string, files: FileEntry[]) {
-  const saved=await pairs().catch(()=>[]);
-  files=files.concat(saved.filter(v=>dirName(v)===folder&&!files.some(f=>f.path===v)).map(pairEntry));
-  await flushSave();
+async function withPairs(input: FileEntry[]) {
+  const files = [...input];
+  const folders = new Set(input.map(f => pathKey(dirName(f.path))));
+  const saved = await pairs().catch(() => []);
+  const projects = [...new Set(saved)].filter(path => folders.has(pathKey(dirName(path))));
+  const sides = await Promise.all(projects.map(path => platform().sidecarLoad(path).catch(() => null)));
+  projects.forEach((path, i) => {
+    const pair = sides[i] ? decodeSidecar(sides[i]).params.pair : null;
+    if (!pair) return;
+    const left = pair.left?.path;
+    const index = left ? files.findIndex(f => pathKey(f.path) === pathKey(left)) : -1;
+    files.splice(index < 0 ? files.length : index + 1, 0, pairEntry(path));
+  });
+  return files;
+}
+
+let libraryGeneration = 0;
+async function setLibrary(folder: string, input: FileEntry[], title = baseName(folder), request = ++libraryRequest) {
+  let files = await withPairs(input);
+  const folders = new Set(input.map(f => pathKey(dirName(f.path))));
+  const stale = () => request !== libraryRequest || get().batchExporting;
+  if (stale()) return false;
+  if (!await canLeaveFrame()) throw Error(tz('Unsaved edits','有未保存的编辑'));
+  if (stale()) return false;
+  ++openGen;
+  ++selectionRequest;
   await closeEngineSession();
+  if (stale()) return false;
   thumbs.reset();
   frameImages.print = null;
   frameImages.original = null;
   try{
     const order:unknown=JSON.parse(localStorage.getItem('frameOrder:'+folder)??'null');
-    if(Array.isArray(order)){
-      const index=new Map(order.map((v,i)=>[v,i]));
-      files.sort((a,b)=>(index.get(a.path)??Infinity)-(index.get(b.path)??Infinity));
+    if (folders.size === 1 && Array.isArray(order) && order.every(v => typeof v === 'string')) {
+      // FrameOrder.ordered: new photos follow their original neighbour,
+      // even when that neighbour was manually moved in an earlier session.
+      const groups = new Map<string, FileEntry[]>(order.map(path => [pathKey(path), []]));
+      const leading: FileEntry[] = [];
+      let group = leading;
+      for (const file of files) {
+        group = groups.get(pathKey(file.path)) ?? group;
+        group.push(file);
+      }
+      files = leading.concat([...groups.values()].flat());
     }
   }catch{ /* A damaged order cannot block opening a roll. */ }
   thumbs.index(files);
-  set({ folder, frames: files, processed: {}, selection: null, picked: [], savedGeometry: {}, thumbVersion: get().thumbVersion + 1, imageVersion: get().imageVersion + 1, badge: null });
-  void platform().setTitle(`FrameMatter — ${baseName(folder)}`);
+  const prefs = settingsStore.getState();
+  prefs.set('stripFilter', 'all');
+  prefs.set('stripSort', files.every((f,i) => !i || files[i-1]!.name.localeCompare(f.name, undefined, {numeric:true}) <= 0) ? 'asc' : 'manual');
+  set({
+    folder, frames: files, processed: {}, selection: null, picked: [], savedGeometry: {},
+    thumbVersion: get().thumbVersion + 1, imageVersion: get().imageVersion + 1,
+    sidecar: newSidecar(), nativeSize: null, metadata: null, frameKind: null, badge: null,
+    hoverValue: undefined, hole: undefined, sourceError: false, proPhoto: false, picker: null,
+    developing: false, redecoding: false, showingOriginal: false, comparing: false,
+    tool: 'select', undo: [], redo: [], status: '', lastError: null,
+    view: { fit: true, zoom: 1, cx: 0.5, cy: 0.5 },
+  });
+  void platform().setTitle('FrameMatter — ' + title);
+  readFrameStates(files, ++libraryGeneration);
+  return true;
+}
+
+function readFrameStates(files: FileEntry[], generation: number) {
   // The thumbnails' crop masks come from each frame's saved geometry.
   void Promise.all(
     files.map(async (f) => {
@@ -851,7 +1131,7 @@ async function setLibrary(folder: string, files: FileEntry[]) {
     }),
   ).then((rows) => {
     const g: Record<string, Geometry> = {};
-    if (get().folder !== folder) return;
+    if (generation !== libraryGeneration) return;
     const processed: Record<string, boolean> = {};
     for (const r of rows) if (r) {
       g[r[0]] = r[1].geometry;
@@ -862,9 +1142,12 @@ async function setLibrary(folder: string, files: FileEntry[]) {
   });
 }
 
-async function closeEngineSession() {
+async function closeEngineSession(openingPath: string | null = null) {
+  exposureDraft = null;
+  presentedEV=undefined;
+  set({exposureGain:1});
   const sid = get().engineSession;
-  set({ engineSession: null });
+  set({ engineSession: null, openingPath, printActivity: null, developing: false, redecoding: false });
   sentParams = null;
   sentDecode = null;
   wantedGen++;
@@ -885,6 +1168,7 @@ export function moveFrame(from:string,to:string){
   frames.splice(j,0,...frames.splice(i,1));
   set({frames});
   prefs.set('stripSort','manual');
+  if (frames.some(f => pathKey(dirName(f.path)) !== pathKey(s.folder!))) return;
   try{localStorage.setItem('frameOrder:'+s.folder,JSON.stringify(frames.map(f=>f.path)))}
   catch(e){noteError(tz('Save order','保存顺序'),e)}
 }
@@ -948,25 +1232,64 @@ export function selectRelative(delta: number) {
  * export run's own door (AGENTS.md trap 34). Everything a person does goes
  * through `click`/`openPaths`, which are.
  */
+// Persist a camera per installation and a frame per source, as Session+FilmEdge does.
+let body=0;
+export async function seedFrame(sc:Sidecar,path:string,index:number){
+  const edge=sc.params.filmEdge;
+  if(edge.seeded)return;
+  if(!body){
+    try{body=Number(localStorage.getItem('filmEdge.bodySeed'))}catch{ /* Use a session seed. */ }
+    if(!Number.isInteger(body)||body<1||body>2147483647){
+      body=1+Math.floor(Math.random()*2147483647);
+      try{localStorage.setItem('filmEdge.bodySeed',String(body))}catch{ /* Keep the in-memory seed. */ }
+    }
+  }
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(path));
+  sc.params={...sc.params,filmEdge:{...edge,cameraSeed:body,frameSeed:new DataView(hash).getUint32(0)&0x7fffffff,
+    frameNumber:index<0?0:index%99+1,seeded:true}};
+}
+
 export async function select(path: string): Promise<void> {
+  // A click back on the active frame supersedes an open waiting for a save,
+  // without cancelling the active frame's own render.
+  const request = ++selectionRequest;
   if (path === get().selection && get().engineSession&&!get().sourceError) return;
   if (get().tool === 'crop') setTool('select');
   if (get().selection) set({ processed: { ...get().processed, [get().selection!]: get().sidecar.state === 'processed' } });
+  const before = openGen;
+  if(!await canLeaveFrame()){
+    if(request===selectionRequest && before===openGen && get().selection)set({picked:[get().selection!]});
+    return;
+  }
+  if(request!==selectionRequest || before!==openGen)return;
   const gen = ++openGen;
-  await flushSave();
-  await closeEngineSession();
+  try {
+    await openFrame(path, gen);
+  } catch (e) {
+    if (gen === openGen) noteError(tz('Opening photo', '打开照片'), e);
+  } finally {
+    if (gen === openGen) set({ openingPath: null });
+  }
+}
+
+async function openFrame(path: string, gen: number) {
+  await closeEngineSession(path);
+  if(gen!==openGen)return;
   frameImages.print = null;
   frameImages.original = null;
   const raw = await platform().sidecarLoad(path).catch(() => null);
   if (gen !== openGen) return;
+  acknowledged=comparable(raw);
   const sidecar = raw ? decodeSidecar(raw) : newSidecar();
+  await seedFrame(sidecar,path,get().frames.findIndex(f=>f.path===path));
+  if(gen!==openGen)return;
   set({
     selection: path,
     picked: get().picked.includes(path) ? get().picked : [path],
     sidecar,
     nativeSize: null,
     metadata: null,
-    hole:undefined,sourceError:false,proPhoto:false,picker:null,frameKind: null,
+    hoverValue:undefined,hole:undefined,sourceError:false,proPhoto:false,picker:null,frameKind: null,
     badge: null,
     undo: [],
     redo: [],
@@ -1024,10 +1347,18 @@ async function develop(path: string, gen: number) {
       void host().close(r.session).catch(() => {});
       return;
     }
+    pairExif.clear();
     sentParams = params;
     sentDecode = JSON.stringify(decode);
-    if(decode?.perspective||decode?.composition)void updateOriginal(r.session,sentDecode);
-    set({ engineSession: r.session, nativeSize: { width: r.width, height: r.height }, metadata: r.metadata, frameKind: r.kind ?? (isRawPath(path) ? 'raw' : null) });
+    if(decode?.lens_correction||decode?.perspective||decode?.composition)void updateOriginal(r.session,sentDecode);
+    set({ engineSession: r.session, openingPath: null, nativeSize: { width: r.width, height: r.height }, metadata: r.metadata, frameKind: r.kind ?? (isRawPath(path) ? 'raw' : null) });
+    const current=get().sidecar;
+    const date=current.params.dateBack;
+    const shot=r.metadata?.datetime_original;
+    if(date.active && !date.stamp && !date.customText && shot && !current.params.pair){
+      const text=dateText(shot,date.order);
+      if(text!==date.text)set({sidecar:{...current,params:{...current.params,dateBack:{...date,text}}}});
+    }
     noteAsShot();
     platform().log(
       'info',
@@ -1036,11 +1367,6 @@ async function develop(path: string, gen: number) {
     recomputeFilmFormat();
     // `recomputeFilmFormat` may have queued a render already.
     if (!inFlight) await requestPrint();
-    const sc = get().sidecar;
-    if (sc.state === 'unprocessed') {
-      set({ sidecar: { ...sc, state: 'processed' } });
-      scheduleSave();
-    }
   } catch (e) {
     if(gen!==openGen)return;
     set({sourceError:true});
@@ -1057,32 +1383,58 @@ export async function solveNow() {
   set({ developing: true, status: tz('Solving…', '正在配光…') });
   try {
     await host().solve(s.engineSession, 'both');
+    if (get().engineSession !== s.engineSession) return;
     // The pack is the engine's now; the user's shifts return to neutral.
     sentParams = null;
     setParams((p) => ({ ...p, yFilterShift: 0, mFilterShift: 0 }));
     void requestPrint();
     set({ status: tz('Solved.', '配光完成。') });
   } catch (e) {
-    noteError(tz('Process', '配光'), e);
+    if (get().engineSession === s.engineSession) noteError(tz('Process', '配光'), e);
   } finally {
-    set({ developing: false });
+    if (get().engineSession === s.engineSession) set({ developing: false });
   }
 }
 
+// Off-canvas reset must not navigate, add undo entries to the current frame,
+// or revive a 0.1 sidecar on the next read. Keep the pair and unknown fields.
+export async function resetOtherFrame(path:string){
+  const start=get();
+  if(start.batchExporting||path===start.selection||!start.frames.some(f=>f.path===path))return;
+  try{
+    const raw=await platform().sidecarLoad(path);
+    if(!raw||get().selection===path||get().batchExporting||get().folder!==start.folder)return;
+    const prior=decodeSidecar(raw),fresh=newSidecar();
+    fresh.raw=prior.raw;
+    fresh.decode={...fresh.decode,rawInterpretation:prior.decode.rawInterpretation};
+    if(prior.params.pair){
+      fresh.params={...fresh.params,pair:prior.params.pair,filmFrame:'Custom',filmSide:'long',filmFormatMM:24,
+        filmEdge:{...fresh.params.filmEdge,format:'135_half',pair:true}};
+    }
+    await platform().sidecarSave(path,encodeSidecar(fresh));
+    if(get().folder!==start.folder)return;
+    thumbs.forgetPrint(path);
+    set({processed:{...get().processed,[path]:false},savedGeometry:{...get().savedGeometry,[path]:fresh.geometry}});
+  }catch(e){noteError(tz('Reset settings','重置设置'),e)}
+}
+
 export function resetParams() {
-  setParams((p) => ({
-    ...p,
-    exposureCompensationEV: 0,
-    autoExposure: true,
-    autoExposureMethod: 'balanced',
-    printBrightnessStops: 0,
-    yFilterShift: 0,
-    mFilterShift: 0,
-    preflashExposure: 0,
-  }));
+  // The Mac keeps paper framing, simulation bypass and pair identity outside FilmParams.
+  setParams(({pair,paperBorder,noFilm,filmEdge}) => {
+    const defaults=newSidecar().params;
+    const {frameSeed,cameraSeed,frameNumber,seeded}=filmEdge;
+    Object.assign(defaults.filmEdge,{frameSeed,cameraSeed,frameNumber,seeded});
+    if(pair){
+      defaults.filmFrame='Custom';
+      defaults.filmSide='long';
+      defaults.filmFormatMM=24;
+      defaults.filmEdge={...defaults.filmEdge,format:'135_half',pair:true};
+    }
+    return {...defaults,pair,paperBorder,noFilm};
+  });
 }
 export function resetAdjustments() {
-  setAdjustments(() => ({ ...ADJUSTMENTS_DEFAULT }));
+  setAdjustments(({enabled}) => ({ ...ADJUSTMENTS_DEFAULT,enabled }));
 }
 export function resetCrop() {
   setGeometry(() => GEOMETRY_DEFAULT);
@@ -1100,46 +1452,59 @@ export function copySettings() {
 }
 
 async function pasteOffline(clip: SettingsClip, path: string): Promise<boolean> {
-  const raw = await platform().sidecarLoad(path).catch(() => null);
+  const raw = await platform().sidecarLoad(path);
   const target = raw ? decodeSidecar(raw) : newSidecar();
-  if (!clipChanges(clip, target)) return false;
-  const next = applyClip(clip, target);
+  await seedFrame(target,path,get().frames.findIndex(f=>f.path===path));
+  if (!clipChanges(clip, target,isRawPath(path))) return false;
+  const next = applyClip(clip, target,isRawPath(path));
   await platform().sidecarSave(path, encodeSidecar({ ...next, state: next.state === 'processed' ? 'stale' : next.state }));
   return true;
 }
 
-export async function pasteSettings() {
-  const s = get();
-  const clip = s.clipboard;
-  if (!clip || !s.selection || s.batchExporting) return;
-  const targets = s.picked.length ? s.picked : [s.selection];
-  let written = 0;
-  for (const p of targets) if (p !== s.selection && (await pasteOffline(clip, p))) written++;
-  if (targets.includes(s.selection) && clipChanges(clip, get().sidecar)) {
-    const next = applyClip(clip, get().sidecar);
-    set({ sidecar: { ...get().sidecar, placementNeedsFit: next.placementNeedsFit } });
-    setParams(() => next.params);
-    const decodeMoved = !jsonEqual(next.decode, get().sidecar.decode);
-    set({ sidecar: { ...get().sidecar, decode: next.decode, placementNeedsFit: next.placementNeedsFit } });
-    if (decodeMoved) scheduleRedecode();
-    else if (next.placementNeedsFit) void requestPrint();
-    written++;
+async function transferSettings(clip: SettingsClip, sync: boolean) {
+  const s=get();
+  if (!s.selection || s.batchExporting || !clip.groups.length) return;
+  const targets=s.picked.length?s.picked:[s.selection];
+  let written=0;
+  const failures:string[]=[];
+  const offline=targets.filter(path=>path!==s.selection);
+  if(offline.length){
+    set({batchExporting:true});
+    try {
+      for(const path of offline){
+        try { if(await pasteOffline(clip,path)) written++; }
+        catch { failures.push(baseName(path)); }
+      }
+    } finally { set({batchExporting:false}); }
   }
-  set({
-    status:
-      written === 0
-        ? tz('Nothing to paste — the frames already have these settings.', '无需粘贴——这些照片已经是这些设置。')
-        : tz(`Pasted ${clip.groups.length} groups onto ${written} frames.`, `已将 ${clip.groups.length} 组设置粘贴到 ${written} 张照片。`),
-  });
+  if(!sync && get().selection===s.selection && targets.includes(s.selection)){
+    const current=get().sidecar;
+    if(clipChanges(clip,current,isRawFrame())){
+      const next=applyClip(clip,current,isRawFrame());
+      lastUndoAt=-Infinity;
+      pushUndo();
+      lastUndoAt=-Infinity;
+      set({sidecar:{...next,state:current.state==='processed'?'stale':current.state}});
+      scheduleSave();
+      if(!jsonEqual(next.decode,current.decode)) scheduleRedecode();
+      else void requestPrint();
+      written++;
+    }
+  }
+  const action=sync?tz('Synced','同步'):tz('Pasted','粘贴');
+  const failed=failures.length;
+  set({status:failed?tz(`${action}: ${written} written, ${failed} failed.`,`${action}成功 ${written} 张，失败 ${failed} 张。`)+' '+failures.join(', '):
+    written?tz(`${action} to ${written} frames.`,`已${action}到 ${written} 张照片。`):tz('No settings changed.','没有需要更新的设置。')});
+}
+
+export async function pasteSettings() {
+  const clip=get().clipboard;
+  if(clip)await transferSettings(clip,false);
 }
 
 export async function syncSettings() {
-  const s = get();
-  if (s.batchExporting || !s.selection) return;
-  const clip = { groups: s.clipboardGroups, settings: s.sidecar, sourceName: baseName(s.selection) };
-  let written = 0;
-  for (const p of s.picked) if (p !== s.selection && (await pasteOffline(clip, p))) written++;
-  set({ status: tz(`Synced to ${written} frames.`, `已同步到 ${written} 张照片。`) });
+  const s=get();
+  if(s.selection)await transferSettings({groups:s.clipboardGroups,settings:s.sidecar,sourceName:baseName(s.selection)},true);
 }
 
 // --------------------------------------------------------------------- view
@@ -1150,13 +1515,16 @@ export function setView(v: Partial<ViewState>) {
   set({ view: { ...get().view, ...v } });
 }
 export function zoomToFit() {
+  if(get().tool==='crop')return;
   setView({ fit: true, cx: 0.5, cy: 0.5 });
 }
 export function zoomTo(zoom: number) {
+  if(get().tool==='crop')return;
   setView({ fit: false, zoom });
 }
 /** `fitZoom` is the zoom the fit currently implies (the canvas knows it). */
 export function zoomStep(dir: 1 | -1, fitZoom: number) {
+  if(get().tool==='crop')return;
   const cur = get().view.fit ? fitZoom : get().view.zoom;
   const next = dir > 0 ? ZOOM_STEPS.find((z) => z > cur * 1.001) : [...ZOOM_STEPS].reverse().find((z) => z < cur * 0.999);
   if (next) setView({ fit: false, zoom: next });
@@ -1172,19 +1540,19 @@ export function noteFitZoom(z: number) {
 }
 
 let previousTab: InspectorTab = 'film';
-let cropStart: Pick<SessionState, 'selection' | 'undo' | 'redo'> & { geometry: Geometry } | null = null;
+let cropStart: Pick<SessionState, 'selection' | 'undo' | 'redo'> & { geometry: Geometry; gateCrop?:Geometry } | null = null;
 
-export function setTool(tool: Tool) {
+export function setTool(tool: Tool, keepInspector=false) {
   const prefs = settingsStore.getState();
   const state = get();
   if (tool === 'crop') {
     if (!state.selection || state.batchExporting) return;
     if (state.tool !== 'crop') {
       previousTab = prefs.inspector === 'crop' ? 'film' : prefs.inspector;
-      cropStart = { selection: state.selection, geometry: state.sidecar.geometry, undo: state.undo, redo: state.redo };
+      cropStart = { gateCrop:state.sidecar.params.filmEdge.gateCrop,selection: state.selection, geometry: state.sidecar.geometry, undo: state.undo, redo: state.redo };
       lastUndoAt = 0;
     }
-    prefs.set('inspector', 'crop');
+    if(!keepInspector)prefs.set('inspector', 'crop');
     prefs.set('rightCollapsed', false);
     set({ comparing: false, showingOriginal: false });
   } else if (state.tool === 'crop') {
@@ -1193,12 +1561,17 @@ export function setTool(tool: Tool) {
     lastUndoAt = 0;
   }
   set({ tool });
+  if(cutsFrame(state.sidecar)&&state.tool!==tool&&(tool==='crop'||state.tool==='crop'))void requestPrint();
 }
 
 export function cancelCrop() {
   const start = cropStart;
   if (start && start.selection === get().selection) {
-    setGeometry(() => start.geometry, { coalesce: true });
+    const sc=get().sidecar;
+    if(onFilm(sc)){
+      set({sidecar:{...sc,params:{...sc.params,filmEdge:{...sc.params.filmEdge,gateCrop:start.gateCrop}}}});
+      scheduleSave();
+    }else setGeometry(() => start.geometry, { coalesce: true });
     set({ undo: start.undo, redo: start.redo });
   }
   setTool('select');
@@ -1210,7 +1583,7 @@ export function toggleInspector(tab: InspectorTab) {
   if (!prefs.rightCollapsed && prefs.inspector === tab) {
     if (get().tool === 'crop') setTool('select');
     prefs.set('rightCollapsed', true);
-  } else if (tab === 'crop') setTool('crop');
+  } else if (tab === 'crop'&&!get().sidecar.params.pair) setTool('crop');
   else {
     if (get().tool === 'crop') setTool('select');
     prefs.set('inspector', tab);
@@ -1261,6 +1634,9 @@ function takeHostState(st: HostState) {
     // A new host (first start or a restart): re-open the frame from its sidecar.
     if (lastReadyHello !== st.hello) {
       lastReadyHello = st.hello;
+      if(settingsStore.getState().gpuTimings && st.hello.methods?.includes('gpu_timings')){
+        void host().transport.request('gpu_timings',{enabled:true}).catch(e=>platform().log('error',String(e)));
+      }
       if(st.hello.methods?.includes('develop_cache')){
         const prefs=settingsStore.getState();
         void host().transport.request('develop_cache',{gb:prefs.developGB,reserve:prefs.reserveMB,limit:prefs.workingMB,exceed:prefs.exceed}).catch(e=>noteError(tz('Develop cache','显影缓存'),e));
@@ -1282,17 +1658,39 @@ function takeHostState(st: HostState) {
       }
     }
   } else if (st.phase === 'restarting' || st.phase === 'failed') {
-    set({ engineSession: null, status: st.phase === 'failed' ? st.reason : tz('Restarting the engine…', '正在重启引擎…') });
+    set({ engineSession: null, openingPath: null, printActivity: null, developing: false, redecoding: false, status: st.phase === 'failed' ? st.reason : tz('Restarting the engine…', '正在重启引擎…') });
     sentParams = null;
   }
 }
 
-export async function boot() {
-  host().onState(takeHostState);
+export async function boot(interactive=true) {
+  if(interactive)observeEdits();
+  // WebView2 registers its listener asynchronously. A ready event can land
+  // between the initial snapshot and listener registration on a cold launch.
+  let revision=0;
+  let retry:ReturnType<typeof setTimeout>|undefined;
+  function observe(st:HostState){
+    revision++;
+    clearTimeout(retry);
+    takeHostState(st);
+    if(st.phase==='starting'||st.phase==='restarting'){
+      const ticket=revision;
+      retry=setTimeout(()=>void snapshot(ticket),400);
+    }
+  }
+  async function snapshot(ticket:number){
+    try{
+      const st=await host().state();
+      if(revision===ticket)observe(st);
+    }catch(error){
+      if(revision===ticket)observe({phase:'failed',reason:String(error),detail:'host_state'});
+    }
+  }
+  host().onState(observe);
   void loadCatalog().then((catalog) => set({ catalog }));
-  takeHostState(await host().state());
-  platform().onOpenPaths((paths) => void openPaths(paths));
-  platform().onDrop((paths) => void openPaths(paths));
+  await snapshot(revision);
+  platform().onOpenPaths(openPaths);
+  platform().onDrop(dropPaths);
   const launch = await platform().takeLaunchPaths();
   if (launch.length) await openPaths(launch);
   window.addEventListener('beforeunload', () => void flushSave());

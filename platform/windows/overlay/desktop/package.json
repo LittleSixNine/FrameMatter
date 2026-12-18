@@ -1,7 +1,7 @@
 {
   "name": "framematter",
   "productName": "FrameMatter",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "FrameMatter — film and print emulation for Linux and Windows",
   "license": "GPL-3.0-or-later",
   "author": {

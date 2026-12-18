@@ -1,72 +1,9 @@
 use crate::files;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Read,
-    path::{Path, PathBuf},
-    process::Command,
-};
-use tauri::{AppHandle, Manager};
+use std::{fs, io::Read, path::PathBuf};
+use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 
-fn app_folder(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path().app_data_dir().map_err(|e| e.to_string())
-}
-fn fingerprint(path: &Path) -> Result<String, String> {
-    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut f, &mut hash).map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", hash.finalize()))
-}
-#[tauri::command]
-pub async fn choose_application(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(file) = app
-        .dialog()
-        .file()
-        .add_filter("Application", &["exe"])
-        .blocking_pick_file()
-    else {
-        return Ok(None);
-    };
-    let path = file.into_path().map_err(|e| e.to_string())?;
-    if !path.is_absolute()
-        || !path.is_file()
-        || !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-    {
-        return Err("Select an installed .exe".into());
-    }
-    let sha = fingerprint(&path)?;
-    let name = path.file_name().unwrap().to_string_lossy();
-    let id = format!("{}-{}", &sha[..20], name);
-    let data = json!({"path":path,"sha":sha});
-    files::write_atomic(
-        &app_folder(&app)?.join("ApprovedApplications").join(format!("{id}.json")),
-        data.to_string().as_bytes(),
-    )?;
-    Ok(Some(id))
-}
-pub fn launch(app: &AppHandle, id: &str, path: &Path) -> Result<(), String> {
-    if !id.to_ascii_lowercase().ends_with(".exe")
-        || id.contains(['/', ':', '\\'])
-    {
-        return Err("Select an application again".into());
-    }
-    let raw = fs::read(app_folder(app)?.join("ApprovedApplications").join(format!("{id}.json")))
-        .map_err(|e| e.to_string())?;
-    let app: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    let exe = PathBuf::from(app["path"].as_str().ok_or("Missing application")?);
-    if !exe.is_absolute() || fingerprint(&exe)? != app["sha"].as_str().unwrap_or("") {
-        return Err("Application changed. Select it again.".into());
-    }
-    Command::new(exe)
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
 #[tauri::command]
 pub async fn pair_read(path: String) -> Result<Value, String> {
     let p = PathBuf::from(path);
@@ -128,6 +65,7 @@ fn now() -> u64 {
         .as_secs()
 }
 pub struct Trace {
+    headless:bool,
     root: PathBuf,
     config: PathBuf,
     prefs: Value,
@@ -136,7 +74,7 @@ pub struct Trace {
     events: u64,
 }
 impl Trace {
-    pub fn new(base: PathBuf) -> Self {
+    pub fn new(base: PathBuf,headless:bool) -> Self {
         let config = base.join("diagnostics.json");
         let prefs = fs::read(&config)
             .ok()
@@ -148,6 +86,7 @@ impl Trace {
             .unwrap_or_else(|| base.join("Diagnostics"));
         let name = format!("fm-session-{}-{}.jsonl", now(), std::process::id());
         let mut t = Self {
+            headless,
             root,
             config,
             prefs,
@@ -155,6 +94,7 @@ impl Trace {
             previous: None,
             events: 0,
         };
+        if headless {return t}
         if let Some((_, _, last)) = t.logs().last() {
             t.previous = fs::read_to_string(last)
                 .ok()
@@ -226,6 +166,7 @@ impl Trace {
         }
     }
     pub fn record(&mut self, op: &str, ms: u64, reply: &crate::host::Reply) {
+        if self.headless{return}
         let h = reply.as_ref().ok().map(|r| &r.0);
         let ok = h.is_some_and(|v| v["ok"] == true);
         let level = self.prefs["level"].as_str().unwrap_or("info");
@@ -242,6 +183,7 @@ impl Trace {
         self.event(op,ms,ok,h.map(|v|json!({"timings":v["result"]["timings_ms"],"cache":v["result"]["cache_hit"],"error":v["error"]["code"]})));
     }
     pub fn end(&mut self) {
+        if self.headless{return}
         self.event("shutdown", 0, true, None);
         self.prune(false)
     }

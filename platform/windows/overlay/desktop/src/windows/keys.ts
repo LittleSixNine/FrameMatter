@@ -11,7 +11,7 @@ import { createPair,toggleInspector } from '../state/session';
 
 import { setAdjustments, syncSettings, cancelCrop, setGeometry, selectRelative, setOriginal, setTool, toggleCompare, undo, redo, zoomStep, zoomTo, zoomToFit, currentFitZoom, copySettings, pasteSettings, selectAllFrames, sessionStore, setPages } from '../state/session';
 import { turned } from '@shared/geometry';
-import { openFilesDialog,openDialog, openExport, restartHost } from './actions';
+import { openFilesDialog, openExport, restartHost } from './actions';
 import { settingsStore } from '../state/settings';
 import { platform } from '../platform';
 
@@ -53,7 +53,7 @@ export function shortcutTable(): Record<string, Action> {
     // Ctrl (Cmd on a Mac keyboard) — also menu accelerators in the app.
     'ctrl+j':()=>void createPair(),
     'ctrl+shift+o':()=>void openFilesDialog(),
-    'ctrl+o': () => void openDialog(),
+    'ctrl+o': () => { window.dispatchEvent(new Event('framematter-import')); },
     'ctrl+e': openExport,
     'ctrl+z': undo,
     'ctrl+shift+z': redo,
@@ -81,7 +81,8 @@ export function shortcutTable(): Record<string, Action> {
     // Capture One's single keys.
     v: () => setTool('select'),
     h: () => setTool('hand'),
-    c: () => setTool(sessionStore.getState().tool === 'crop' ? 'select' : 'crop'),
+    c: () => setTool('crop'),
+    z: () => {const s=sessionStore.getState();if(s.selection&&s.tool!=='crop'){if(!s.view.fit&&s.view.zoom===1)zoomToFit();else zoomTo(1)}},
     y: toggleCompare,
     ',': zoomToFit,
     '.': () => zoomTo(1),
@@ -93,9 +94,10 @@ export function shortcutTable(): Record<string, Action> {
       if (s.exportOpen && !s.batchExporting) setPages({ exportOpen: false });
       else if (s.settingsOpen) setPages({ settingsOpen: false });
       else if (s.aboutOpen) setPages({ aboutOpen: false });
-      else if(s.picker)sessionStore.setState({picker:null,status:''});
       else if (s.tool === 'crop') cancelCrop();
-      else setOriginal(false);
+      else if(s.picker)sessionStore.setState({picker:null,status:''});
+      else if(s.showingOriginal)setOriginal(false);
+      else if(!settingsStore.getState().rightCollapsed)settingsStore.getState().set('rightCollapsed',true);
     },
   };
 }
@@ -111,6 +113,7 @@ export function installKeys(menuOwns: Set<string> = new Set()): () => void {
     if (e.defaultPrevented || e.isComposing || isTypingKey(e)||(isEditable(e.target)&&(e.ctrlKey||e.metaKey))) return;
     if (e.key==='Enter' && e.target instanceof HTMLElement && e.target.closest('input,textarea,select,button,[contenteditable]')) return;
     // The native menu's accelerators: the menu runs them, not this handler.
+    if(e.key==='Escape'&&(e.repeat||isEditable(e.target)))return;
     if (menuOwns.has(chord(e))) return;
     if(e.repeat&&['ctrl+j','ctrl+e','ctrl+o','ctrl+shift+o','ctrl+,'].includes(chord(e)))return;
     // Pages over the editor take only their own keys (and Escape).

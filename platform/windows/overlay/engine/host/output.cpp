@@ -510,7 +510,7 @@ static void ifd0_fields(IfdBuilder& ifd, const Exif* e) {
         ifd.ascii(271, e->make);
         ifd.ascii(272, e->model);
     }
-    ifd.ascii(305, "SpektraLab");
+    ifd.ascii(305, "FrameMatter 0.1.1");
 }
 
 std::vector<uint8_t> exif_block(const Exif& e, uint32_t w, uint32_t h) {

@@ -23,7 +23,7 @@
 //                 error, weave, scan rotation/offset, fog and leak realisation,
 //                 and (on 120, which is not sprocket-locked) where the edge
 //                 numbers land.
-// Text is rasterised with CoreText/CoreGraphics.
+// Rasterise local outlines with stb_truetype in film coordinates.
 #include "../core/file_path.hpp"
 #include <map>
 #include <mutex>
@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <fstream>
 
 #include "pipeline.hpp"
@@ -50,7 +51,7 @@ static std::once_flag font_once;
 void init_font_root(const std::string& dir) {
     std::call_once(font_once,[&]{font_root=file_path(dir)/"fonts";});
 }
-// The four metering faces ship with the app. Edge labels use local Arial.
+// The four metering faces ship with the app. Edge labels use local Arial and optional Arial Narrow.
 struct Face {
     std::vector<unsigned char> bytes;
     stbtt_fontinfo info{};
@@ -60,7 +61,12 @@ struct Face {
         if (name.rfind("DSEG",0)!=0) {
             const wchar_t* win=_wgetenv(L"SystemRoot");
             if(!win) return;
-            path=std::filesystem::path(win)/"Fonts"/(name.find("Bold")!=std::string::npos?"arialbd.ttf":"arial.ttf");
+            const auto fonts=std::filesystem::path(win)/"Fonts";
+            path=fonts/(name.find("Bold")!=std::string::npos?"arialbd.ttf":"arial.ttf");
+            if (name=="ArialNarrow") {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(fonts/"arialn.ttf",ec)) path=fonts/"arialn.ttf";
+            }
         }
         std::ifstream file(path,std::ios::binary|std::ios::ate);
         if(!file || file.tellg()<32 || file.tellg()>16000000) return;
@@ -1280,6 +1286,311 @@ void film_to_canvas_px(const OverscanLayout& L, double s, double t, double& x, d
 
 
 // Rasterise one group into a canvas-aligned coverage bitmap (its bounding box).
+// Physical edge printing uses the reference layout in thousandths of an em.
+// Only spacing and ink bounds are specified. Outlines come from local fonts.
+struct EdgeMetrics { short advance, left, bottom, width, height; };
+static constexpr EdgeMetrics edgeMetrics[3][95] = {
+    {
+        {278,0,0,0,0}, // 32
+        {278,61,0,157,714}, // 33
+        {463,85,393,293,321}, // 34
+        {556,33,0,490,700}, // 35
+        {556,0,-101,557,909}, // 36
+        {1000,75,-21,850,743}, // 37
+        {685,32,-13,664,735}, // 38
+        {278,86,393,107,321}, // 39
+        {296,52,-181,251,912}, // 40
+        {296,-6,-181,250,912}, // 41
+        {407,22,370,363,344}, // 42
+        {600,48,0,505,505}, // 43
+        {278,61,-165,157,319}, // 44
+        {407,53,212,301,122}, // 45
+        {278,60,0,157,154}, // 46
+        {371,-10,-16,392,747}, // 47
+        {556,21,-13,514,727}, // 48
+        {556,74,0,318,700}, // 49
+        {556,21,0,514,714}, // 50
+        {556,17,-13,521,727}, // 51
+        {556,16,0,524,700}, // 52
+        {556,18,-14,520,714}, // 53
+        {556,21,-13,514,727}, // 54
+        {556,39,0,478,700}, // 55
+        {556,14,-13,528,727}, // 56
+        {556,21,-13,514,727}, // 57
+        {278,61,0,157,508}, // 58
+        {278,61,-165,157,673}, // 59
+        {600,46,-7,508,521}, // 60
+        {600,48,92,505,321}, // 61
+        {600,46,-7,508,521}, // 62
+        {556,32,0,492,731}, // 63
+        {800,36,-16,728,747}, // 64
+        {685,-6,0,698,714}, // 65
+        {704,69,0,598,714}, // 66
+        {741,38,-16,665,747}, // 67
+        {741,69,0,632,714}, // 68
+        {648,69,0,542,714}, // 69
+        {593,69,0,502,714}, // 70
+        {759,38,-16,663,747}, // 71
+        {741,69,0,603,714}, // 72
+        {295,69,0,157,714}, // 73
+        {556,14,-16,473,730}, // 74
+        {722,69,0,659,714}, // 75
+        {593,69,0,505,714}, // 76
+        {907,69,0,769,714}, // 77
+        {741,69,0,603,714}, // 78
+        {778,38,-16,702,747}, // 79
+        {667,69,0,569,714}, // 80
+        {778,38,-66,702,797}, // 81
+        {722,69,0,615,714}, // 82
+        {649,23,-16,602,747}, // 83
+        {611,13,0,585,714}, // 84
+        {741,66,-16,609,730}, // 85
+        {630,-7,0,645,714}, // 86
+        {944,3,0,938,714}, // 87
+        {667,-5,0,678,714}, // 88
+        {667,-8,0,684,714}, // 89
+        {648,23,0,602,714}, // 90
+        {333,68,-181,264,912}, // 91
+        {371,-10,-16,392,747}, // 92
+        {333,1,-181,264,912}, // 93
+        {600,61,315,478,385}, // 94
+        {500,0,-124,500,50}, // 95
+        {259,-47,608,262,177}, // 96
+        {574,32,-13,504,544}, // 97
+        {611,54,-13,521,727}, // 98
+        {574,38,-13,510,544}, // 99
+        {611,32,-13,526,727}, // 100
+        {574,29,-13,519,544}, // 101
+        {333,0,0,333,714}, // 102
+        {611,38,-195,513,726}, // 103
+        {593,54,0,485,714}, // 104
+        {258,58,0,142,714}, // 105
+        {278,-18,-181,227,895}, // 106
+        {574,67,0,511,714}, // 107
+        {258,58,0,142,714}, // 108
+        {906,58,0,790,531}, // 109
+        {593,54,0,485,531}, // 110
+        {611,38,-13,535,544}, // 111
+        {611,54,-181,526,712}, // 112
+        {611,32,-181,526,712}, // 113
+        {389,54,0,333,531}, // 114
+        {537,29,-13,479,544}, // 115
+        {352,6,-5,332,677}, // 116
+        {593,54,-13,485,530}, // 117
+        {520,5,0,510,517}, // 118
+        {814,6,0,802,517}, // 119
+        {537,0,0,537,517}, // 120
+        {519,-5,-181,530,698}, // 121
+        {519,22,0,475,517}, // 122
+        {333,-8,-181,341,912}, // 123
+        {223,58,-213,107,999}, // 124
+        {333,0,-181,342,912}, // 125
+        {600,50,251,500,192}, // 126
+    },
+    {
+        {278,0,0,0,0}, // 32
+        {259,74,0,111,714}, // 33
+        {426,109,456,208,258}, // 34
+        {556,34,0,488,697}, // 35
+        {556,25,-98,500,895}, // 36
+        {1000,92,-21,816,743}, // 37
+        {630,33,-11,612,725}, // 38
+        {278,105,456,68,258}, // 39
+        {259,47,-197,222,928}, // 40
+        {259,-9,-197,221,928}, // 41
+        {352,24,433,304,281}, // 42
+        {600,48,0,504,506}, // 43
+        {278,83,-146,111,257}, // 44
+        {389,50,238,289,80}, // 45
+        {278,83,0,111,111}, // 46
+        {333,-17,-16,368,747}, // 47
+        {556,42,-11,472,720}, // 48
+        {556,87,0,269,709}, // 49
+        {556,24,0,470,709}, // 50
+        {556,29,-11,481,720}, // 51
+        {556,28,0,487,709}, // 52
+        {556,35,-11,474,708}, // 53
+        {556,38,-11,481,720}, // 54
+        {556,50,0,459,697}, // 55
+        {556,40,-11,476,720}, // 56
+        {556,34,-11,476,720}, // 57
+        {278,83,0,111,517}, // 58
+        {278,83,-146,112,663}, // 59
+        {600,46,-7,508,521}, // 60
+        {600,48,118,504,270}, // 61
+        {600,46,-7,508,521}, // 62
+        {556,54,0,436,731}, // 63
+        {800,42,-16,711,747}, // 64
+        {648,-6,0,662,714}, // 65
+        {685,78,0,562,714}, // 66
+        {722,43,-16,639,747}, // 67
+        {704,78,0,588,714}, // 68
+        {611,78,0,496,714}, // 69
+        {574,78,0,469,714}, // 70
+        {759,43,-16,654,747}, // 71
+        {722,78,0,566,714}, // 72
+        {259,82,0,95,714}, // 73
+        {519,22,-16,419,730}, // 74
+        {667,78,0,592,714}, // 75
+        {556,78,0,473,714}, // 76
+        {871,80,0,711,714}, // 77
+        {722,77,0,569,714}, // 78
+        {760,38,-16,684,747}, // 79
+        {648,78,0,532,714}, // 80
+        {760,38,-61,684,792}, // 81
+        {685,78,0,578,714}, // 82
+        {648,37,-16,574,747}, // 83
+        {574,2,0,571,714}, // 84
+        {722,74,-16,574,730}, // 85
+        {611,0,0,613,714}, // 86
+        {926,12,0,902,714}, // 87
+        {611,0,0,612,714}, // 88
+        {648,2,0,644,714}, // 89
+        {611,22,0,568,714}, // 90
+        {259,72,-197,187,928}, // 91
+        {333,-17,-16,368,747}, // 92
+        {259,0,-197,187,928}, // 93
+        {600,50,264,500,433}, // 94
+        {500,0,-124,500,50}, // 95
+        {222,-32,608,204,162}, // 96
+        {537,36,-11,486,540}, // 97
+        {593,67,-11,490,725}, // 98
+        {537,36,-11,470,540}, // 99
+        {593,36,-11,490,725}, // 100
+        {537,36,-11,479,540}, // 101
+        {296,12,0,285,722}, // 102
+        {574,36,-209,474,738}, // 103
+        {556,64,0,428,714}, // 104
+        {222,69,0,85,714}, // 105
+        {222,-13,-197,167,911}, // 106
+        {519,69,0,450,714}, // 107
+        {222,69,0,85,714}, // 108
+        {853,64,0,725,529}, // 109
+        {556,64,0,428,529}, // 110
+        {574,36,-11,502,540}, // 111
+        {593,67,-197,490,726}, // 112
+        {593,36,-197,490,726}, // 113
+        {333,61,0,272,531}, // 114
+        {500,31,-11,439,540}, // 115
+        {315,9,0,276,672}, // 116
+        {556,64,-11,428,528}, // 117
+        {500,14,0,472,517}, // 118
+        {758,17,0,724,517}, // 119
+        {518,9,0,500,517}, // 120
+        {500,8,-207,484,724}, // 121
+        {480,22,0,436,517}, // 122
+        {333,48,-197,261,928}, // 123
+        {222,77,-213,68,999}, // 124
+        {333,24,-197,261,928}, // 125
+        {600,48,260,501,158}, // 126
+    },
+    {
+        {278,0,0,0,0}, // 32
+        {278,72,0,134,714}, // 33
+        {444,83,432,278,282}, // 34
+        {556,34,0,490,700}, // 35
+        {556,16,-95,523,904}, // 36
+        {1000,82,-24,836,748}, // 37
+        {648,32,-14,630,745}, // 38
+        {278,88,432,102,282}, // 39
+        {278,49,-191,237,922}, // 40
+        {278,-8,-191,237,922}, // 41
+        {370,19,401,333,313}, // 42
+        {600,48,0,504,506}, // 43
+        {278,69,-158,139,293}, // 44
+        {389,49,218,291,108}, // 45
+        {278,69,0,139,135}, // 46
+        {352,-22,-17,396,748}, // 47
+        {556,36,-14,484,728}, // 48
+        {556,53,0,297,700}, // 49
+        {556,39,0,479,714}, // 50
+        {556,31,-14,494,728}, // 51
+        {556,24,0,498,700}, // 52
+        {556,35,-14,487,714}, // 53
+        {556,34,-14,488,728}, // 54
+        {556,35,0,479,700}, // 55
+        {556,31,-14,494,728}, // 56
+        {556,34,-14,488,728}, // 57
+        {278,69,0,139,506}, // 58
+        {278,69,-158,139,664}, // 59
+        {600,46,-8,508,522}, // 60
+        {600,48,101,504,304}, // 61
+        {600,46,-8,508,522}, // 62
+        {556,49,0,458,731}, // 63
+        {800,49,-17,702,748}, // 64
+        {667,-7,0,682,714}, // 65
+        {704,76,0,591,714}, // 66
+        {722,38,-17,646,748}, // 67
+        {722,76,0,611,714}, // 68
+        {630,76,0,521,714}, // 69
+        {593,76,0,493,714}, // 70
+        {759,43,-17,656,748}, // 71
+        {722,73,0,575,714}, // 72
+        {278,76,0,125,714}, // 73
+        {537,13,-17,448,731}, // 74
+        {685,76,0,617,714}, // 75
+        {574,76,0,488,714}, // 76
+        {889,74,0,741,714}, // 77
+        {722,71,0,579,714}, // 78
+        {760,38,-17,684,748}, // 79
+        {667,76,0,558,714}, // 80
+        {760,38,-65,684,796}, // 81
+        {704,76,0,604,714}, // 82
+        {648,33,-17,582,748}, // 83
+        {593,8,0,578,714}, // 84
+        {722,68,-17,586,731}, // 85
+        {611,-5,0,621,714}, // 86
+        {944,6,0,932,714}, // 87
+        {648,-3,0,654,714}, // 88
+        {648,-6,0,660,714}, // 89
+        {630,23,0,585,714}, // 90
+        {296,72,-191,223,922}, // 91
+        {352,-22,-17,396,748}, // 92
+        {296,1,-191,223,922}, // 93
+        {600,84,335,432,365}, // 94
+        {500,0,-125,500,50}, // 95
+        {241,-29,589,225,143}, // 96
+        {556,32,-14,516,545}, // 97
+        {611,63,-14,512,728}, // 98
+        {556,35,-14,488,545}, // 99
+        {611,35,-14,512,728}, // 100
+        {556,35,-14,501,545}, // 101
+        {315,9,0,308,714}, // 102
+        {593,35,-205,503,736}, // 103
+        {574,60,0,454,714}, // 104
+        {241,63,0,114,714}, // 105
+        {241,-22,-205,199,919}, // 106
+        {537,63,0,479,714}, // 107
+        {241,63,0,114,714}, // 108
+        {870,60,0,750,531}, // 109
+        {574,60,0,454,531}, // 110
+        {593,36,-14,522,545}, // 111
+        {611,63,-191,512,722}, // 112
+        {611,35,-191,512,722}, // 113
+        {352,60,0,303,531}, // 114
+        {519,32,-14,460,545}, // 115
+        {333,8,-5,303,677}, // 116
+        {574,60,-14,454,531}, // 117
+        {519,9,0,501,517}, // 118
+        {778,13,0,752,517}, // 119
+        {537,4,0,529,517}, // 120
+        {519,3,-205,512,722}, // 121
+        {500,22,0,455,517}, // 122
+        {296,-4,-191,313,922}, // 123
+        {222,60,-214,102,1000}, // 124
+        {296,-13,-191,313,922}, // 125
+        {600,69,168,462,170}, // 126
+    },
+};
+
+static const EdgeMetrics* edgeMetric(std::string_view name, unsigned char c) {
+    if (c < 32 || c > 126) return nullptr;
+    if (name == "HelveticaNeue-Bold") return &edgeMetrics[0][c-32];
+    if (name == "HelveticaNeue-Medium") return &edgeMetrics[2][c-32];
+    if (name == "HelveticaNeue") return &edgeMetrics[1][c-32];
+    return nullptr;
+}
+
 bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov, int& x0, int& y0,
                int& w, int& h) {
     // Bounding box in canvas px from each op's film-space extent (generous for text).
@@ -1319,9 +1630,19 @@ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov,
     for(const Op& op:g.ops){
         std::vector<stbtt__point> points;
         std::vector<int> contours;
+        // The reference date back draws each DSEG glyph separately. Quantise
+        // only its origin, in device space, before projecting its outline.
+        double phaseX=0,phaseY=0;
+        if(op.kind!=Op::Poly && op.kind!=Op::Circle &&
+           std::string_view(op.font).starts_with("DSEG")){
+            double x,y;
+            film_to_canvas_px(L,op.s,op.t,x,y);
+            phaseX=std::floor(2*x)*0.5-x;
+            phaseY=std::round(y)-y;
+        }
         auto emit=[&](double s,double t){
             double x,y; film_to_canvas_px(L,s,t,x,y);
-            points.push_back({float(x-x0),float(y-y0)});
+            points.push_back({float(x-x0+phaseX),float(y-y0+phaseY)});
         };
         if(op.kind==Op::Poly){
             for(size_t i=1;i<op.pts.size();i+=2) emit(op.pts[i-1],op.pts[i]);
@@ -1338,7 +1659,30 @@ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov,
             double scale=stbtt_ScaleForMappingEmToPixels(f,float(op.size_mm));
             if(!(scale>0)) continue;
             double a=op.rot_deg*M_PI/180, pen=0;
+            // CoreText quantises each baseline origin in device space. The
+            // available phases decrease with the projected em size. Canvas
+            // y points down, so the lower text-space phase rounds up here.
+            // Keep custom date-back placement and oblique artwork separate.
+            const bool edgeText = !std::string_view(op.font).starts_with("DSEG") && a == 0;
+            const double em = op.size_mm / L.px;
+            const auto phases = [](double size) { return std::clamp(std::ceil(1.0 / (0.03 * size)), 1.0, 5.0); };
+            const double nx = phases(em * op.hscale), ny = phases(4.0 * em);
             for(unsigned char c:op.text){
+                if (edgeText) {
+                    double x, y;
+                    film_to_canvas_px(L, op.s + pen, op.t, x, y);
+                    phaseX = std::floor(x * nx) / nx - x;
+                    phaseY = std::ceil(y * ny) / ny - y;
+                }
+                const auto* metric=edgeMetric(op.font,c);
+                double sx=scale,sy=scale,dx=0,dy=0;
+                int l,b,r,t;
+                if(metric && metric->width && metric->height &&
+                   stbtt_GetCodepointBox(f,c,&l,&b,&r,&t) && r>l && t>b){
+                    const double unit=op.size_mm/1000.;
+                    sx=unit*metric->width/(r-l); sy=unit*metric->height/(t-b);
+                    dx=unit*metric->left-sx*l; dy=unit*metric->bottom-sy*b;
+                }
                 stbtt_vertex* v=nullptr;
                 int n=stbtt_GetCodepointShape(f,c,&v);
                 if(n>0){
@@ -1347,14 +1691,15 @@ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov,
                     if(path) for(int j=0;j<num;++j){
                         contours.push_back(counts[j]);
                         for(int k=0;k<counts[j];++k,++idx){
-                            double u=pen+path[idx].x*scale*op.hscale, t=-path[idx].y*scale;
+                            double u=pen+(dx+path[idx].x*sx)*op.hscale, t=-(dy+path[idx].y*sy);
                             emit(op.s+cos(a)*u-sin(a)*t,op.t+sin(a)*u+cos(a)*t);
                         }
                     }
                     free(counts); free(path); stbtt_FreeShape(f,v);
                 }
                 int advance,bearing; stbtt_GetCodepointHMetrics(f,c,&advance,&bearing);
-                pen+=(advance*scale+op.tracking_mm)*(op.scale_advances?op.hscale:1.);
+                const double step=metric?metric->advance*op.size_mm/1000.:advance*scale;
+                pen+=(step+op.tracking_mm)*(op.scale_advances?op.hscale:1.);
             }
         }
         if(points.size()<3) continue;
@@ -1801,6 +2146,11 @@ double text_width(const char* font, double size_mm, const std::string& text, dou
     if(!f) return 0;
     double w=0;
     for(unsigned char c:text){
+        // Centre the name between frame numbers with the same advances used to draw it.
+        if (const auto* metric=edgeMetric(font,c)) {
+            w+=metric->advance*size_mm/1000.+tracking_mm;
+            continue;
+        }
         int a,b; stbtt_GetCodepointHMetrics(f,c,&a,&b);
         w+=a*stbtt_ScaleForMappingEmToPixels(f,float(size_mm))+tracking_mm;
     }
@@ -2397,7 +2747,8 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                     tail.font = light_tail ? "HelveticaNeue-Medium" : "HelveticaNeue-Bold";
                     tail.size_mm = size; tail.hscale = 1.05; tail.tracking_mm = light_tail ? 0.08 : 0.03;
                     tail.t = t_top;
-                    if (sp != std::string::npos) tail.text = all.substr(all.find_first_not_of(' ', sp));
+                    const auto rest = all.find_first_not_of(' ', sp);
+                    if (rest != std::string::npos) tail.text = all.substr(rest);
                     const double gap = tail.text.empty() ? 0.0 : kNameGap;
                     const double wnum = text_width(num.font, size, num.text, num.tracking_mm, num.hscale);
                     const double whead = text_width(head.font, size, head.text, head.tracking_mm, head.hscale);

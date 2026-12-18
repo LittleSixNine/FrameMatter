@@ -27,6 +27,7 @@ export interface FrameToExport {
   dateTaken?: string;
   protectedPaths?:ReadonlySet<string>;
   writtenPaths?:Set<string>;
+  requestedName?:string;
 }
 
 export type ExportOutcome =
@@ -49,7 +50,7 @@ export async function targetFor(r: ExportRecipe, f: FrameToExport, catalog: Stoc
     printStock: f.params.scanFilm ? 'Scan' : stockToken(catalog.stock(f.params.printStock)?.name ?? f.params.printStock),
     date: Number.isFinite(date.getTime()) ? date : new Date(),
   });
-  return { dir, base };
+  return {dir,base:f.requestedName?component(f.requestedName):base};
 }
 
 /** The file's pixels: the print (rgba16) → geometry → Layer 2, at `out` size. */
@@ -139,7 +140,7 @@ export async function exportFrame(r: ExportRecipe, f: FrameToExport, catalog: St
   try {
     const {pair,doubleExposure,noFilm}=f.params;
     if(inTauri()){
-      const sources=[pair?.left?.path,pair?.right?.path,!noFilm&&doubleExposure.active?doubleExposure.path:null];
+      const sources=[pair?null:f.path,pair?.left?.path,pair?.right?.path,!noFilm&&doubleExposure.active?doubleExposure.path:null];
       await Promise.all(sources.map(async path=>{
         if(path&&!await platform().pathExists(path))throw Error('Missing source / 缺少原图 '+baseName(path));
       }));

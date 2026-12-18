@@ -1866,3 +1866,14 @@ the output extent, the second photograph fills that extent with scale,
 translation, quarter-turn and horizontal-flip controls. Its fraction of
 light is 0.1–0.9. The second image remains an external file reference in
 the sidecar. A missing reference fails development visibly.
+
+### Windows 0.2 host extension — gpu_timings
+
+Only call this method when listed by hello.methods. The request {} reads
+the current session's cumulative Vulkan dispatch times. Passing a boolean
+enabled starts or stops collection and clears the totals. Collection is off
+at startup. The reply has boolean supported and enabled fields, and a nodes
+array of {name, calls, ms}. Durations use the queue's timestampValidBits and
+the device's timestampPeriod. They exclude UI scheduling and file I/O.
+An unsupported queue reports supported false and does not collect samples.
+No material, render parameter or macOS wire format changes.

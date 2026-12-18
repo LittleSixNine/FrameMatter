@@ -63,6 +63,7 @@ uniform vec2 cCosSin;
 
 uniform int uCompare;        // 0 off, 1 split, 2 original only
 uniform float uSplit;
+uniform float uPreviewGain;
 
 // layer 2
 uniform bool lEnabled;
@@ -209,7 +210,8 @@ void main() {
   if (before && uHasOriginal) {
     c = texture(uOriginal, suv).rgb;
   } else if (uHasImage) {
-    c = layer2(texture(uImage, suv).rgb, suv);
+    vec4 sampleColor=texture(uImage,suv);
+    c = layer2(sampleColor.rgb*mix(1.,uPreviewGain,sampleColor.a), suv);
     if(uSheet){vec4 ink=texture(uPaper,ouv);c=ink.rgb+c*(1.-ink.a);}
     if(proPhoto)c=texture(uDisplay,(c*64.+.5)/65.).rgb;
   } else {
@@ -222,6 +224,7 @@ void main() {
 import {type Paper,photoRect} from '@shared/paper';
 import {outputSize} from '@shared/geometry';
 export interface DrawState {
+  exposureGain?:number;
   paper?:Paper;
   /** Device px of the canvas. */
   viewport: { width: number; height: number };
@@ -393,6 +396,7 @@ export class GLRenderer {
     gl.uniform2f(this.u('cCosSin'), crop.cosSin[0], crop.cosSin[1]);
     gl.uniform1i(this.u('uCompare'), offscreen ? 0 : s.compare);
     gl.uniform1f(this.u('uSplit'), s.split);
+    gl.uniform1f(this.u('uPreviewGain'),offscreen?1:s.exposureGain??1);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_3D,this.display);
     gl.uniform1i(this.u('uDisplay'),3);

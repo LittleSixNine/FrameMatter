@@ -3,7 +3,7 @@ import { t, tz } from '../i18n';
 import { SidebarRight } from '../controls/icons';
 import { inspectorTabs, type InspectorTab, railWidth, settingsStore, useSettings } from '../state/settings';
 import { toggleInspector, useSession } from '../state/session';
-import { CropSection, DateBackSection, EnlargerSection, FilmEdgeSection, FilmSection, PrintFinishing, PrintSection } from '../panels/LeftRail';
+import { CropSection, DateBackSection, EnlargerSection, FilmEdgeSection, FilmSection, PrintSection } from '../panels/LeftRail';
 import { HSLSection, MixerSection, PerspectiveSection, CameraSection, ColorBalanceSection, CurveSection, ExposureSection, FilmFormatSection, GrainSection, LatitudeSection, ScenePlacementSection, WhiteBalanceSection } from '../panels/RightRail';
 import {isNeutral} from '@shared/adjustments';
 import { Presets } from '../panels/Presets';
@@ -25,14 +25,15 @@ function Glyph({ tab }: { tab: InspectorTab }) {
   return <svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" fill="none" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{shapes[tab]}</svg>;
 }
 
-import {Layer,Optics,PaperBorder,Wear,HalfFrame} from '../panels/Effects';
+import {Layer,Optics,Leaks,PaperBorder,Wear,HalfFrame} from '../panels/Effects';
 function Sections({tab}:{tab:Exclude<InspectorTab,'presets'>}) {
+  const pair=useSession(s=>!!s.sidecar.params.pair);
   switch(tab) {
     case 'film': return <><FilmSection/><PrintSection/><GrainSection/><EnlargerSection/></>;
     case 'preDev': return <><LatitudeSection/><CameraSection/><PerspectiveSection/><FilmFormatSection/><ScenePlacementSection/><CurveSection scene/></>;
     case 'postDev': return <><WhiteBalanceSection/><ExposureSection/><HSLSection/><MixerSection/><CurveSection/><ColorBalanceSection/></>;
-    case 'effects': return <><Optics/><FilmEdgeSection/><PrintFinishing/><DateBackSection/><Wear/><PaperBorder/><HalfFrame/></>;
-    case 'crop': return <><CropSection/><HalfFrame/></>;
+    case 'effects': return <><Optics/><FilmEdgeSection/><PaperBorder/><Leaks/><DateBackSection/><Wear/></>;
+    case 'crop': return pair?<HalfFrame/>:<CropSection/>;
   }
 }
 
@@ -53,6 +54,8 @@ export function Inspector() {
     el.scrollTop=offsets.current[tab]??0;
   },[tab,collapsed]);
   return <>
+    <div className="rail-hotspot"><button className="btn" aria-label={collapsed?tz('Expand panel','展开面板'):tz('Collapse panel','收起面板')}
+      onClick={()=>toggleInspector(tab)}>{collapsed?'‹':'›'}</button></div>
     <aside className="rail right" data-testid="right-rail" hidden={collapsed}>
       <div className="rail-grip" role="separator" tabIndex={0} aria-orientation="vertical" aria-valuemin={280} aria-valuemax={364} aria-valuenow={width}
         aria-label={tz('Adjust panel width','调节面板宽度')} onDoubleClick={()=>resize(288)}

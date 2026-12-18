@@ -48,7 +48,15 @@ it('rejects unsafe folder data and keeps old recipes readable',()=>{
  expect(r!.bitDepth).toBe(16);
 });
 
-it('preserves ICC and selected app identifiers across restarts',()=>{
+it('keeps ICC but never launches an app from a retired recipe',()=>{
  const [r]=decodeRecipes([{name:'印样',format:'tiff',colorSpace:'icc:sample.icm',openWith:'chosen',application:'proof.exe'}]);
- expect(r).toMatchObject({colorSpace:'icc:sample.icm',openWith:'chosen',application:'proof.exe'});
+ expect(r).toMatchObject({colorSpace:'icc:sample.icm',openWith:'none'});
+ expect(r).not.toHaveProperty('application');
+});
+
+it('only accepts the three supported post-export actions',()=>{
+ const actions=['none','folder','default','other',undefined];
+ const recipes=decodeRecipes(actions.map(openWith=>({format:'jpeg',openWith,application:'old.exe'})));
+ expect(recipes.map(r=>r.openWith)).toEqual(['none','folder','default','none','none']);
+ expect(JSON.stringify(recipes)).not.toContain('old.exe');
 });

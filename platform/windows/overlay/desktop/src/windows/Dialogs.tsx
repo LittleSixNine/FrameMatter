@@ -1,4 +1,4 @@
-import {Memory,Diagnostics} from "../panels/Services";
+import {Memory,Diagnostics,Agents,Update} from "../panels/Services";
 // SPDX-FileCopyrightText: 2026 LittleSixNine
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Applies only to FrameMatter contributions; upstream notices are retained. See COPYRIGHT.txt.
@@ -65,13 +65,16 @@ export function SettingsDialog() {
   return (
     <Frame open={open} onClose={() => setPages({ settingsOpen: false })} title={tz('Settings', '设置')} testId="settings">
       <div className="tabs">
-        {(['general', 'rendering','memory', 'covers', 'diagnostics'] as const).map((p) => (
+        {(['general', 'rendering','memory', 'covers', 'diagnostics','agents'] as const).map((p) => (
           <button key={p} className={page === p ? 'on' : ''} onClick={() => set('settingsPage', p)}>
-            {p === 'general' ? t('setTabGeneral') : p === 'rendering' ? t('setTabRendering') : p==='memory'?tz('Memory','内存'):p==='covers'?tz('Film covers','胶片封面'):t('setTabDiagnostics')}
+            {p==='agents'?'Agents':p === 'general' ? t('setTabGeneral') : p === 'rendering' ? t('setTabRendering') : p==='memory'?tz('Memory','内存'):p==='covers'?tz('Film covers','胶片封面'):t('setTabDiagnostics')}
           </button>
         ))}
       </div>
       <div className="dialog-body rail right" style={{ background: 'transparent' }}>
+        {page==='agents'&&<Agents/>}
+        {page==='general'&&<Update/>}
+        {page==='diagnostics'&&<ToggleRow label={tz('Write a job log beside exports','在导出文件旁写入任务日志')} on={st.jobLog} onChange={v=>set('jobLog',v)}/>}
         {page==='covers'&&<Covers/>}
         {page==='memory'&&<Memory/>}
         {page==='diagnostics'&&<Diagnostics/>}
@@ -106,7 +109,7 @@ export function SettingsDialog() {
                 <button
                   className="btn"
                   onClick={() => {
-                    for (const k of ['leftCollapsed', 'rightCollapsed', 'filmstripCollapsed', 'leftWidth', 'rightWidth', 'collapsedSections'] as const) set(k, SETTINGS_DEFAULT[k] as never);
+                    for (const k of ['leftCollapsed', 'rightCollapsed', 'filmstripCollapsed', 'leftWidth', 'rightWidth', 'collapsedSections','sectionHeights'] as const) set(k, SETTINGS_DEFAULT[k] as never);
                   }}
                 >
                   {t('setResetLayout')}
@@ -240,7 +243,7 @@ export function AboutDialog() {
     <Frame open={open} onClose={() => setPages({ aboutOpen: false })} title="FrameMatter" testId="about">
       <div className="dialog-body">
         <p>
-          {tz('Version', '版本')} {paths?.version ?? '0.1.0'} — {tz('film and print emulation built on the spektrafilm engine.', '基于 spektrafilm 引擎的胶片与相纸模拟。')}
+          {tz('Version', '版本')} {paths?.version ?? '0.1.1'} — {tz('film and print emulation built on the spektrafilm engine.', '基于 spektrafilm 引擎的胶片与相纸模拟。')}
         </p>
         <p className="caption">
           {tz(

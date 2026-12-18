@@ -1,6 +1,7 @@
 # 发布说明索引
 
-- [Windows 0.1](windows-v0.1.md)
+- [Windows 0.1.1](windows-v0.1.1.md)
+- [Windows 0.1](windows-v0.1.md)（已撤回）
 - [Mac Build 4](build-4.md)
 - [Build 3](build-3.md)：正式发布说明。
 - [Build 2](build-2.md)：正式发布说明。

@@ -1,14 +1,17 @@
+import {dateGate,gates} from '@shared/effects';
+import {cameraFor,exposureLine,advanceGate,madeIn,lcdFaces,edgePrint,FILM_EDGE_FORMATS,dateText,FILM_EDGE_DEFAULT,DATE_BACK_DEFAULT} from '@shared/params';
+import {cropGeometry,printGeometry} from '@shared/effects';
 // LeftRail.tsx — "Film and Print" (`Panels/LeftPanel.swift`):
 // Navigator · Settings Clipboard · Film · Film Edge · Date Back · Print · Crop
 // · Enlarger. Everything here runs in the engine except Crop (geometry, one
 // draw).
 
 import { useEffect, useRef } from 'react';
-import { ScrubSlider, Section, ToggleRow, PillMenu, Checkbox, signed } from '../controls/controls';
+import { SegmentedSwitch,ScrubSlider, Section, ToggleRow, PillMenu, Checkbox, signed } from '../controls/controls';
 import { FlipH, FlipV, RotateLeft, RotateRight } from '../controls/icons';
 import { t, tz } from '../i18n';
 import {
-  solveNow,
+  aspectOf,createPair,setTool,solveNow,
   copySettings,
   pasteSettings,
   setGeometry,
@@ -20,7 +23,7 @@ import {
   sessionStore,
   setView,
 } from '../state/session';
-import { CLIPBOARD_GROUPS, type ClipboardGroup } from '@shared/clipboard';
+import { WINDOWS_GROUPS, type ClipboardGroup } from '@shared/clipboard';
 import {
   CROP_ASPECT_PICKER,
   type CropAspect,
@@ -45,7 +48,7 @@ export function NavigatorSection() {
   const view = useSession((s) => s.view);
   const canvasPx = useSession((s) => s.canvasPx);
   const native = useSession((s) => s.nativeSize);
-  const geometry = useSession((s) => s.sidecar.geometry);
+  const geometry = useSession((s) => s.tool==='crop'?cropGeometry(s.sidecar):printGeometry(s.sidecar));
   const o = native ? outputSize(geometry, native) : null;
   // The part of the output the canvas shows, in output uv.
   const vis =
@@ -126,6 +129,9 @@ const GROUP_LABEL: Record<ClipboardGroup, () => string> = {
   filmEffects: () => t('clipFilmEffects'),
   printEffects: () => t('clipPrintEffects'),
   scenePlacement: () => t('clipScenePlacement'),
+  postDev:()=>tz('Post-development','后期调色'),
+  perspective:()=>tz('RAW perspective','RAW 透视'),
+  rawInterpretation:()=>tz('RAW interpretation','RAW 解释'),
 };
 
 export function ClipboardSection() {
@@ -134,11 +140,14 @@ export function ClipboardSection() {
   const picked = useSession((s) => s.picked);
   const selection = useSession((s) => s.selection);
   const others = picked.filter((p) => p !== selection).length;
-  const toggle = (g: ClipboardGroup) =>
-    setPages({ clipboardGroups: groups.includes(g) ? groups.filter((x) => x !== g) : CLIPBOARD_GROUPS.filter((x) => x === g || groups.includes(x)) });
+  const toggle = (g: ClipboardGroup) =>{
+    const clipboardGroups=groups.includes(g)?groups.filter(x=>x!==g):WINDOWS_GROUPS.filter(x=>x===g||groups.includes(x));
+    setPages({clipboardGroups});
+    try{localStorage.setItem('clipboard.groups',JSON.stringify(clipboardGroups))}catch{/* keep in memory */}
+  };
   return (
     <Section id="clipboard" title={t('sectionClipboard')}>
-      {CLIPBOARD_GROUPS.map((g) => (
+      {WINDOWS_GROUPS.map((g) => (
         <div className="row toggle-row" key={g}>
           <span className="row-label">{GROUP_LABEL[g]()}</span>
           <Checkbox on={groups.includes(g)} onChange={() => toggle(g)} label={GROUP_LABEL[g]()} />
@@ -195,19 +204,55 @@ export function FilmSection() {
 // ------------------------------------------------- Film Edge, Date Back
 
 export function FilmEdgeSection() {
+  const formats=useSession(s=>s.catalog.stock(s.sidecar.params.filmStock)?.formats);
   const gate = useSession((s) => s.gate);
   const fe = useSession((s) => s.sidecar.params.filmEdge);
   const reason = unsupportedReason('overscan', gate.overscan);
+  const set=(patch:Partial<typeof fe>)=>setParams(p=>({...p,filmEdge:{...p.filmEdge,...patch}}));
+  const size=useSession(s=>s.nativeSize);
+  const geo=useSession(s=>cropGeometry(s.sidecar));
+  const label=useSession(s=>edgePrint(s.sidecar.params));
+  const aperture=useSession(s=>s.metadata?.aperture);
+  const [longMM,shortMM]=gates[fe.format]??gates['135']!;
+  const across=fe.orientation?fe.orientation>0:!size||size.width>=size.height;
+  const cine=/^(8|16|35|65)_/.test(fe.format);
+  const names:Record<string,string>={'8_super':'Super 8','16_super':'Super 16','35_4perf':'35 mm · 4 perf','65_5perf':'65 mm · 5 perf','65_15perf':'65 mm · 15 perf','135_half':tz('135 half','135 半格'),'135_full_67':tz('135 full width','135 全宽'),'135_xpan':'XPan'};
   return (
-    <Section id="filmEdge" title={t('sectionFilmEdge')} unsupported={reason}
+    <Section onReset={()=>set({...FILM_EDGE_DEFAULT,frameNumber:fe.frameNumber,cameraSeed:fe.cameraSeed,frameSeed:fe.frameSeed,seeded:fe.seeded,pair:fe.pair,format:fe.pair?'135_half':'135'})} id="filmEdge" title={t('sectionFilmEdge')} unsupported={reason}
       trailing={<Checkbox label={t('sectionFilmEdge')} on={fe.active} onChange={active=>setParams(q=>({...q,filmEdge:{...q.filmEdge,active}}))}/>}>
-      <ToggleRow label={t('sectionFilmEdge')} on={fe.active} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, active: v } }))} />
       <PillMenu
         label={t('edgeFormat')}
         value={fe.pair?'135_half':fe.format} disabled={fe.pair}
-        options={['135', '135_half','135_full_67', '135_xpan', '120_645', '120_6x6', '120_6x7', '120_6x8', '120_6x9', '120_6x12', '120_6x17'].map((v) => ({ value: v, label: v.replace('_', ' ') }))}
-        onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, format: v } }))}
+        testId="film-gate"
+        options={[...FILM_EDGE_FORMATS].sort((a,b)=>Number(!a.startsWith('135'))-Number(!b.startsWith('135'))).map(value=>({value,
+          group:value.startsWith('135')?'135':value.startsWith('120')?'120':tz('Motion picture','电影胶片'),
+          badge:gates[value]?.join(' × ')+' mm',disabled:!madeIn(value,formats),label:names[value]??value.replace('_',' ').replace('x','×')}))}
+        onChange={format=>set({format,active:true})}
       />
+      {!fe.pair&&<>
+        {fe.format==='135_half'&&<button className="btn" onClick={()=>void createPair()}>{tz('Enter half-frame pair','进入半格拼接')}</button>}
+        <div className="row gate-actions">
+          <button className="btn" disabled={!fe.active} onClick={()=>setTool(sessionStore.getState().tool==='crop'?'select':'crop',true)}>{tz('Frame in gate','片门取景')}</button>
+          <button className="btn" disabled={!fe.active} onClick={()=>set({orientation:across?-1:1})}>{across?tz('Switch to portrait','改为竖向'):tz('Switch to landscape','改为横向')}</button>
+        </div>
+        <ScrubSlider snap={1} label={t('cropStraighten')} disabled={!fe.active} value={geo.angle} range={[-45,45]} onChange={angle=>setGeometry(g=>({...g,angle}))}/>
+        {size&&fe.active&&<div className="caption">
+          {across?longMM:shortMM} × {across?shortMM:longMM} mm · {aperture?'F'+aperture:tz('Aperture unavailable','无光圈信息')}
+          <br/>{tz('Image','画面')} {size.width} × {size.height} px · {(size.width*size.height/1e6).toFixed(1)} MP
+        </div>}
+      </>}
+      {!cine&&<>
+        <PillMenu label={tz('Gate','片门')} value={fe.gate} options={['auto','square','rounded','eared','shouldered','kicked'].map((value,i)=>({value,label:tz(value,['实测','方形','圆角','耳形','肩形','偏角'][i]!)}))} onChange={gate=>set({gate})}/>
+        <ScrubSlider snap={0.1} label={tz('Gate depth','片门深度')} value={fe.gateDepth} range={[1,4]} zero={1} onChange={gateDepth=>set({gateDepth})}/>
+        <button className="btn" onClick={()=>set(advanceGate(fe))}>{tz('New gate','更换片门')}</button>
+        {fe.format.startsWith('120')&&<ToggleRow label={tz('Slit 65 mm','65 mm 分切齿孔')} on={fe.slitFilmPerforations} onChange={slitFilmPerforations=>set({slitFilmPerforations})}/>}
+        {fe.format.startsWith('135')&&<ScrubSlider snap={1} label={tz('Advance','过片偏移')} value={fe.rollOffset} range={[-4,3]} onChange={n=>set({rollOffset:Math.round(n)})}/>}
+        <ToggleRow label={tz('Lettering halation','文字独立光晕')} on={fe.independentLetteringHalation} onChange={independentLetteringHalation=>set({independentLetteringHalation})}/>
+        <ScrubSlider snap={1} label={tz('Frame number','格号')} value={fe.frameNumber} range={[0,99]} onChange={n=>set({frameNumber:Math.round(n)})}/>
+        <label className="row"><span className="row-label">{tz('Edge print','片边文字')}</span><input className="unit-field" placeholder={label} value={fe.edgeText} maxLength={32} onChange={e=>set({edgeText:e.target.value})}/></label>
+      </>}
+      <PillMenu label={tz('Holes','齿孔')} value={fe.holes} options={[{value:'black',label:tz('Black','黑')},{value:'white',label:tz('White','白')}]} onChange={holes=>set({holes})}/>
+      <button className="btn" onClick={()=>set(advanceGate(fe,true))}>{tz('Advance frame','换一格')}</button>
       <PillMenu
         label={t('edgeView')}
         value={fe.view}
@@ -217,8 +262,8 @@ export function FilmEdgeSection() {
         ]}
         onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, view: v } }))}
       />
-      <ScrubSlider label={t('edgeFog')} value={fe.fog} range={[0, 4]} zero={1} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, fog: v } }))} />
-      <ScrubSlider label={t('edgeLeaks')} value={fe.leaks} range={[0, 4]} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, leaks: v } }))} />
+      <ScrubSlider snap={0.25} label={t('edgeFog')} value={fe.fog} range={[0, 4]} zero={1} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, fog: v } }))} />
+      <ScrubSlider snap={0.25} label={t('edgeLeaks')} value={fe.leaks} range={[0, 4]} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, leaks: v } }))} />
     </Section>
   );
 }
@@ -226,41 +271,70 @@ export function FilmEdgeSection() {
 export function DateBackSection() {
   const gate = useSession((s) => s.gate);
   const d = useSession((s) => s.sidecar.params.dateBack);
-  const reason = unsupportedReason('date_imprint', gate.dateImprint);
-  const set = (patch: Partial<typeof d>) => setParams((p) => ({ ...p, dateBack: { ...p.dateBack, ...patch } }));
+  const meta=useSession(s=>s.metadata);
+  const edge=useSession(s=>s.sidecar.params.filmEdge.active);
+  useSettings(s=>s.recalculateEffectsAfterCrop);
+  const support=useSession(s=>{
+    const p=s.sidecar.params;
+    return dateGate(p.pair?'135_half':s.gate.overscan&&p.filmEdge.active?p.filmEdge.format:cameraFor(p.filmFormatMM,aspectOf()));
+  });
+  const marginOnly=support==='margin'||d.face==='data'||d.order==='dateTimeSeconds';
+  const reason=unsupportedReason('date_imprint',gate.dateImprint);
+  const set=(patch:Partial<typeof d>)=>setParams(p=>({...p,dateBack:{...p.dateBack,...patch}}));
+  if(support==='none')return <Section id="dateBack" title={t('sectionDateBack')}>
+    <div className="caption">{tz('Date imprint is unavailable on panoramic and cinema gates','全景和电影画幅不支持日期打印')}</div>
+  </Section>;
+  const now=new Date();
+  const capture=meta?.datetime_original?.replace(/^(\d{4}):(\d{2}):(\d{2}) /,'$1-$2-$3T');
+  const stamp=capture??new Date(+now-now.getTimezoneOffset()*60000).toISOString().slice(0,19);
+  const data=exposureLine(meta);
   return (
-    <Section id="dateBack" title={t('sectionDateBack')} unsupported={reason}>
-      <ToggleRow label={t('dateImprint')} on={d.active} onChange={(v) => {
-        const now = new Date();
-        const text = [now.getFullYear() % 100, now.getMonth()+1, now.getDate()].map(n => String(n).padStart(2, '0')).join(' ');
-        set({ active: v, text: d.text || text, dataText: d.dataText || 'FRAME', withData: d.face === 'data' });
-      }} />
-      {d.face === 'data' && <div className="caption">{tz('Data is printed on the film edge. Enable Film Edge.', '数据标记印在片边上，请同时开启片边。')}</div>}
-      <label className="row">
-        <span className="row-label">{d.face === 'data' ? tz('Label','标记') : tz('Date','日期')}</span>
-        <input style={{ width: 108, textAlign: 'center' }} maxLength={16}
-          value={d.face === 'data' ? d.dataText : d.customText ?? d.text} placeholder="YY MM DD"
-          onChange={e => set(d.face === 'data' ? { dataText: e.target.value, withData: true } : { customText: e.target.value.replace(/[^0-9 ':]/g,'') })} />
-      </label>
-      <PillMenu
-        label={t('dateFace')}
-        value={d.face}
+    <Section id="dateBack" title={t('sectionDateBack')} unsupported={reason} onReset={()=>set(DATE_BACK_DEFAULT)}
+      trailing={<Checkbox on={d.active} onChange={active=>set({active,text:capture?dateText(capture,d.order):d.text,dataText:d.dataText||data})}/>}>
+      <div className="row"><span className="row-label">{t('dateFace')}</span>
+        <SegmentedSwitch value={d.face==='dots'||d.face==='data'?d.face:'lcd'}
+          options={[{value:'lcd',label:'LCD'},{value:'dots',label:t('dateFaceDots')},{value:'data',label:t('dateFaceData')}]}
+          onChange={v=>{
+            const lcdStyle=Object.keys(lcdFaces).find(k=>lcdFaces[k]===d.face)??d.lcdStyle;
+            set({face:v==='lcd'?lcdFaces[lcdStyle]??DATE_BACK_DEFAULT.face:v,lcdStyle,
+              size:d.size===(d.face==='dots'?.6:.4)?(v==='dots'?.6:.4):d.size});
+          }}/>
+      </div>
+      {d.face!=='dots'&&d.face!=='data'&&<PillMenu label={tz('LCD style','LCD 样式')} value={d.face}
         options={[
-          { value: 'lcd', label: 'LCD' },
-          { value: 'dseg', label: 'DSEG7' },
-          { value: 'dots', label: t('dateFaceDots') },
-          { value: 'data', label: t('dateFaceData') },
-        ]}
-        onChange={(v) => set({ face: v, withData: v === 'data' })}
-      />
-      <PillMenu
-        label={t('dateCorner')}
-        value={d.corner}
-        options={['br', 'bl', 'tr', 'tl'].map((v) => ({ value: v, label: v.toUpperCase() }))}
-        onChange={(v) => set({ corner: v })}
-      />
-      <ScrubSlider label={t('dateSize')} value={d.size} range={[0.4, 3]} zero={1} onChange={(v) => set({ size: v })} />
-      <ScrubSlider label={t('dateBrightness')} sublabel={t('dateStops')} value={d.brightnessEV} range={[-2, 8]} zero={3.5} onChange={(v) => set({ brightnessEV: v })} />
+          {value:'dseg_classic_regular',label:'DSEG7 Classic'},
+          {value:'dseg_mini_regular',label:'DSEG7 Mini'},
+          {value:'dseg_mini_italic',label:'DSEG7 Mini Italic'},
+          {value:'dseg',label:'DSEG7 Mini Bold Italic'},
+          ...(d.face==='lcd'?[{value:'lcd',label:tz('Original','原版')}]:[]),
+        ]} onChange={face=>set({face,lcdStyle:Object.keys(lcdFaces).find(k=>lcdFaces[k]===face)??'classicRegular'})}/>}
+      {support==='margin'&&d.order==='dateTimeSeconds'&&d.face!=='data'&&<div className="caption">{tz('Date with seconds requires 135 film','完整日期加时分秒需要 135 画幅')}</div>}
+      {!edge&&(marginOnly||d.placement==='rebate')&&<div className="caption">{tz('Enable film edge for margin printing','请开启片边后进行片间打印')}</div>}
+      {d.face!=='data'&&<>
+        <PillMenu label={tz('Format','格式')} value={d.order} options={['japan','us','europe','dayTime','timeSeconds','dateTimeSeconds'].map(value=>({value,label:dateText(d.stamp||stamp,value)}))} onChange={order=>set({order,text:capture?dateText(capture,order):d.text,customText:null})}/>
+        <ToggleRow testId="date-manual" label={tz('Manual time','手动时间')} on={!!d.stamp}
+          onChange={on=>set({stamp:on?stamp:'',text:capture?dateText(capture,d.order):'',customText:null})}/>
+        {d.stamp&&<label className="row"><span className="row-label">{tz('Time','时间')}</span><input type="datetime-local" step="1" value={d.stamp||stamp} onChange={e=>set({stamp:e.target.value,customText:null})}/></label>}
+        {!d.stamp&&!capture&&<div className="caption">{tz('No capture time. Set manual time.','无拍摄时间，请设置手动时间。')}</div>}
+        {d.order==='dayTime'&&<div className="row"><span className="row-label">{tz('Time marks','时分标记')}</span>
+          <SegmentedSwitch value={d.underline?'underline':'colon'} options={[{value:'colon',label:tz('Colon','冒号')},{value:'underline',label:tz('Underline','下划线')}]} onChange={v=>set({underline:v==='underline'})}/></div>}
+        {support==='frame'&&<PillMenu label={tz('Placement','位置')} disabled={marginOnly||(!edge&&d.placement==='frame')} value={marginOnly?'rebate':d.placement} options={[{value:'frame',label:tz('Frame','画面内')},{value:'rebate',label:tz('Margin','片间')}]}
+          onChange={placement=>set({placement})}/>}
+        {d.face!=='lcd'&&<ScrubSlider snap={0.05} label={tz('Field gap','字段间距')} value={d.fieldGapH} range={[.2,3]} zero={1.2} onChange={fieldGapH=>set({fieldGapH})}/>}
+        {support==='frame'&&<ScrubSlider snap={1} disabled={marginOnly||d.placement!=='frame'} label={tz('Margin','边距')} value={d.margin<0?20:d.margin} range={[0,100]} zero={20} onChange={margin=>set({margin})}/>}
+        <ToggleRow label={tz('Also print data','同时打印拍摄数据')} disabled={!edge} reason={tz('Requires film edge','需要开启片边')} on={d.withData} onChange={withData=>set({withData,dataText:d.dataText||data})}/>
+      </>}
+      {(d.withData||d.face==='data')&&<input maxLength={48} value={d.dataText} onChange={e=>set({dataText:e.target.value})}/>}
+      {!marginOnly&&d.placement==='frame'&&<div className="row">
+        <span className="row-label">{t('dateCorner')}</span>
+        <div className="date-corners" role="group" aria-label={t('dateCorner')}>
+          {([['tl','Top left','左上'],['tr','Top right','右上'],['bl','Bottom left','左下'],['br','Bottom right','右下']] as const).map(([corner,en,zh])=>
+            <button key={corner} type="button" title={tz(en,zh)} aria-label={tz(en,zh)} aria-pressed={d.corner===corner}
+              data-corner={corner} onClick={()=>set({corner})}/>)}
+        </div>
+      </div>}
+      <ScrubSlider snap={0.01} label={t('dateSize')} value={d.size} range={[0.2, 1]} zero={d.face==='dots'?.6:.4} onChange={(v) => set({ size: v })} />
+      <ScrubSlider snap={1} label={t('dateBrightness')} sublabel={t('dateStops')} value={d.brightnessEV} range={[-2, 8]} zero={3.5} onChange={(v) => set({ brightnessEV: v })} />
     </Section>
   );
 }
@@ -273,16 +347,7 @@ const DIGITAL_ID = '__digital';
 export function PrintFinishing() {
   const p = useSession(s => s.sidecar.params);
   const mask = p.contrastMask;
-  const options = (n: number) => Array.from({ length: n }, (_, i) => ({ value: i+1, label: String(i+1).padStart(2, '0') }));
   return <>
-    <Section id="textures" title={tz('Age & light leaks', '老化与漏光')}
-      onReset={() => setParams(q => ({ ...q, ageAmount: 0, leakAmount: 0, ageIndex: 1, leakIndex: 1 }))}>
-      <PillMenu label={tz('Aging texture','老化纹理')} value={p.ageIndex} options={options(5)} onChange={v => setParams(q => ({ ...q, ageIndex: v }))} />
-      <ScrubSlider label={tz('Aging','老化强度')} range={[0,1]} value={p.ageAmount} onChange={v => setParams(q => ({ ...q, ageAmount: v }))} />
-      <PillMenu label={tz('Light leak','漏光纹理')} value={p.leakIndex} options={options(41)} onChange={v => setParams(q => ({ ...q, leakIndex: v }))} />
-      <ScrubSlider label={tz('Leak strength','漏光强度')} range={[0,1]} value={p.leakAmount} onChange={v => setParams(q => ({ ...q, leakAmount: v }))} />
-      {!p.printEffects && <div className="caption">{t('reasonPrintEffectsOff')}</div>}
-    </Section>
     <Section id="toneMask" title={tz('Contrast mask', '反差蒙版')}>
       <ToggleRow label={tz('Enable','启用')} on={mask.active} disabled={!p.printEffects} reason={t('reasonPrintEffectsOff')}
         onChange={active => setParams(q => ({ ...q, contrastMask: { ...q.contrastMask, active } }))} />
@@ -351,7 +416,8 @@ export function PrintSection() {
 // --------------------------------------------------------------------- Crop
 
 export function CropSection() {
-  const g = useSession((s) => s.sidecar.geometry);
+  const g = useSession((s) => cropGeometry(s.sidecar));
+  const held=useSession(s=>s.sidecar.params.filmEdge.active&&!s.sidecar.params.noFilm);
   const native = useSession((s) => s.nativeSize);
   const size = native ?? { width: 3000, height: 2000 };
   const out = native ? outputSize(g, native) : null;
@@ -369,7 +435,7 @@ export function CropSection() {
     >
       <div className="row">
         <span className="row-label">{t('cropAspect')}</span>
-        <PillMenu<CropAspect>
+        {held?<span>{tz("Set by film edge","由片边设定")}</span>:<><PillMenu<CropAspect>
           fill
           value={aspectCanonical(g.aspect)}
           options={CROP_ASPECT_PICKER.map((a) => ({ value: a, label: a === 'free' ? t('cropAspectFree') : a === 'original' ? t('cropAspectOriginal') : aspectLabel(a) }))}
@@ -382,7 +448,7 @@ export function CropSection() {
           label={tz('Portrait', '竖向')}
           onChange={() => setGeometry((q) => withAspect(q, aspectTransposed(q.aspect), size))}
         />
-      </div>
+      </>} </div>
       <ScrubSlider
         label={t('cropStraighten')}
         sublabel={t('cropStraightenUnit')}

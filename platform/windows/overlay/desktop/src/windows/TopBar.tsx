@@ -1,27 +1,110 @@
+import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { inTauri } from '../host/transport';
+import { showMenu } from './menus';
+import {useEffect, useRef, useState} from 'react';
+import {LatitudeSection} from '../panels/RightRail';
+import {useSettings} from '../state/settings';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { BeforeAfter, ZoomIn, ZoomOut } from '../controls/icons';
 import { t, tz } from '../i18n';
 import { cancelCrop, currentFitZoom, setOriginal, setPages, setTool, toggleCompare, useSession, zoomStep, zoomTo, zoomToFit } from '../state/session';
 import { baseName } from '../platform';
 
-export function TransferGlyph({ down = false }: { down?: boolean }) {
-  return <svg width={down ? 18 : 24} height={down ? 18 : 24} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+export function TransferGlyph() {
+  return <svg width={'1.25em'} height={'1.25em'} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
     <path d="M3.5 13.6v4.9Q3.5 20 5 20h14q1.5 0 1.5-1.5v-4.9" />
-    <path d={down ? 'M12 3.5v11M8.25 10.75 12 14.5l3.75-3.75' : 'M12 14.5v-11M8.25 7.25 12 3.5l3.75 3.75'} />
+    <path d={'M12 14.5v-11M8.25 7.25 12 3.5l3.75 3.75'} />
   </svg>;
 }
 
+function ProcessingSpinner() {
+  return <svg data-testid="processing-spinner" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24"
+    stroke="currentColor" strokeWidth="2.6" strokeLinecap="round">
+    {Array.from({ length: 12 }, (_, i) =>
+      <path key={i} d="M12 2v4" transform={'rotate(' + 30*i + ' 12 12)'} opacity={0.16 + 0.84*i/11}/>)}
+  </svg>;
+}
+
+function useProcessingLabel() {
+  const opening = useSession(s => s.openingPath ?? (s.developing && !s.engineSession ? s.selection : null));
+  const path = useSession(s => s.selection);
+  const active = useSession(s => !!s.openingPath || s.developing || s.redecoding || s.printActivity === 'running');
+  const waiting = useSession(s => s.printActivity === 'waiting');
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    // Keep an existing indicator through the preview-to-full debounce.
+    // The debounce alone must never start an indicator.
+    if (!active) {
+      if (!waiting) setVisible(false);
+      return;
+    }
+    if (visible) return;
+    const timer = window.setTimeout(() => setVisible(true), 200);
+    return () => window.clearTimeout(timer);
+  }, [active, waiting, visible]);
+  const file = opening ?? path;
+  if (!visible || !(active || waiting) || !file) return null;
+  return (opening ? tz('Loading photo…', '正在加载照片…') : tz('Applying effects…', '正在应用效果…')) + '  ' + baseName(file);
+}
+
+const icon = new URL('../../src-tauri/icons/64x64.png', import.meta.url).href;
+
+export function CaptionButtons() {
+  const [maximized, setMaximized] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  useEffect(() => {
+    if (!inTauri()) return;
+    const win = getCurrentWindow();
+    let disposed = false;
+    const update = async () => {
+      const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
+      if (!disposed) { setMaximized(max); setFullscreen(full); }
+    };
+    const stop = win.onResized(update);
+    void update();
+    return () => { disposed = true; void stop.then(fn => fn()); };
+  }, []);
+  const restore = maximized || fullscreen;
+  const minimize = tz('Minimize','最小化');
+  const maximize = restore ? tz('Restore','还原') : tz('Maximize','最大化');
+  const close = tz('Close','关闭');
+  return <div className="caption-buttons" onMouseDown={event => event.preventDefault()}>
+    <button title={minimize} aria-label={minimize} onClick={()=>void getCurrentWindow().minimize()}>
+      <svg viewBox="0 0 12 12"><path d="M1 6.5h10"/></svg>
+    </button>
+    <button title={maximize} aria-label={maximize}
+      onPointerEnter={() => { if (inTauri() && !fullscreen) void invoke('maximize_hover'); }} onClick={()=>void (fullscreen ? getCurrentWindow().setFullscreen(false) : getCurrentWindow().toggleMaximize())}>
+      <svg viewBox="0 0 12 12">{restore ? <path d="M3.5 3.5v-2h7v7h-2M1.5 3.5h7v7h-7z"/> : <rect x="1.5" y="1.5" width="9" height="9"/>}</svg>
+    </button>
+    <button title={close} aria-label={close} onClick={()=>void getCurrentWindow().close()}>
+      <svg viewBox="0 0 12 12"><path d="M1 1l10 10M1 11L11 1"/></svg>
+    </button>
+  </div>;
+}
+
 export function TopBar() {
+  const processing = useProcessingLabel();
+  const exporting = useSession(s => s.exportOpen);
   const crop = useSession(s => s.tool === 'crop');
   const selection = useSession(s => s.selection);
   const status = useSession(s => s.status);
   const native = useSession(s => s.nativeSize);
   const proPhoto=useSession(s=>s.proPhoto);
   const info = selection ? [baseName(selection),native && native.width+'×'+native.height,proPhoto?'ProPhoto RGB → sRGB':'sRGB'].filter(Boolean).join('  ·  ') : '';
-  return <header className="topbar" data-testid="topbar">
+  const message = processing ?? (status || info);
+  return <header data-tauri-drag-region="deep" className="topbar" data-testid="topbar">
     <div className="identity">
-      <img src="assets/BootTitle.png" alt="FrameMatter" width="132" height="24" />
-      <span className="bar-status" data-testid="status" title={status || info}>{status || info}</span>
+      <button id="app-menu" data-testid="app-menu" aria-haspopup="menu" aria-label={tz('FrameMatter main menu (F10)','FrameMatter 主菜单 (F10)')}
+        onClick={() => {if(inTauri())showMenu()}}>
+        <img src={icon} width="23" height="23" alt="" draggable={false}/>
+        <img src="assets/BootTitle.png" alt="FrameMatter" width="130" height="24" draggable={false}/>
+        <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1L5 5 9 1" fill="none" stroke="currentColor" strokeWidth="1.4"/></svg>
+      </button>
+      <span className="bar-status" data-testid="status" role="status" title={message}>
+        {processing && <ProcessingSpinner/>}
+        <span>{message}</span>
+      </span>
     </div>
     {crop && <div className="crop-actions">
       <button className="btn" onClick={cancelCrop}>{tz('Cancel','取消')}</button>
@@ -30,7 +113,74 @@ export function TopBar() {
     <button className="transfer" title={t('helpExport')+' (Ctrl+E)'} disabled={!selection} onClick={() => setPages({exportOpen:true})} data-testid="export-button">
       <TransferGlyph/>{tz('Export','导出')}
     </button>
+    {!exporting && <CaptionButtons/>}
   </header>;
+}
+
+function ExposureControl(){
+  const ready=useSession(s=>s.badge==='full');
+  const [open,setOpen]=useState(false);
+  const first=useRef(true);
+  const fresh=useSession(s=>s.sidecar.state==='unprocessed');
+  const offer=useRef(fresh);
+  const automatic=useRef(false);
+  const trigger=useRef<HTMLButtonElement>(null);
+  const panel=useRef<HTMLDivElement>(null);
+  const inspector=useSettings(s=>!s.rightCollapsed && s.inspector==='preDev');
+  const close=()=>{
+    setOpen(false);
+    requestAnimationFrame(()=>trigger.current?.focus({preventScroll:true}));
+  };
+  useEffect(()=>{
+    if(!ready || !first.current)return;
+    first.current=false;
+    if(offer.current && !inspector){automatic.current=true;setOpen(true)}
+  },[ready,inspector]);
+  useEffect(()=>{
+    if(!open)return;
+    const card=panel.current;
+    let timer:number|undefined;
+    const start=()=>{
+      if(automatic.current&&card?.querySelector('[data-measurement=failed]')){setOpen(false);return}
+      if(automatic.current && timer===undefined && card?.querySelector('[data-testid="latitude-plot"]')){
+        timer=window.setTimeout(()=>{
+          if(!automatic.current)return;
+          if(card.matches(':hover,:focus-within'))automatic.current=false;
+          else setOpen(false);
+        },6000);
+      }
+    };
+    const pin=()=>{automatic.current=false};
+    card?.addEventListener('pointermove',pin);
+    card?.addEventListener('focusin',pin);
+    const observer=new MutationObserver(start);
+    if(card)observer.observe(card,{childList:true,subtree:true,attributes:true,attributeFilter:['data-measurement']});
+    start();
+    const key=(e:KeyboardEvent)=>{
+      if(e.key!=='Escape' || e.target instanceof HTMLInputElement || panel.current?.querySelector(':active'))return;
+      e.stopPropagation();close();
+    };
+    const away=(e:PointerEvent)=>{
+      if(panel.current?.contains(e.target as Node))automatic.current=false;
+      else if(automatic.current)setOpen(false);
+    };
+    document.addEventListener('keydown',key,true);
+    document.addEventListener('pointerdown',away,true);
+    return ()=>{card?.removeEventListener('pointermove',pin);card?.removeEventListener('focusin',pin);observer.disconnect();clearTimeout(timer);document.removeEventListener('keydown',key,true);document.removeEventListener('pointerdown',away,true)};
+  },[open]);
+  const label=tz('Adjust exposure','调整曝光');
+  return open ? <div ref={panel} className="latitude-card" data-testid="latitude-overlay">
+    <div className="latitude-title">{t('sectionLatitude')}
+      <button className="icon-btn" aria-label={tz('Collapse','收起')} onClick={close}>⌄</button>
+    </div>
+    <LatitudeSection floating/>
+  </div> : <button ref={trigger} className="exposure-button" data-testid="canvas-latitude" aria-label={label} title={label}
+    onClick={()=>{automatic.current=false;setOpen(true)}}>
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+        <circle cx="12" cy="12" r="5.8"/>
+        <path d="M12 1v2.5M12 20.5V23M1 12h2.5M20.5 12H23M4.2 4.2 6 6M18 18l1.8 1.8M19.8 4.2 18 6M6 18l-1.8 1.8" stroke="currentColor" strokeWidth="1.8"/>
+      </svg>
+    </button>;
 }
 
 export function CanvasControls() {
@@ -39,6 +189,7 @@ export function CanvasControls() {
   const comparing = useSession(s => s.comparing);
   const original = useSession(s => s.showingOriginal);
   const zoomLocked = useSession(s => s.tool === 'crop');
+  const canExpose=useSession(s=>!s.sidecar.params.pair&&!s.sidecar.params.noFilm&&!s.batchExporting&&!s.exportOpen&&!s.settingsOpen&&!s.aboutOpen);
   const fit = useSession(s => s.fitZoom);
   const pct = Math.round((view.fit ? fit : view.zoom)*100);
   if (!selection || zoomLocked) return null;
@@ -76,6 +227,7 @@ export function CanvasControls() {
       <button className={'icon-btn compare-button'+(comparing?' active':'')} onClick={toggleCompare} title={t('helpBeforeAfter')+' (Y)'}>
         <BeforeAfter/>
       </button>
+      {canExpose && <ExposureControl key={selection}/>}
     </div>
     <button className="hold-original" data-testid="hold-original" aria-pressed={original} title={tz('Hold for original (Space)', '按住查看原图（空格）')}
       onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);setOriginal(true)}}

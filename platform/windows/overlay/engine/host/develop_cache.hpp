@@ -19,7 +19,7 @@ std::string identity(const fs::path& file){
 std::string source(const fs::path& path,const DecodeOptions& opt){
     std::ostringstream id;
     id.precision(17);
-    id<<"windows-0.1/decode/3:"<<identity(g.resources/"spektrafilm_constants.bin")<<':'<<identity(path)<<':'<<opt.raw_mode<<':'<<opt.temperature_k.value_or(-1)<<':'
+    id<<"windows-0.2/decode/5:"<<identity(g.resources/"spektrafilm_constants.bin")<<':'<<identity(path)<<':'<<opt.lens_correction<<":"<<opt.raw_mode<<':'<<opt.temperature_k.value_or(-1)<<':'
       <<opt.tint.value_or(-999)<<':'<<opt.vertical<<':'<<opt.horizontal<<':'<<opt.composition;
     if(!opt.composition.empty()){
         const auto c=parse_json(opt.composition.c_str());

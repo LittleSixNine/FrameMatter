@@ -15,8 +15,7 @@ export interface ExportRecipe {
   bitDepth: 8 | 16;
   tiffCompression?:'lzw'|'none';
   embedsPreview?:boolean;
-  openWith?:'none'|'folder'|'default'|'chosen';
-  application?:string;
+  openWith?:'none'|'folder'|'default';
   colorSpace: ExportSpace;
   quality: number;
   /** 0 = the frame's own size. */
@@ -115,8 +114,8 @@ export function decodeRecipes(raw: unknown): ExportRecipe[] {
     const n = o.naming;
     out.push({
       ...base,
-      format:base.format,application:typeof o.application==='string'?o.application:undefined,
-      openWith:o.openWith==='folder'||o.openWith==='default'||o.openWith==='chosen'?o.openWith:'none',
+      format:base.format,
+      openWith:o.openWith==='folder'||o.openWith==='default'?o.openWith:'none',
       name:typeof o.name==='string'&&o.name.trim()?o.name:base.name,
       quality:Number.isFinite(o.quality)?Math.max(10,Math.min(100,Math.round(o.quality!))):base.quality,
       longEdge:o.longEdge&&Number.isFinite(o.longEdge)?Math.max(16,Math.min(60000,Math.round(o.longEdge))):0,

@@ -36,7 +36,7 @@ struct Placement {
     }
 };
 // Inverse map of the original photograph's crop before the half-frame fit.
-void frameHole(FloatImage& src,const Json& g){
+void frameHole(FloatImage& src,const Json& g,double gate=0,int orientation=0){
     if(!g.is_object())return;
     const auto& crop=g.at("crop");
     const double x=limited(crop.at("x"),0,0,1),y=limited(crop.at("y"),0,0,1);
@@ -44,10 +44,19 @@ void frameHole(FloatImage& src,const Json& g){
     const double angle=limited(g.at("angle"),0,-45,45)*3.141592653589793/180;
     const auto turns=int(limited(g.at("quarterTurns"),0,0,3));
     const bool flipH=g.at("flipH").as_bool(),flipV=g.at("flipV").as_bool();
-    if(!turns&&!flipH&&!flipV&&w==1&&h==1&&x==0&&y==0&&angle==0)return;
+    if(!gate&&!turns&&!flipH&&!flipV&&w==1&&h==1&&x==0&&y==0&&angle==0)return;
     if(!w||!h||w+x>1.0001||h+y>1.0001)throw HostError{"bad_request","Invalid half-frame crop"};
     FloatImage out;
     out.width=std::max(1u,unsigned(src.width*w+.5));out.height=std::max(1u,unsigned(src.height*h+.5));
+    // Fit inside the user's source crop before projecting onto film.
+    if(gate>0){
+        const bool across=orientation?orientation>0:out.width>=out.height;
+        const double ratio=across?gate:1/gate;
+        out.width=std::min(out.width,unsigned(std::round(out.height*ratio)));
+        out.height=std::min(out.height,unsigned(std::round(out.width/ratio)));
+        if(!out.width||!out.height)throw HostError{"bad_request","Crop too small for film gate"};
+    }
+    const double spanX=gate?out.width:w*src.width,spanY=gate?out.height:h*src.height;
     if(turns%2)std::swap(out.width,out.height);
     out.rgb.resize(size_t(out.width)*out.height*3);
     const double cs=std::cos(angle),sn=std::sin(angle);
@@ -56,7 +65,7 @@ void frameHole(FloatImage& src,const Json& g){
         if(flipH)u=-u;
         if(flipV)v=-v;
         for(int n=0;n<turns;n++){std::swap(u,v);v=-v;}
-        const double a=u*w*src.width,b=v*h*src.height;
+        const double a=u*spanX,b=v*spanY;
         const double sx=std::clamp((x+w*.5)*src.width+a*cs-b*sn-.5,0.,double(src.width-1));
         const double sy=std::clamp((y+h*.5)*src.height+a*sn+b*cs-.5,0.,double(src.height-1));
         const unsigned l=unsigned(sx),t=unsigned(sy);
@@ -119,6 +128,9 @@ void compose(Decoded& d,const std::string& text){
         for(int i=0;i<2;i++)if(holes[i]->is_object())
             Placement(*holes[i],false).paint(sources[i],f,vertical?0:i*advance,vertical?i*advance:0,w,h,gains[i],0);
     }
+    const auto& gate=recipe.at("gate");
+    if(!pair.is_object()&&gate.is_object())
+        frameHole(d.frame,gate.at("geometry"),limited(gate.at("ratio"),0,0,3),int(limited(gate.at("orientation"),0,-1,1)));
     const auto& layer=recipe.at("overlay");
     if(layer.is_object()){
         auto top=decode_frame(utf8_path(require_string(layer,"path")),DecodeOptions{}).frame;

@@ -30,7 +30,7 @@ export function Memory(){
   useEffect(()=>{
     if(!supported)return;
     void refresh();
-    const timer=setInterval(()=>void refresh(),5000);
+    const timer=setInterval(()=>void refresh(),2000);
     return ()=>clearInterval(timer);
   },[supported,st.developGB,st.reserveMB,st.workingMB,st.exceed]);
   if(!supported)return null;
@@ -54,12 +54,26 @@ export function Memory(){
     <button className="btn" disabled={!data?.bytes} onClick={async()=>{if(await platform().confirm('FrameMatter',tz('Clear cached images?','清空解码和显影缓存？原图与编辑记录会保留。')))await refresh(true)}}>{tz('Empty cache','清空显影缓存')}</button>
   </div>;
 }
+type Timing = {supported:boolean;enabled:boolean;nodes:{calls:number;name:string;ms:number}[]};
+async function timings(enabled?:boolean){
+  const reply=await host().transport.request('gpu_timings',enabled===undefined?{}:{enabled});
+  return reply.result as unknown as Timing;
+}
 export function Diagnostics(){
+  const [gpu,setGpu]=useState<Timing>();
+  async function refresh(enabled?:boolean){
+    try{
+      const result=await timings(enabled);
+      if(enabled!==undefined)settingsStore.getState().set('gpuTimings',result.enabled);
+      setGpu(result);
+    }catch(e){setStatus(String(e))}
+  }
   const [info,setInfo]=useState<Trace>();
   const [status,setStatus]=useState('');
   const [include,setInclude]=useState(false);
   const selection=useSession(s=>s.selection);
   const hello=useSession(s=>s.hello);
+  useEffect(()=>{if(hello?.methods?.includes('gpu_timings'))void refresh()},[hello]);
   const prefs={...defaults,...info?.prefs};
   const update=(action:string,patch:Partial<Prefs>={})=>trace(action,patch).then(setInfo).catch(e=>setStatus(String(e)));
   useEffect(()=>{if(platform().kind==='tauri')void update('read')},[]);
@@ -69,6 +83,7 @@ export function Diagnostics(){
       const [bundle,cache,memory,paths]=await Promise.all([trace('bundle'),report(),host().transport.request('memory_report',{}),platform().appPaths()]);
       const file=await invoke<string|null>('workflow_save',{kind:'report',data:{
         version:paths.version,os:paths.os,backend:hello?.backend,engine:hello?.host_version,
+        gpu_timings:gpu?.enabled?await timings():undefined,
         cache:{...cache,path:undefined},memory:memory.result,previous:bundle.previous,
         image:include&&selection?baseName(selection):undefined,events:bundle.logs
       }});
@@ -78,6 +93,16 @@ export function Diagnostics(){
   const row=(key:'days'|'mb'|'files',label:string,min:number,max:number)=>
     <label className="row"><span className="row-label">{label}</span><NumberField value={prefs[key]} decimals={0} onCommit={n=>void update('save',{[key]:Math.max(min,Math.min(max,Math.round(n)))})}/></label>;
   return <div className="settings-group">
+    {gpu&&<>
+      <ToggleRow label={tz('GPU node timings','GPU 逐节点计时')} on={gpu.enabled} disabled={!gpu.supported}
+        reason={tz('No Vulkan timestamps','显卡不支持时间戳')} onChange={v=>void refresh(v)}/>
+      {gpu.enabled&&<>
+        <button className="btn" onClick={()=>void refresh()}>{tz('Refresh','刷新')}</button>
+        <button className="btn" onClick={()=>void refresh(true)}>{tz('Reset timings','清零计时')}</button>
+        <div className="caption mono">{gpu.nodes.reduce((sum,row)=>sum+row.ms,0).toFixed(2)} ms</div>
+        {gpu.nodes.map(row=><div className="caption mono" key={row.name}>{row.name} × {row.calls} · {row.ms.toFixed(3)} ms</div>)}
+      </>}
+    </>}
     <h3>{tz('Session logs','会话日志')}</h3>
     {info&&<>
       <div className="caption mono" style={{overflowWrap:'anywhere'}}>{info.directory} / {info.file}</div>
@@ -94,4 +119,51 @@ export function Diagnostics(){
     </>}
     <div role="status">{status}</div>
   </div>;
+}
+
+type Access={enabled:boolean;exe:string};
+export function Agents(){
+  const [state,show]=useState<Access>();
+  const [note,say]=useState('');
+  const update=(enabled?:boolean)=>invoke<Access>('agent_settings',{enabled}).then(show).catch(e=>say(String(e)));
+  useEffect(()=>{if(platform().kind==='tauri')void update()},[]);
+  const config=JSON.stringify({mcpServers:{FrameMatter:{command:state?.exe,args:['mcp']}}},null,2);
+  return <div className="settings-group">
+    <h3>{tz('Local automation','本地自动化')}</h3>
+    <ToggleRow label={tz('Enable CLI and MCP','允许命令行和 MCP 访问')} on={!!state?.enabled} disabled={!state} onChange={v=>void update(v)}/>
+    <p>{tz('Local programs can read and edit photographs and export files. Switching off blocks the next operation.','开启后，本地程序可读取、编辑照片并导出文件。关闭后从下一次调用起拒绝访问。')}</p>
+    {state&&<>
+      <p>{tz('Command Prompt','命令提示符')}</p><code style={{userSelect:'text',overflowWrap:'anywhere'}}>"{state.exe}" cli --help</code>
+      <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',userSelect:'text'}}>{config}</pre>
+      <button className="btn" onClick={()=>void navigator.clipboard.writeText(config).then(()=>say(tz('Copied','已复制'))).catch(()=>say(tz('Select the configuration above to copy','请选中上方配置复制')))}>{tz('Copy MCP configuration','复制 MCP 配置')}</button>
+    </>}
+    <p role="status">{note}</p>
+  </div>
+}
+
+export function newerWindows(releases:{tag_name:string;draft?:boolean;prerelease?:boolean;assets?:{name:string}[]}[],current:string){
+  const parts=(v:string)=>v.split('.').map(Number);
+  const compare=(a:string,b:string)=>{const left=parts(a),right=parts(b);for(let i=0;i<3;i++){const d=(left[i]??0)-(right[i]??0);if(d)return d}return 0};
+  return releases.flatMap(r=>{
+    const version=/^windows-v(\d+\.\d+(?:\.\d+)?)$/i.exec(r.tag_name)?.[1];
+    return version&&!r.draft&&!r.prerelease&&r.assets?.some(x=>/\.(zip|exe|msi)$/i.test(x.name))&&compare(version,current)>0?[version]:[];
+  }).sort((a,b)=>compare(b,a))[0];
+}
+export function Update(){
+  const [result,show]=useState(''),[latest,setLatest]=useState(''),[busy,setBusy]=useState(false);
+  async function check(){
+    setBusy(true);setLatest('');show('');
+    try{
+      const res=await fetch('https://api.github.com/repos/LittleSixNine/FrameMatter/releases?per_page=100',{credentials:'omit',signal:AbortSignal.timeout(13000)});
+      if(!res.ok)throw Error(res.statusText);
+      const version=newerWindows(await res.json(),(await platform().appPaths()).version);
+      if(version)setLatest(version);else show(tz('No newer Windows release found.','没有找到更新的 Windows 发布版。'));
+    }catch{show(tz('Could not check for updates. Try again later.','未能检查更新，请稍后重试。'))}
+    finally{setBusy(false)}
+  }
+  return <div className="settings-group"><h3>{tz('Windows updates','Windows 版本更新')}</h3>
+    <button className="btn" disabled={busy} onClick={()=>void check()}>{busy?tz('Checking…','正在检查…'):tz('Check for updates','检查更新')}</button>
+    {latest&&<button className="btn" onClick={()=>void platform().openUrl('https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v'+latest)}>{tz('View release','查看发布页')} {latest}</button>}
+    <div role="status">{result}</div>
+  </div>
 }

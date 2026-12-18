@@ -6,9 +6,9 @@
 // exposure and fits its own Scene Placement (`placementNeedsFit`).
 
 import type { Sidecar } from './sidecar';
-import { jsonEqual } from './params';
+import { SCENE_LATITUDE_DEFAULT, jsonEqual } from './params';
 
-export const CLIPBOARD_GROUPS = [
+export const DEFAULT_GROUPS = [
   'filmAndPaper',
   'exposure',
   'whiteBalance',
@@ -16,6 +16,16 @@ export const CLIPBOARD_GROUPS = [
   'printEffects',
   'scenePlacement',
 ] as const;
+export const CLIPBOARD_GROUPS=[...DEFAULT_GROUPS,'postDev','perspective','rawInterpretation'] as const;
+// Preserve the Mac value in the sidecar without offering an inert Windows edit.
+export const WINDOWS_GROUPS=CLIPBOARD_GROUPS.filter(g=>g!=='rawInterpretation');
+export function storedGroups():ClipboardGroup[]{
+  try{
+    const list=JSON.parse(localStorage.getItem('clipboard.groups')??'null');
+    if(Array.isArray(list))return WINDOWS_GROUPS.filter(k=>list.includes(k));
+  }catch{/* Unavailable in headless hosts. */}
+  return [...DEFAULT_GROUPS];
+}
 export type ClipboardGroup = (typeof CLIPBOARD_GROUPS)[number];
 
 export const GROUP_PATHS: Record<ClipboardGroup, string[]> = {
@@ -30,10 +40,14 @@ export const GROUP_PATHS: Record<ClipboardGroup, string[]> = {
     'params.grainActive',
     'params.halationActive',
     'params.glareActive',
-    'params.effects', 'params.headroom','params.diffusion','params.scratches','params.paperBorder', 'params.filmEdge', 'params.dateBack',
+    'params.effects', 'params.diffusion', 'params.doubleExposure',
+    'params.filmEdge.independentLetteringHalation', 'params.filmEdge.slitFilmPerforations',
   ],
-  printEffects: ['params.printEffects', 'params.preflashExposure', 'params.ageAmount', 'params.ageIndex', 'params.leakAmount', 'params.leakIndex', 'params.contrastMask'],
-  scenePlacement: ['params.sceneLatitude', 'params.sceneMid','params.sceneCurve', 'placementNeedsFit'],
+  printEffects: ['params.printEffects', 'params.preflashExposure'],
+  postDev:['adjustments'],
+  perspective:['decode.perspective'],
+  rawInterpretation:['decode.rawInterpretation'],
+  scenePlacement: ['params.sceneCurve', 'params.sceneMid'],
 };
 
 export interface SettingsClip {
@@ -54,29 +68,36 @@ function setPath(o: Obj, path: string, value: unknown): Obj {
 }
 
 /** The clip applied to a target sidecar. */
-export function applyClip(clip: SettingsClip, target: Sidecar): Sidecar {
+export function applyClip(clip: SettingsClip, target: Sidecar,raw=false): Sidecar {
   let out = target as unknown as Obj;
   const src = clip.settings as unknown as Obj;
   for (const g of clip.groups) {
+    if((g==='perspective'||g==='rawInterpretation')&&(!raw||target.params.pair))continue;
     for (const path of GROUP_PATHS[g]) {
-      if (path === 'placementNeedsFit') continue;
+      if (clip.settings.decode.whiteBalance === 'As Shot' &&
+          (path === 'decode.temperature' || path === 'decode.tint')) continue;
       out = setPath(out, path, structuredClone(getPath(src, path)));
     }
+    if (g === 'exposure' && (clip.settings.params.autoExposure !== target.params.autoExposure ||
+        clip.settings.params.autoExposureMethod !== target.params.autoExposureMethod)) out.solvedEV = null;
     if (g === 'scenePlacement') {
-      // The pull-backs travel; the fitted curve is the source photograph's own
-      // and is re-fitted on the target.
-      const sl = (src.params as Obj).sceneLatitude as Obj;
-      const active = (sl.highlightPullBack as number) > 0 || (sl.shadowPullBack as number) > 0;
-      out = setPath(out, 'placementNeedsFit', active);
+      // Transfer fit inputs only. The source's knees are specific to its histogram.
+      const from = clip.settings.params;
+      const {highlightPullBack,shadowPullBack,highlightPercentile,shadowPercentile,rolloff,maxLift,norm} =
+        from.placementIsRight ? from.sceneLatitudeOther : from.sceneLatitude;
+      const key = target.params.placementIsRight ? 'params.sceneLatitudeOther' : 'params.sceneLatitude';
+      out = setPath(out,key,{...SCENE_LATITUDE_DEFAULT,highlightPullBack,shadowPullBack,
+        highlightPercentile,shadowPercentile,rolloff,maxLift,norm});
+      out.placementNeedsFit = highlightPullBack > 0 || shadowPullBack > 0;
     }
   }
   return out as unknown as Sidecar;
 }
 
-export function clipChanges(clip: SettingsClip, target: Sidecar): boolean {
-  const next = applyClip(clip, target);
+export function clipChanges(clip: SettingsClip, target: Sidecar,raw=false): boolean {
+  const next = applyClip(clip, target,raw);
   return !jsonEqual(
-    { p: next.params, d: next.decode, f: next.placementNeedsFit },
-    { p: target.params, d: target.decode, f: target.placementNeedsFit },
+    { a:next.adjustments,p: next.params, d: next.decode, f: next.placementNeedsFit },
+    { a:target.adjustments,p: target.params, d: target.decode, f: target.placementNeedsFit },
   );
 }

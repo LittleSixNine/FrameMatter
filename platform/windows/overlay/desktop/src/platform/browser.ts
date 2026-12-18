@@ -20,7 +20,8 @@ function ls(): Storage | null {
 export function browserPlatform(): Platform {
   const dropListeners = new Set<(p: string[]) => void>();
   const openListeners = new Set<(p: string[]) => void>();
-  (window as unknown as Record<string, unknown>).__spkOpenPaths = (paths: string[]) => openListeners.forEach((l) => l(paths));
+  (window as unknown as Record<string, unknown>).__spkOpenPaths = (paths: string[]) => Promise.all([...openListeners].map(l => l(paths)));
+  (window as unknown as Record<string, unknown>).__spkDropPaths = (paths: string[]) => Promise.all([...dropListeners].map(l => l(paths)));
   return {
     kind: 'browser',
     listImages: async (dir) => entries(dir),
@@ -55,7 +56,7 @@ export function browserPlatform(): Platform {
       home: '/mock',
       pictures: '/mock',
       os: 'browser',
-      version: '0.1.0',
+      version: '0.1.1',
     }),
     pickFolder: async () => ROLL,
     pickFiles: async () => entries(ROLL).slice(0, 3).map((e) => e.path),

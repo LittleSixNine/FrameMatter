@@ -55,6 +55,14 @@ class ThumbCache {
     this.emit();
   }
 
+  forgetPrint(path:string) {
+    const entry=this.map.get(path);
+    if(!entry?.print)return;
+    URL.revokeObjectURL(entry.url);
+    this.map.delete(path);
+    this.emit();
+  }
+
   reset() {
     this.generation++;this.keys.clear();
     for (const e of this.map.values()) URL.revokeObjectURL(e.url);

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FrameMatter",
-  "version": "0.1.0",
-  "identifier": "app.spektralab.desktop",
+  "version": "0.1.1",
+  "identifier": "app.framematter.windows",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://127.0.0.1:5173",
@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "decorations": false,
         "title": "FrameMatter",
         "width": 1600,
         "height": 960,
@@ -26,7 +27,7 @@
     "security": {
       "csp": {
         "default-src": "'self' ipc: http://ipc.localhost",
-        "connect-src": "'self' ipc: http://ipc.localhost",
+        "connect-src": "'self' ipc: http://ipc.localhost https://api.github.com",
         "img-src": "'self' data: blob:",
         "style-src": "'self' 'unsafe-inline'",
         "font-src": "'self' data:",

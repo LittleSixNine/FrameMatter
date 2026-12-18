@@ -27,6 +27,8 @@
 namespace spkhost {
 
 struct Metadata {
+    double equivalent_mm=0;
+    std::optional<double> exposure_program, exposure_bias;
     std::string make, model, lens, datetime_original;
     std::optional<double> iso, shutter_s, aperture, focal_mm;
     int orientation = 1;   // EXIF 1..8, of the file as stored
@@ -58,6 +60,7 @@ struct Rgba8 {
 
 // The frame the engine develops: linear ProPhoto, orientation applied.
 struct DecodeOptions {
+    bool lens_correction=false;
     std::string composition;
     double vertical=0, horizontal=0;
     std::string raw_mode = "compatible16";   // or "headroom"

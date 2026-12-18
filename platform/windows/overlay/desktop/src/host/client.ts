@@ -123,12 +123,12 @@ export class Host {
   async solve(session: string, target = 'both'): Promise<Record<string, unknown>> {
     return (await this.call<Record<string, unknown>>('solve', { session, target }, 120_000)).result;
   }
-  async render(session: string, tier: Tier, opts: { noFilm?: boolean; reprint?: boolean; progressId?: string } = {}): Promise<RenderReply> {
+  async render(session: string, tier: Tier, opts: { pictureMask?: boolean; noFilm?: boolean; reprint?: boolean; progressId?: string } = {}): Promise<RenderReply> {
     await this.loading;
     const t0 = performance.now();
     const r = await this.call<{ image: ImageInfo; tier: Tier; reprinted: boolean }>(
       'render',
-      { session, tier, cache:!!this.displayLut,no_film: opts.noFilm ?? false, reprint: opts.reprint ?? false, format: 'rgba8', display: this.displayLut?'prophoto':'srgb', progress_id: opts.progressId },
+      { session, tier, cache:!!this.displayLut,picture_mask:!!opts.pictureMask,no_film: opts.noFilm ?? false, reprint: opts.reprint ?? false, format: 'rgba8', display: this.displayLut?'prophoto':'srgb', progress_id: opts.progressId },
       tier === 'full' ? 900_000 : 180_000,
     );
     return { ...rgba8(r.result.image, r.payload),displayLut:this.displayLut, tier: r.result.tier ?? tier, reprinted: !!r.result.reprinted, ms: performance.now() - t0 };

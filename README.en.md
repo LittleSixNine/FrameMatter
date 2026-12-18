@@ -50,7 +50,7 @@ Dust and fibers
 
 ### Windows x64
 
-Download [Windows 0.1](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1) for x64 PCs with Microsoft Edge WebView2 Runtime and a Vulkan-capable GPU and driver. Run the Setup executable or extract the whole ZIP and open `FrameMatter.exe`. Both builds are unsigned. Verify the download against `SHA256SUMS.txt`. See [Windows builds](platform/windows/README.md) and [half-frame transfers](platform/windows/PairTransfer.md).
+Download [Windows 0.1.1](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1.1) for x64 PCs with Microsoft Edge WebView2 Runtime and a Vulkan-capable GPU and driver. Run the Setup executable or extract the whole ZIP and open `FrameMatter.exe`. Both builds are unsigned. Verify the download against `SHA256SUMS.txt`. See [Windows builds](platform/windows/README.md) and [half-frame transfers](platform/windows/PairTransfer.md).
 
 ### macOS
 

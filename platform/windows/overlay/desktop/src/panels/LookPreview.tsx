@@ -1,3 +1,4 @@
+import {printGeometry} from '@shared/effects';
 import {useEffect,useRef,useState} from 'react';
 import {fullDelta,type FeatureGate} from '@shared/params';
 import {pairPreview,finalGrade} from '@shared/pairPrint';
@@ -27,10 +28,10 @@ export async function previewPixels(path:string,sc:Sidecar,gate:FeatureGate){
       if(fit?.params_delta)await client.setParams(session,fit.params_delta);
     }
     const image=await pairPreview(session,sc.params,sc.adjustments,'live');
-    const size=pageSize(outputSize(sc.geometry,image),sc.params.paperBorder);
+    const size=pageSize(outputSize(printGeometry(sc),image),sc.params.paperBorder);
     const scale=300/Math.max(size.width,size.height);
     const out={width:Math.max(1,Math.round(size.width*scale)),height:Math.max(1,Math.round(size.height*scale))};
-    const px=filePixels(Uint16Array.from(image.data,n=>257*n),image,sc.geometry,finalGrade(sc.params,sc.adjustments),out,image.displayLut?PROPHOTO_MID_GREY:SRGB_MID_GREY,await loadPaper(sc.params.paperBorder));
+    const px=filePixels(Uint16Array.from(image.data,n=>257*n),image,printGeometry(sc),finalGrade(sc.params,sc.adjustments),out,image.displayLut?PROPHOTO_MID_GREY:SRGB_MID_GREY,await loadPaper(sc.params.paperBorder));
     return {...out,data:new Uint8ClampedArray(toDisplay(Uint8Array.from(px,n=>Math.round(n/257)),image.displayLut))};
   }finally{await client.close(session)}
 }

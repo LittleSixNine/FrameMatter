@@ -10,7 +10,7 @@
 import { type Adjustments, ADJUSTMENTS_DEFAULT, decodeAdjustments } from './adjustments';
 import { type Geometry, GEOMETRY_DEFAULT, decodeGeometry, encodeGeometry } from './geometry';
 import {paperId} from './paper';
-import { type FilmParams, FILM_PARAMS_DEFAULT, decodeFilmParams } from './params';
+import { macEffects, encodeDate, type FilmParams, FILM_PARAMS_DEFAULT, decodeFilmParams } from './params';
 
 export type FrameState = 'unprocessed' | 'processed' | 'stale';
 
@@ -48,7 +48,7 @@ export function newSidecar(): Sidecar {
     schemaVersion: 3,
     decoder: 'libraw',
     decode: {...DECODE_DEFAULT,rawInterpretation:'shadowNeutralV1'},
-    params: {...FILM_PARAMS_DEFAULT,autoExposureMethod:'adaptive'},
+    params: {...structuredClone(FILM_PARAMS_DEFAULT),autoExposureMethod:'adaptive'},
     adjustments: ADJUSTMENTS_DEFAULT,
     geometry: GEOMETRY_DEFAULT,
     solvedEV: null,
@@ -95,23 +95,34 @@ export function decodeSidecar(raw: unknown): Sidecar {
   };
 }
 
+// Merge objects only. Ordered arrays replace in full, and explicitly cleared fields stay cleared.
+function overlay(old:unknown,edit:unknown):unknown{
+  if(!edit||typeof edit!=='object'||Array.isArray(edit)||!old||typeof old!=='object'||Array.isArray(old))return edit;
+  const previous=old as Record<string,unknown>;
+  return {...previous,...Object.fromEntries(Object.entries(edit).map(([k,v])=>[k,overlay(previous[k],v)]))};
+}
+
 export function encodeSidecar(s: Sidecar): Record<string, unknown> {
   const out: Record<string, unknown> = { ...s.raw };
   delete out.crop; // legacy key, superseded by geometry
   out.schemaVersion = 3;
   out.decoder = s.decoder;
-  out.decode = s.decode;
+  out.decode = overlay(s.raw.decode,s.decode);
   const {noFilm,paperBorder,...params}=s.params;
   if(noFilm) out.noFilm=true;
   else delete out.noFilm;
+  const filmEdge=params.filmEdge;
   out.params = params;
   if(params.pair){
     const save=(h:typeof params.pair.left)=>h&&({...h,geometry:h.geometry?encodeGeometry(h.geometry):undefined});
-    out.params={...params,pair:{...params.pair,left:save(params.pair.left),right:save(params.pair.right)}};
+    out.params={...(out.params as object),pair:{...params.pair,left:save(params.pair.left),right:save(params.pair.right)}};
   }
+  out.params=overlay(s.raw.params,{...(out.params as object),...macEffects(s.params),
+    filmEdge:{...filmEdge,gateCrop:filmEdge.gateCrop?encodeGeometry(filmEdge.gateCrop):undefined},
+    dateBack:encodeDate(params.dateBack),noFilm:undefined,paperBorder:undefined});
   if(paperBorder)out.paperBorder=paperBorder;else delete out.paperBorder;
-  out.adjustments = s.adjustments;
-  out.geometry = encodeGeometry(s.geometry);
+  out.adjustments = overlay(s.raw.adjustments,s.adjustments);
+  out.geometry = overlay(s.raw.geometry,encodeGeometry(s.geometry));
   if (s.solvedEV != null) out.solvedEV = s.solvedEV;
   else delete out.solvedEV;
   if (s.placementNeedsFit) out.placementNeedsFit = true;

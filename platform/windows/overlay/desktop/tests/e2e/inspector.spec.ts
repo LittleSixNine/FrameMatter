@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 test('one workspace, six inspectors, full-width strip and reversible crop', async ({ page }) => {
   await page.goto('/?open=&allFeatures=1');
+  await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full',{timeout:20000});
   await expect(page.getByTestId('left-rail')).toHaveCount(0);
   await expect(page.locator('.inspector-tabs button')).toHaveCount(6);
@@ -22,6 +23,7 @@ test('one workspace, six inspectors, full-width strip and reversible crop', asyn
 
 test('panel width, hold original, preset save and recall, grid and filmstrip survive a reload',async({page})=>{
   await page.goto('/?open=&allFeatures=1');
+  await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full');
   const grip=page.getByRole('separator').first();
   const pos=(await grip.boundingBox())!;
@@ -33,11 +35,13 @@ test('panel width, hold original, preset save and recall, grid and filmstrip sur
   await page.getByTestId('fold-strip').click();
   await expect(page.locator('.thumb')).toHaveCount(0);
   await page.reload();
-  await expect(page.getByTestId('tier-badge')).toHaveText('full');
+  await expect(page.locator('.thumb.open')).toHaveCount(0);
   await expect(grip).toHaveAttribute('aria-valuenow','364');
   await expect(page.locator('.thumb')).toHaveCount(0);
   await page.getByTestId('fold-strip').click();
   await expect(page.locator('.thumb')).toHaveCount(8);
+  await page.locator('.thumb').first().click();
+  await expect(page.getByTestId('tier-badge')).toHaveText('full');
   await page.keyboard.down('Space');
   await expect(page.getByTestId('hold-original')).toHaveAttribute('aria-pressed','true');
   await page.keyboard.up('Space');
@@ -60,6 +64,7 @@ test('panel width, hold original, preset save and recall, grid and filmstrip sur
 
 test('layout matrix, six tabs and narrow windows',async({page})=>{
   await page.goto('/?open=&allFeatures=1');
+  await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full');
   await page.evaluate(()=> (window as unknown as {__spk:{settingsStore:{getState():{set(k:string,v:string):void}}}}).__spk.settingsStore.getState().set('language','simplifiedChinese'));
   const tabs=['film','preDev','postDev','effects','presets','crop'];

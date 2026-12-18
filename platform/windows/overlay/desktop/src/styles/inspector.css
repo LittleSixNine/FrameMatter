@@ -1,10 +1,10 @@
-/* Build 4 workspace. The OS title bar remains native on Windows. */
+/* Single title strip with a native Windows popup menu. */
 .editor {display:flex;flex-direction:column;height:100%;min-height:0}
 .workspace {display:flex;flex:1;min-height:0;min-width:0}
 .centre {flex:1;position:relative;overflow:hidden}
 .editor button,.editor select {cursor:pointer}
 .editor :disabled {cursor:default}
-.topbar {height:39px;position:relative;padding:0 12px 0 15px;border-color:var(--rule-region);justify-content:space-between}
+.topbar {height:44px;position:relative;padding:0 0 0 10px;gap:12px;border-color:var(--rule-region);justify-content:space-between}
 .identity,.transfer,.crop-actions,.strip-controls,.strip-controls button,.strip-controls label,.view-controls,.hold-original,.collapse-panel,.future,.preset-filters {display:flex;align-items:center}
 .identity {min-width:0;flex:1}
 .identity img {object-fit:contain}
@@ -12,9 +12,15 @@
 .transfer {background:#a82e13;color:white;gap:6px;border-radius:6px;height:30px;padding:0 11px;font-weight:650;font-size:var(--fs-body)}
 .transfer:hover {background:#bb391d}
 .crop-actions {position:absolute;left:50%;transform:translateX(-50%);gap:8px;background:var(--card);padding:0 8px}
-.topbar:has(.crop-actions) .identity {max-width:calc(50% - 98px)}
 .view-controls,.hold-original {position:absolute;bottom:8px;background:rgba(32,32,31,.79);height:32px;gap:4px;border-radius:18px;z-index:2;backdrop-filter:blur(9px);padding:0 7px}
 .view-controls {left:8px}
+.exposure-button {position:absolute;left:calc(100% + 6px);top:50%;transform:translateY(-50%);width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:var(--card);color:var(--text);cursor:pointer}
+.exposure-button:hover,.exposure-button:focus-visible {color:var(--accent)}
+.latitude-card {position:absolute;left:0;bottom:calc(100% + 6px);width:310px;max-width:calc(100vw - var(--right-width) - 100px);padding:6px 0 10px;background:var(--card);color:var(--text);border:1px solid var(--rule);border-radius:10px;box-shadow:0 4px 14px #0006}
+.latitude-title {display:flex;align-items:center;justify-content:space-between;font-weight:600;padding:0 8px 4px 12px}
+.latitude-card .section-body {padding:0 12px}
+.latitude-card .caption {white-space:normal}
+.latitude-card .row-label {white-space:normal}
 .view-controls .icon-btn {width:27px}
 .view-controls .icon-btn svg {width:18px;height:18px}
 .view-controls .compare-button {border-left:1px solid #ffffff52;border-radius:0;padding-left:6px;width:30px}
@@ -71,6 +77,9 @@
 .strip-controls button,.strip-controls label {height:24px;gap:5px;border-radius:5px;background:#ffffff0e;padding:0 8px;color:var(--text);font-size:var(--fs-body);font-weight:650}
 .strip-controls button:hover,.strip-controls label:hover {background:#ffffff1a}
 .strip-controls select {font-size:var(--fs-body);padding:0}
+.strip-sort {position:relative;white-space:nowrap}
+.strip-controls .strip-sort select {position:absolute;inset:0;width:100%;height:100%;opacity:0}
+.strip-sort:has(select:focus-visible) {outline:1px solid var(--accent);outline-offset:1px}
 .strip-controls .fold-strip {margin-left:auto;background:transparent}
 .filmstrip {height:120px;border:0}
 .filmstrip-cells {padding:0 4px;scrollbar-width:none;gap:9px}
@@ -115,3 +124,182 @@
 .mix-output .btn {flex:1}
 .rail-scroll .caption {white-space:normal;line-height:1.45}
 .inspector-tabs button[data-graded=true]::after{content:"";position:absolute;right:6px;top:7px;background:var(--accent);width:5px;height:5px;border-radius:50%}
+
+/* Keep paired gate actions and editable labels on the inspector grid. */
+[data-section=filmEdge] .gate-actions > .btn {
+  flex:1 1 0;
+  min-width:0;
+  min-height:24px;
+  height:auto;
+  padding:4px 6px;
+  align-self:stretch;
+}
+[data-section=filmEdge] .gate-actions {align-items:stretch}
+:is([data-section=filmEdge],[data-section=dateBack]) label.row > input:not([type=checkbox]) {
+  flex:1;
+  min-width:0;
+  text-align:left;
+}
+.section-grip {display:none}
+.rail.right .rail-scroll .section:not(:last-child)>.section-grip {display:block;position:relative;z-index:1;height:6px;margin:-3px 0;cursor:ns-resize;touch-action:none;transition:background-color .12s ease-out}
+.section-grip:hover,.section-grip:focus-visible,.section-grip:active {background:var(--accent)}
+@media(prefers-reduced-motion:reduce){.section-grip,.disclosure{transition:none}}
+.clipboard-controls{max-height:47%;flex:none;overflow:auto}
+.presets .clipboard-controls .section-body{padding-left:0}
+.presets .clipboard-controls .row{min-width:0}
+
+.rail-hotspot{position:relative;flex:0 0 0;z-index:5}
+.rail-hotspot button{position:absolute;right:0;top:45%;width:16px;height:54px;padding:0;opacity:0;background:var(--panel,#222)}
+.rail-hotspot button:hover,.rail-hotspot button:focus-visible{opacity:1}
+@media(prefers-reduced-motion:no-preference){
+  .rail.right{transition:display .18s allow-discrete,opacity .18s ease-out}
+  .rail.right[hidden]{opacity:0;pointer-events:none}
+  @starting-style{.rail.right:not([hidden]){opacity:0}}
+  .rail.right:has(.rail-grip:active){transition:none}
+  .rail-hotspot button{transition:opacity .15s ease-out}
+}
+
+.date-corners{display:grid;grid-template-columns:repeat(2,30px);padding:1px;border:1px solid var(--secondary-text);border-radius:4px}
+.date-corners button{display:grid;place-items:center;height:20px;background:transparent;color:var(--secondary-text);border-radius:2px}
+.date-corners button:before{content:'';width:9px;height:5px;border:1px solid currentColor;border-radius:1px}
+.date-corners button:hover,.pair-photos button:hover{background:#ffffff12}
+.date-corners button[aria-pressed=true]:before{background:var(--accent);border-color:var(--accent)}
+.pair-picker{display:grid;gap:6px;padding:5px 0;min-width:0}
+.pair-picker input{width:100%;box-sizing:border-box;padding:5px 8px;background:var(--card);border:1px solid #ffffff24;border-radius:4px;color:inherit}
+.pair-photos{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));max-height:192px;overflow:auto;gap:3px}
+.pair-photos button{display:grid;grid-template-rows:64px auto;padding:3px;min-width:0;gap:3px;background:transparent;color:inherit;border:1px solid transparent;border-radius:4px}
+.pair-photos button[aria-pressed=true]{border-color:var(--accent)}
+.pair-photos button[data-used=true] canvas{opacity:.45}
+.pair-photos button>div{min-width:0}
+.pair-photos canvas{max-width:100%;max-height:64px;object-fit:contain}
+.pair-photos button span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--fs-small)}
+.pair-photos>.caption{grid-column:1/-1}
+
+.view-controls .zoom-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  line-height: 1;
+}
+.view-controls .icon-btn {height: 24px}
+.view-controls .compare-button svg {width: 20px; height: 14px}
+.transfer svg, .view-controls svg {display:block; flex:none}
+.menu[data-picker="film-gate"] .menu-item {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding-block: 3px;
+  line-height: 1.3;
+}
+.menu[data-picker="film-gate"] .cine-pill {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  font: 500 max(10px, .88em)/1.25 system-ui, sans-serif;
+  font-variant-numeric:tabular-nums;
+  padding:1px 5px;
+  border-radius:6px;
+}
+.menu[data-picker="film-gate"] .menu-item[data-highlighted] .cine-pill {
+  color:inherit;
+  border-color:currentColor;
+}
+
+/* Date imprint uses a switch inside a labelled row, not a full-width tab bar. */
+[data-section="dateBack"] .row:has(> .segmented) > .row-label {
+  width: auto;
+  min-width: 24%;
+}
+[data-section="dateBack"] .segmented {
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+  padding: 0;
+}
+[data-section="dateBack"] .segmented button {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: var(--fs-small);
+  line-height: 1.2;
+}
+
+/* Leave breathing room without changing the inspector row pitch. */
+.pill-menu, .value-field {
+  height: calc(14px * var(--ui-scale) + 4px);
+  border-radius: 999px;
+  line-height: 1.25;
+}
+.pill-menu {
+  padding-inline: 11px;
+  gap: 8px;
+  min-width: 66px;
+  max-width: 100%;
+}
+.pill-menu > span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pill-menu > svg {flex: none}
+.value-field {
+  width: calc(var(--value-width) + 4px);
+  padding-inline: 4px;
+}
+.rail .row:has(> .pill-menu) > .row-label {
+  flex-shrink: 1;
+  min-width: 30%;
+}
+.rail .row > .pill-menu {flex-shrink: 0; max-width: calc(70% - 6px)}
+
+.bar-status {display:flex;align-items:center;gap:7px}
+.bar-status > span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar-status svg {flex:none;color:#e9e8e6;animation:processing-turn .9s steps(12) infinite}
+@keyframes processing-turn {to {transform:rotate(1turn)}}
+
+.topbar,.identity,.bar-status {app-region:drag}
+.topbar button,.caption-buttons,.crop-actions {app-region:no-drag}
+#app-menu {
+  display:flex;align-items:center;gap:7px;flex:none;
+  padding:0 5px;height:34px;border-radius:5px;
+}
+#app-menu svg {color:var(--dim)}
+#app-menu:hover,.caption-buttons button:hover {background:#454544}
+.caption-buttons {
+  height:100%;display:flex;flex:none;border-left:1px solid #ffffff16;
+  pointer-events:auto;
+}
+.caption-buttons button {width:45px;display:grid;place-items:center}
+.caption-buttons svg {width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1}
+.caption-buttons button:last-child:hover {background:#c42b1c;color:white}
+
+.export-page .topbar {gap:8px;padding-left:14px}
+.export-page .topbar :is(input,select) {app-region:no-drag}
+.export-page .topbar .btn {flex:none}
+.export-page .caption-buttons {margin-left:4px}
+
+/* Empty workspace only. Never change the surround used to judge photos. */
+@font-face {
+  font-family: "FrameMatter JinKai Hint";
+  src: url("./jinkai-hint.woff2") format("woff2");
+  font-display: swap;
+}
+.canvas-message.empty-canvas {
+  background: #292929 url("./darkroom-workbench.jpeg") center / cover no-repeat;
+  color: rgb(255 255 255 / 10%);
+  font: 24px Georgia, serif;
+  letter-spacing: .055em;
+  text-indent: .055em;
+}
+.canvas-message.empty-canvas:lang(zh) {
+  font: 26px "FrameMatter JinKai Hint", KaiTi, serif;
+  letter-spacing: .13em;
+  text-indent: .13em;
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .canvas-message.empty-canvas { color: var(--text); background-image: none }
+}

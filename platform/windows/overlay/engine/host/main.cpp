@@ -37,14 +37,20 @@
 #include "json.hpp"
 #include "output.hpp"
 #include "platform.hpp"
+#include "lens.hpp"
+namespace spkhost { void shooting_metadata(const std::filesystem::path&, Metadata&); void export_metadata(const std::filesystem::path&,std::vector<uint8_t>&,uint32_t,uint32_t); }
 #include "develop.hpp"
 #include "spektrafilm/spk_engine.h"
 
 #ifndef SPEKTRALAB_HOST_VERSION
-#define SPEKTRALAB_HOST_VERSION "0.1.0"
+#define SPEKTRALAB_HOST_VERSION "0.1.1"
 #endif
 
 using spk::Json;
+#include <map>
+namespace spk::gpu {
+std::map<std::string,std::pair<uint64_t,double>> node_timings(int action,bool& supported,bool& enabled);
+}
 namespace fs = std::filesystem;
 using namespace spkhost;
 
@@ -224,7 +230,11 @@ Json metadata_json(const Metadata& m) {
     Json j = Json::object();
     if (!m.make.empty()) j.set("make", str(m.make));
     if (!m.model.empty()) j.set("model", str(m.model));
+    j.set("lens_supported",Json(lens_available(m)));
     if (!m.lens.empty()) j.set("lens", str(m.lens));
+    if (m.exposure_program) j.set("exposure_program",number(*m.exposure_program));
+    if (m.exposure_bias) j.set("exposure_bias",number(*m.exposure_bias));
+    if (m.equivalent_mm>0) j.set("equivalent_mm",number(m.equivalent_mm));
     if (m.iso) j.set("iso", number(*m.iso));
     if (m.shutter_s) j.set("shutter_s", number(*m.shutter_s));
     if (m.aperture) j.set("aperture", number(*m.aperture));
@@ -383,7 +393,7 @@ Json m_hello(const Request&) {
     r.set("backend", std::move(backend));
     r.set("capabilities", std::move(caps));
     Json methods = Json::array();
-    for (const char* m : {"hello", "ping", "shutdown", "params_schema", "print_lut_catalog", "memory_report",
+    for (const char* m : {"hello", "ping", "shutdown", "params_schema", "print_lut_catalog", "memory_report", "gpu_timings",
                           "probe", "display_lut", "pick_neutral", "thumbnail", "open", "redecode", "close", "set_params", "get_params", "solve", "render",
                           "scene_latitude", "overscan_geometry", "preview_stock_lut", "cancel", "progress",
                           "export_image", "export_cube", "export_di", "write_image", "soft_proof","system_profiles","develop_cache"})
@@ -408,6 +418,7 @@ Json m_probe(const Request& q) {
     r.set("kind", str(kind_name(p.kind)));
     r.set("width", number(p.width));
     r.set("height", number(p.height));
+    shooting_metadata(path,p.metadata);
     r.set("metadata", metadata_json(p.metadata));
     return r;
 }
@@ -443,6 +454,9 @@ DecodeOptions decode_options(const Json& decode) {
         throw HostError{"bad_request", "decode.raw_mode must be compatible16 or headroom"};
     for (const auto& kv : decode.fields()) {
         if (kv.first == "raw_mode") continue;
+        if(kv.first=="lens_correction" && kv.second.is_bool()){
+            options.lens_correction=kv.second.as_bool();continue;
+        }
         if (kv.first == "composition" && kv.second.is_object()){
             options.composition=kv.second.dump();continue;
         }
@@ -468,10 +482,7 @@ DecodeOptions decode_options(const Json& decode) {
             options.temperature_k = t;
             options.tint = tint;
         } else if (kv.first == "lens_correction") {
-            // LibRaw carries no lens profiles (Core Image reads the maker's
-            // own correction data; nothing portable here does).
-            if (kv.second.as_bool(false))
-                throw HostError{"unsupported", "lens correction at decode is not available in this host"};
+            throw HostError{"bad_request", "decode.lens_correction must be a boolean"};
         } else {
             throw HostError{"unsupported", "decode." + kv.first + " is not supported by this host"};
         }
@@ -503,7 +514,7 @@ Decoded decode_frame(const fs::path& path, const DecodeOptions& options) {
                 d.frame.width=w;d.frame.height=height;
                 d.frame.rgb.resize(pixels.size()/4);
                 std::memcpy(d.frame.rgb.data(),pixels.data(),pixels.size());
-                d.decode_ms=cache::lastDecode=ms_since(t0);++cache::decodeHits;
+                d.decode_ms=cache::lastDecode=ms_since(t0);++cache::decodeHits;shooting_metadata(path,d.probe.metadata);
                 return d;
             }
         }
@@ -513,6 +524,9 @@ Decoded decode_frame(const fs::path& path, const DecodeOptions& options) {
         if (error.rfind(prefix, 0) == 0) throw HostError{"unsupported", error.substr(prefix.size())};
         throw HostError{"decode_failed", error};
     }
+    shooting_metadata(path,d.probe.metadata);
+    if(options.lens_correction && d.probe.kind==FileKind::Raw && !correct_lens(d.probe.metadata,d.frame))
+        throw HostError{"decode_failed","Lens correction failed"};
     if(options.vertical!=0||options.horizontal!=0){
         if(d.probe.kind!=FileKind::Raw) throw HostError{"bad_request","Perspective requires a single RAW file"};
         perspective(d.frame,options.vertical,options.horizontal);
@@ -752,7 +766,7 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     s->cached_geometry=Json();
     if(q.params.at("cache").as_bool()&&cache::cap&&!s->source_key.empty()){
         auto params=m_get_params(q);
-        cacheKey=cache::key("print.v3:"+s->source_key+":"+params.dump()+":"+tier+":"+q.params.at("format").dump()+":"+q.params.at("display").dump());
+        cacheKey=cache::key((q.params.at("picture_mask").as_bool()?"print.mask.v7:":"print.v6:")+s->source_key+":"+params.dump()+":"+tier+":"+q.params.at("format").dump()+":"+q.params.at("display").dump());
         Json hit;
         if(cache::load(cacheKey,hit,payload)){
             const auto& im=hit.at("image");
@@ -790,6 +804,17 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     const auto t1 = Clock::now();
     Json image;
     package_pixels(result.r, s->output_space, q.params, image, payload);
+    // Only the WebGL view requests a coverage channel. Exports stay opaque.
+    if (q.params.at("picture_mask").as_bool() && optional_string(q.params,"format","rgba8")=="rgba8") {
+        const uint32_t w=result.r.width, h=result.r.height;
+        const double scale=std::min(1.0,1024.0/std::max(w,h));
+        const uint32_t mw=std::max(1u,uint32_t(w*scale)), mh=std::max(1u,uint32_t(h*scale));
+        std::vector<uint8_t> mask(size_t(mw)*mh);
+        if (spk_overscan_picture_mask(s->handle,mask.data(),mw,mh)!=SPK_OK)
+            throw HostError{"engine_error","Cannot determine exposure preview area"};
+        for(uint32_t y=0;y<h;y++) for(uint32_t x=0;x<w;x++)
+            payload[4*(size_t(y)*w+x)+3]=mask[size_t(y*mh/h)*mw+x*mw/w];
+    }
     Json r = Json::object();
     r.set("image", std::move(image));
     r.set("tier", str(tier));
@@ -952,6 +977,7 @@ Json m_export_image(const Request& q) {
     if (!icc_for(space, g.resources, icc, error)) throw HostError{"io_error", error};
     const Exif exif = exif_of(s->metadata);
     encode_file(t, lin, w, h, format, quality, icc, bytes, &exif);
+    spkhost::export_metadata(utf8_path(s->path),bytes,w,h);
     if (!write_file_atomic(path, bytes, overwrite, error)) throw HostError{"io_error", error};
     progress_event(*s, progress_id, 1.0, "done");
     return written(path, w, h, bytes.size(), space);
@@ -1059,6 +1085,7 @@ Json m_write_image(const Request& q,std::vector<uint8_t>* proof=nullptr) {
         else ok = encode_jpeg(rgb.data(), uint32_t(w), uint32_t(h), quality, icc, bytes, error, ex);
     }
     if (!ok) throw HostError{"io_error", error};
+    spkhost::export_metadata(utf8_path(source),bytes,w,h);
     if (!write_file_atomic(path, bytes, overwrite, error)) throw HostError{"io_error", error};
     Json r = written(path, uint32_t(w), uint32_t(h), bytes.size(), space);
     r.set("exif_copied", Json(ex != nullptr));
@@ -1125,6 +1152,7 @@ Json m_export_di(const Request& q) {
         }
     }
     if (!encode_tiff(rgb.data(), w, h, 16, {}, bytes, error,nullptr,false,!lut.empty(),&lut,&icc)) throw HostError{"io_error", error};
+    spkhost::export_metadata(utf8_path(s->path),bytes,w,h);
     if (!write_file_atomic(path, bytes, q.params.at("overwrite").as_bool(false), error)) throw HostError{"io_error", error};
     Json r = written(path, w, h, bytes.size(), "");
     r.set("di", std::move(info));
@@ -1138,6 +1166,20 @@ void dispatch(const Request& q) {
     if (m == "hello") result = m_hello(q);
     else if (m == "params_schema") result = m_params_schema(q);
     else if (m == "print_lut_catalog") result = m_print_lut_catalog(q);
+    else if (m == "gpu_timings") {
+        need_engine();
+        bool supported=false,enabled=false;
+        const auto& value=q.params.at("enabled");
+        const int action=value.is_bool()?int(value.as_bool()):-1;
+        auto entries=spk::gpu::node_timings(action,supported,enabled);
+        result=Json::object();
+        result.set("enabled",Json(enabled));result.set("supported",Json(supported));
+        Json nodes=Json::array();
+        for(const auto& [name,t]:entries){
+            Json row=Json::object();row.set("name",str(name));row.set("calls",number(t.first));row.set("ms",number(t.second));nodes.push(std::move(row));
+        }
+        result.set("nodes",std::move(nodes));
+    }
     else if (m == "memory_report") result = m_memory_report(q);
     else if (m == "probe") result = m_probe(q);
     else if(m=="develop_cache")result=cache::report(q.params);
@@ -1317,6 +1359,7 @@ int main(int argc, char** argv) {
     // Default: beside the executable, as build/host-<os>-x64/ stages it.
     if (resources.empty()) resources = path_utf8(executable_dir(argv[0]) / "engine");
     g.resources = utf8_path(resources);
+    load_lens_profiles(g.resources/"lensfun");
     const auto t0 = Clock::now();
     g.engine = spk_engine_create(resources.c_str(), nullptr);
     if (!g.engine) {

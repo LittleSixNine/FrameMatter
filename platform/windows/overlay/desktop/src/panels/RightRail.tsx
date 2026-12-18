@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Checkbox, NumberField, PillMenu, ScrubSlider, Section, ToggleRow, signed } from '../controls/controls';
 import { t, tz } from '../i18n';
-import { currentGrade,sessionStore, startPick,beginGesture,hostRedecodes, setAdjustments, setDecode, setFilmFrame, setFilmSide, setParams, setSideLengthMM, useSession } from '../state/session';
+import { currentGrade,sessionStore, startPick,previewLatitude,finishLatitude,hostRedecodes, setAdjustments, setDecode, setFilmFrame, setFilmSide, setParams, setSideLengthMM, useSession } from '../state/session';
 import { settingsStore, useSettings } from '../state/settings';
 import {
   type AEMethod,
@@ -40,33 +40,48 @@ import { unsupportedReason } from './gate';
 import { host, HostCallError } from '../host/client';
 
 interface LatitudeReply {
-  medium: { shadow_ev: number; highlight_ev: number; latitude_stops: number };
+  medium: { shadow_ev: number; highlight_ev: number; latitude_stops: number; y_white?: number; ramp_ev?: number[]; ramp_y?: number[] };
   scene: { histogram: { lo_ev: number; hi_ev: number; fractions: number[]; placed_fractions?: number[] } };
 }
 
-export function LatitudeSection() {
+function meteringOptions(ae: AEMethod) {
+  const options: { value: AEMethod; label: string }[] = [
+    { value: 'custom', label: t('meteringCustom') },
+    { value:'adaptive',label:tz('Adaptive','自适应') },
+    { value: 'balanced', label: t('meteringBalanced') },
+    { value: 'center', label: t('meteringCenter') },
+    { value: 'protect_highlights', label: t('meteringProtectHighlights') },
+    { value: 'protect_shadows', label: t('meteringProtectShadows') },
+  ];
+  if (ae === 'legacy') options.push({ value: 'legacy', label: t('meteringCenterWeightedLegacy') });
+  return options;
+}
+
+export function LatitudeSection({floating=false}:{floating?:boolean}={}) {
   const sid = useSession((s) => s.engineSession);
   const badge = useSession((s) => s.badge);
   const film = useSession((s) => s.sidecar.params.filmStock);
   const paper = useSession((s) => s.sidecar.params.printStock);
   const catalog = useSession((s) => s.catalog);
-  const [reply, setReply] = useState<LatitudeReply | null>(null);
+  const [measurement, setMeasurement] = useState<{sid:string; film:string; paper:string; ev:number; reply:LatitudeReply} | null>(null);
+  const reply = measurement?.sid === sid && measurement?.film === film && measurement?.paper === paper ? measurement : null;
   const [why, setWhy] = useState<string | null>(null);
   useEffect(() => {
     if (!sid || badge !== 'full') return;
     let live = true;
     const t0 = setTimeout(() => {
+      const ev = sessionStore.getState().sidecar.params.exposureCompensationEV;
       host()
         .sceneLatitude(sid, {})
         .then((r) => {
           if (live) {
-            setReply(r as unknown as LatitudeReply);
+            setMeasurement({sid, film, paper, ev, reply:r as unknown as LatitudeReply});
             setWhy(null);
           }
         })
         .catch((e) => {
           if (!live) return;
-          setReply(null);
+          setMeasurement(null);
           setWhy(e instanceof HostCallError && (e.code === 'unsupported' || e.code === 'bad_request') ? unsupportedReason('scene_latitude_mapping', false) : String((e as Error).message));
         });
     }, 250);
@@ -75,58 +90,129 @@ export function LatitudeSection() {
       clearTimeout(t0);
     };
   }, [sid, badge, film, paper]);
+  if(floating) return <div className="section-body" data-measurement={why?'failed':reply?'ready':'waiting'}>
+    {why ? <span className="caption">{why}</span> : <LatitudePlot key={sid} reply={reply?.reply ?? null} measuredEV={reply?.ev ?? 0}/>}
+  </div>;
   const name = (id: string) => catalog.stock(id)?.name.replace(/^(Kodak|Fujifilm) (Professional )?/, '') ?? id;
   return (
     <Section id="latitude" title={t('sectionLatitude')} trailing={`${name(film)} · ${name(paper)}`} unsupported={why}>
-      <LatitudePlot reply={reply} />
+      <LatitudePlot key={sid} reply={reply?.reply ?? null} measuredEV={reply?.ev ?? 0} />
     </Section>
   );
 }
 
-function LatitudePlot({ reply }: { reply: LatitudeReply | null }) {
-  const drag=useRef<{start:number;ev:number;sid:string|null}|null>(null);
-  const W = 240;
-  const H = 60;
-  if (!reply) return <svg className="plot" viewBox={`0 0 ${W} ${H}`} height={H} />;
-  const h = reply.scene.histogram;
+function LatitudePlot({ reply, measuredEV }: { reply: LatitudeReply | null; measuredEV: number }) {
+  const drag = useRef<{start:number; ev:number; sid:string; pointer:number} | null>(null);
+  const [draft, setDraft] = useState<number | null>(null);
+  const ev = useSession(s => s.sidecar.params.exposureCompensationEV);
+  const ae = useSession(s => aeMethodOf(s.sidecar.params));
+  const enabled = useSession(s => !s.sidecar.params.noFilm && !s.sidecar.params.pair &&
+    !s.batchExporting && !s.exportOpen && !s.settingsOpen && !s.aboutOpen && s.tool !== 'crop');
+  const finish = (commit:boolean) => {
+    const current = drag.current;
+    if (!current) return;
+    drag.current = null;
+    setDraft(null);
+    finishLatitude(current.sid, commit);
+  };
+  useEffect(() => {
+    const cancel = () => finish(false);
+    const escape = (e:KeyboardEvent) => {
+      if (e.key !== 'Escape' || !drag.current) return;
+      e.stopPropagation();
+      cancel();
+    };
+    window.addEventListener('keydown',escape,true);
+    window.addEventListener('blur',cancel);
+    return () => {
+      window.removeEventListener('keydown',escape,true);
+      window.removeEventListener('blur',cancel);
+      cancel();
+    };
+  }, []);
+  useEffect(() => { if (!enabled || !reply) finish(false); }, [enabled,reply]);
+  const W = 240, H = 60;
+  if (!reply) return <svg className="plot" viewBox={`0 0 ${W} 70`} height={70} />;
+  const value = draft ?? ev;
+  const meter = value < 0 ? 'protect_highlights' : value > 0 ? 'protect_shadows' : ae;
+  const shift = enabled ? value - measuredEV : 0;
+  const m = reply.medium, h = reply.scene.histogram;
+  const low = m.shadow_ev - shift, high = m.highlight_ev - shift;
   const f = h.placed_fractions ?? h.fractions;
-  const peak = Math.max(...f, 1e-9);
-  const x = (ev: number) => ((ev - h.lo_ev) / (h.hi_ev - h.lo_ev)) * W;
-  const n = f.length;
-  let below = 0;
-  let above = 0;
-  let total = 0;
-  f.forEach((v, i) => {
-    const c = h.lo_ev + ((i + 0.5) * (h.hi_ev - h.lo_ev)) / n;
+  const bin = (h.hi_ev - h.lo_ev) / Math.max(1,f.length);
+  const x = (v:number) => (v + 8) * W / 16;
+  const centre = (i:number) => h.lo_ev + (i + .5) * bin;
+  const peak = Math.max(1e-9,...f.filter((_,i) => Math.abs(centre(i)) <= 8));
+  let below = 0, above = 0, total = 0, under = 0, over = 0;
+  f.forEach((v,i) => {
+    const c = centre(i);
     total += v;
-    if (c < reply.medium.shadow_ev) below += v;
-    else if (c > reply.medium.highlight_ev) above += v;
+    if (c < low) below += v;
+    if (c > high) above += v;
+    if (c < -8) under += v;
+    if (c > 8) over += v;
   });
-  const pct = (v: number) => ((v / (total || 1)) * 100).toFixed(1) + ' %';
+  const pct = (v:number) => ((v / (total || 1)) * 100).toFixed(1) + ' %';
+  // The band is the derivative of print lightness, as in LatitudeReadout.
+  const stops = m.ramp_ev ?? [];
+  const light = (m.ramp_y ?? []).map(y => {
+    const r = y / Math.max(m.y_white ?? 1,1e-9);
+    return r > .008856 ? 116 * Math.cbrt(r) - 16 : 903.3 * r;
+  });
+  const slopes = stops.slice(1, light.length).map((end,i) => {
+    const span = end - stops[i]!;
+    return span > 0 ? Math.max(0,(light[i+1]! - light[i]!) / span) : 0;
+  });
+  const maxSlope = Math.max(1e-9,...slopes);
   return (
     <>
-      <svg className="plot" viewBox={`0 0 ${W} ${H}`} height={H} data-testid="latitude-plot"
-        style={{touchAction:'none',cursor:'ew-resize'}}
-        onPointerDown={e=>{
-          const state=sessionStore.getState();
-          if(e.button!==0||!state.engineSession||state.batchExporting||state.sidecar.params.noFilm)return;
+      <svg className="plot" viewBox={`0 0 ${W} 70`} preserveAspectRatio="none" height={70}
+        data-testid="latitude-plot" data-ev={value} style={{touchAction:'none'}}
+        onPointerDown={e => {
+          const sid = sessionStore.getState().engineSession;
+          const r = e.currentTarget.getBoundingClientRect();
+          const stop = (e.clientX-r.left)*16/r.width-8;
+          if (drag.current || !enabled || !sid || e.button !== 0 || stop < low || stop > high) return;
           e.currentTarget.setPointerCapture(e.pointerId);
-          beginGesture();
-          drag.current={start:e.clientX,ev:state.sidecar.params.exposureCompensationEV,sid:state.engineSession};
+          drag.current = {start:e.clientX,ev,sid,pointer:e.pointerId};
         }}
-        onPointerMove={e=>{
-          const d=drag.current;
-          if(!d||sessionStore.getState().engineSession!==d.sid)return;
-          const shift=(e.clientX-d.start)*(h.hi_ev-h.lo_ev)/e.currentTarget.getBoundingClientRect().width;
-          const ev=Math.max(-4,Math.min(4,Math.round((d.ev-shift)*10)/10));
-          setParams(p=>({...p,exposureCompensationEV:ev}));
-        }} onLostPointerCapture={()=>{drag.current=null}}>
-        <rect x={x(reply.medium.shadow_ev)} y={0} width={x(reply.medium.highlight_ev) - x(reply.medium.shadow_ev)} height={H} fill="var(--latitude-beyond)" />
-        {f.map((v, i) => (
-          <rect key={i} x={(i / n) * W} y={H - (v / peak) * (H - 4)} width={W / n} height={(v / peak) * (H - 4)} fill="var(--latitude-inside)" />
-        ))}
-        {[reply.medium.shadow_ev,reply.medium.highlight_ev].map(ev=><line key={ev} x1={x(ev)} x2={x(ev)} y1={0} y2={H} stroke="var(--accent)" strokeDasharray="3 2"/>)}
+        onPointerMove={e => {
+          const d = drag.current;
+          if (!d || d.pointer !== e.pointerId || !enabled) return;
+          const delta = (e.clientX-d.start)*16/e.currentTarget.getBoundingClientRect().width;
+          const v = Math.max(-4,Math.min(4,Math.round((d.ev-delta)*10)/10));
+          setDraft(v);
+          previewLatitude(d.sid,v);
+        }}
+        onPointerUp={e => { if (drag.current?.pointer === e.pointerId) finish(enabled); }}
+        onPointerCancel={() => finish(false)} onLostPointerCapture={() => finish(false)}>
+        {Array.from({length:15},(_,i) => <line key={i} x1={x(i-7)} x2={x(i-7)} y2={H}
+          stroke="currentColor" opacity={i === 7 ? .45 : .14} strokeWidth={.6}/>)}
+        {f.map((v,i) => {
+          const c = centre(i);
+          if (Math.abs(c)>8) return null;
+          const height = Math.sqrt(Math.max(0,v)/peak)*(H-4);
+          return <rect key={i} x={x(c-bin/2)} y={H-height} width={bin*W/16} height={height}
+            fill={c < low || c > high ? 'var(--latitude-beyond)' : 'var(--latitude-inside)'}/>;
+        })}
+        {slopes.map((v,i) => <rect key={i} x={x(stops[i]!-shift)} y={63} height={6}
+          width={Math.max(0,stops[i+1]!-stops[i]!)*W/16} opacity={.9*v/maxSlope} fill="currentColor"/>)}
+        {[low,high].map((boundary,i) => Math.abs(boundary)<7.8 &&
+          <text key={i} x={x(boundary)+(i ? -3 : 3)} y={10} fontSize={9}
+            textAnchor={i ? 'end' : 'start'} fill="currentColor">{signed(1)(boundary)}</text>)}
+        {under>.0005 && <path d="M2 3h5l-5 5Z" fill="var(--accent)"/>}
+        {over>.0005 && <path d="M238 3h-5l5 5Z" fill="var(--accent)"/>}
+        {[low,high].map((boundary,i) => <line key={i} x1={x(boundary)} x2={x(boundary)}
+          y2={70} stroke="var(--accent)" strokeDasharray="3 2"/>)}
+        {enabled && <rect x={x(low)} width={Math.max(0,x(high)-x(low))} height={70}
+          fill="currentColor" fillOpacity={.06} cursor="ew-resize">
+          <title>{tz('Drag between the dashed lines to adjust film exposure','拖动虚线之间的区域调整胶片曝光')}</title>
+        </rect>}
       </svg>
+      {enabled && <ScrubSlider label={t('cameraFilmExposure')} testId="latitude-exposure"
+        value={value} range={[-4,4]} snap={.1} format={signed(1)}
+        sublabel={meteringOptions(ae).find(item => item.value === meter)?.label}
+        onChange={v => setParams(p=>({...p,exposureCompensationEV:Math.round(v*10)/10}))}/>}
       <div className="caption num">
         {t('latitudeBelow')} {pct(below)} · {t('latitudeWithin')} {pct(total - below - above)} · {t('latitudeAbove')} {pct(above)} · {reply.medium.latitude_stops.toFixed(2)} {t('latitudeHeld')}
       </div>
@@ -140,20 +226,11 @@ export function CameraSection() {
   const p = useSession((s) => s.sidecar.params);
   const vignette = useSession((s) => currentGrade(s).vignette.amount);
   const ae = aeMethodOf(p);
-  const lensReason = tz(
-    'Lens correction is not available on Linux and Windows: the RAW decoder carries no lens profiles.',
-    'Linux 与 Windows 版不提供镜头校正：RAW 解码器不含镜头配置文件。',
-  );
+  const supported = useSession(s => s.frameKind==='raw' && !!s.metadata?.lens_supported && !s.sidecar.params.pair);
+  const correction = useSession(s=>s.sidecar.decode.lensCorrection);
+  const lensReason = tz('Requires a RAW file with a matching lens profile','需要有匹配镜头配置的 RAW 单张照片');
   const wb = useWhiteBalance();
-  const options: { value: AEMethod; label: string }[] = [
-    { value: 'custom', label: t('meteringCustom') },
-    { value:'adaptive',label:tz('Adaptive','自适应') },
-    { value: 'balanced', label: t('meteringBalanced') },
-    { value: 'center', label: t('meteringCenter') },
-    { value: 'protect_highlights', label: t('meteringProtectHighlights') },
-    { value: 'protect_shadows', label: t('meteringProtectShadows') },
-  ];
-  if (ae === 'legacy') options.push({ value: 'legacy', label: t('meteringCenterWeightedLegacy') });
+  const options = meteringOptions(ae);
   const asShot = !p.autoExposure && p.exposureCompensationEV === 0;
   return (
     <Section
@@ -189,8 +266,9 @@ export function CameraSection() {
         onChange={(v) => setParams((q) => ({ ...q, exposureCompensationEV: v }))}
         testId="film-exposure"
       />
-      {!wb.reason&&<div className="row" title={tz('LibRaw has no Apple-specific shadow bias.','LibRaw 不使用 Apple 的阴影偏置，旧版阴影模式仅在 Mac 生效。')}>
-        <span className="row-label">{tz('RAW Input','RAW 输入')}</span><span className="caption">{tz('Neutral shadows · LibRaw','中性阴影 · LibRaw')}</span>
+      {!wb.reason&&<div className="row" data-testid="raw-decoder">
+        <span className="row-label">{tz('RAW decoder','RAW 解码')}</span>
+        <span className="caption">{tz('LibRaw · Linear 16-bit','LibRaw · 16 位线性')}</span>
       </div>}
       <ScrubSlider
         label={t('cameraTemperature')}
@@ -221,7 +299,7 @@ export function CameraSection() {
         testId="wb-tint"
       />
       <ScrubSlider label={t('cameraVignetting')} value={vignette} range={[-100, 100]} snap={5} format={signed(0)} onChange={(v) => setAdjustments((a) => ({ ...a, vignette: { ...a.vignette, amount: v } }))} />
-      <ToggleRow label={t('cameraLensCorrection')} on={false} onChange={() => {}} disabled reason={lensReason} />
+      <ToggleRow label={t('cameraLensCorrection')} testId="lens-correction" on={supported && correction} onChange={lensCorrection=>setDecode(d=>({...d,lensCorrection}))} disabled={!supported} reason={lensReason} />
     </Section>
   );
 }
@@ -509,7 +587,7 @@ export function ColorBalanceSection() {
 }
 const zero: ColorZone = { hue: 0, saturation: 0, luminance: 0 };
 
-/** A small hue/saturation disc: drag to set both (the Mac's ColorWheel, simplified). */
+/** The two arcs share the disc centre. Capture preserves angle tracking outside the track. */
 function HueWheel({ zone, onChange }: { zone: ColorZone; onChange: (z: Partial<ColorZone>) => void }) {
   const ref = useRef<SVGSVGElement>(null);
   const R = 46;
@@ -517,7 +595,7 @@ function HueWheel({ zone, onChange }: { zone: ColorZone; onChange: (z: Partial<C
     const r = ref.current!.getBoundingClientRect();
     const dx = e.clientX - (r.left + r.width / 2);
     const dy = e.clientY - (r.top + r.height / 2);
-    const sat = Math.min(1, Math.hypot(dx, dy) / R);
+    const sat = Math.min(1, Math.hypot(dx, dy) * 132 / r.width / R);
     const hue = ((Math.atan2(-dy, dx) * 180) / Math.PI + 360) % 360;
     onChange({ hue, saturation: sat });
   };
@@ -526,10 +604,10 @@ function HueWheel({ zone, onChange }: { zone: ColorZone; onChange: (z: Partial<C
     <div className="row" style={{ justifyContent: 'center' }}>
       <svg
         ref={ref}
-        width={R * 2 + 6}
-        height={R * 2 + 6}
-        viewBox={`${-R - 3} ${-R - 3} ${R * 2 + 6} ${R * 2 + 6}`}
+        onDoubleClick={()=>onChange(zero)}
+        width={132} height={132} viewBox="-66 -66 132 132"
         onPointerDown={(e) => {
+          if(e.button!==0)return;
           (e.target as Element).setPointerCapture(e.pointerId);
           set(e);
         }}
@@ -549,6 +627,30 @@ function HueWheel({ zone, onChange }: { zone: ColorZone; onChange: (z: Partial<C
           return <path key={i} d={`M0 0 L${R * Math.cos(a0)} ${-R * Math.sin(a0)} A${R} ${R} 0 0 0 ${R * Math.cos(a1)} ${-R * Math.sin(a1)} Z`} fill={`hsl(${i * 10 + 5} 55% 50%)`} />;
         })}
         <circle r={R} fill="url(#wheel-fade)" />
+        {([-1,1] as const).map(side=>{
+          const left=side===-1, field=left?'saturation':'luminance';
+          const t=left?zone.saturation:(zone.luminance+1)/2;
+          const point=(v:number,r=56)=>{
+            const angle=(v-.5)*Math.PI*2/3;
+            return [side*r*Math.cos(angle),-r*Math.sin(angle)].join(' ');
+          };
+          const edit=(e:React.PointerEvent)=>{
+            const box=ref.current!.getBoundingClientRect();
+            const a=Math.atan2(box.top+box.height/2-e.clientY,Math.max(0,side*(e.clientX-box.left-box.width/2)));
+            const v=Math.min(1,Math.max(0,.5+1.5*a/Math.PI));
+            onChange({[field]:left?v:2*v-1});
+          };
+          const path='M'+point(0)+' A56 56 0 0 '+(left?1:0)+' '+point(1);
+          return <g key={field} fill="none" data-arc={field} style={{cursor:'ns-resize',touchAction:'none'}}
+            onPointerDown={e=>{e.stopPropagation();if(!e.button){e.currentTarget.setPointerCapture(e.pointerId);edit(e)}}}
+            onPointerMove={e=>{e.stopPropagation();if(e.currentTarget.hasPointerCapture(e.pointerId))edit(e)}}
+            onDoubleClick={e=>{e.stopPropagation();onChange({[field]:0})}}>
+            <path d={path} stroke="#555" strokeWidth="5" strokeLinecap="round"/>
+            <path d={'M'+point(0)+' A56 56 0 0 '+(left?1:0)+' '+point(t)} stroke={left?'hsl('+zone.hue+' 70% 60%)':'#ddd'} strokeWidth="4"/>
+            <path d={'M'+point(t,51)+' L'+point(t,61)} stroke="white" strokeWidth="2"/>
+            <path d={path} stroke="transparent" strokeWidth="16"/>
+          </g>
+        })}
         <circle cx={zone.saturation * R * Math.cos(a)} cy={-zone.saturation * R * Math.sin(a)} r={4} fill="none" stroke="var(--knob)" strokeWidth={1.5} />
       </svg>
     </div>

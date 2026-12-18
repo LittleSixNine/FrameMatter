@@ -1,10 +1,34 @@
-# FrameMatter Windows 0.1
+# FrameMatter Windows 0.1.1
 
 The Windows desktop uses Tauri, WebView2 and a Vulkan host. The files under
 `overlay/` replace or extend the corresponding repository files only inside
 `build/win-lab/snapshot`. Run the preparation script from a clean checkout.
 It refuses to overwrite an existing snapshot. Keep the generated host,
 resources and DLLs together. See [half-frame exchange](PairTransfer.md).
+
+## Compatibility
+
+The x64 build needs WebView2 and a Vulkan driver. The installer and portable package
+are unsigned. The application ID is `app.framematter.windows`. If a current
+edit is missing, a matching validation profile edit takes precedence over
+an adjacent settings file. Adjacent records are copied, never deleted.
+Keep older profiles for recovery. WebView preferences are profile-specific.
+
+0.1.1 runs alongside 0.1. For an image without a current edit or a neighbouring
+sidecar, Windows can import an older edit from the 0.1 app profile. It checks
+the original path and file size and rejects files created or modified after
+the record was saved. Version 0.1 did not store a Windows file ID. Its record
+stays in place. Renames on the same volume use file identity for new edits.
+Two copies with the same bytes on different disks remain separate photographs.
+
+The Windows renderer measures glyph positions in device pixels. Edge letter
+spacing and bounds follow the Mac layout, with outlines from local Windows
+fonts. CoreText and Windows outlines can produce visibly different letters.
+Changing the text rasterizer invalidates the print cache.
+
+The engine build runs `build-photo.sh` for hash-pinned Exiv2 and Lensfun
+dependencies. Corrections require a matching RAW lens profile. Supported
+exports preserve descriptive metadata including GPS when present.
 
 ## Cross-build from Apple silicon
 
