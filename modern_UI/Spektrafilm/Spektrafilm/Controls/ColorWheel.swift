@@ -53,20 +53,13 @@ struct ColorBalanceEditor: View {
     enum Tab: String, CaseIterable, Identifiable {
         case master, threeWay, shadows, midtones, highlights
         var id: String { rawValue }
-        var title: String {
-            // **Left in English.** The spec's right-rail table lists a plural
-            // `Midtones` among the Exposure section's sliders, which is not
-            // this tab — this one is the singular `Midtone`, and no row
-            // matches it. Translating it would be a copy change (Midtone →
-            // Midtones) rather than a lookup, so it stays; the spec's last
-            // section records that the main editor's tables are not a whole
-            // language pack.
+        @MainActor var title: String {
             switch self {
-            case .master: "Master"
-            case .threeWay: "3-Way"
-            case .shadows: "Shadow"
-            case .midtones: "Midtone"
-            case .highlights: "Highlight"
+            case .master: L("Master", zh: "整体")
+            case .threeWay: L("3-Way", zh: "三向")
+            case .shadows: L("Shadow", zh: "阴影")
+            case .midtones: L("Midtone", zh: "中间调")
+            case .highlights: L("Highlight", zh: "高光")
             }
         }
         /// The zone this tab edits, or nil for the three at once.
@@ -148,8 +141,8 @@ struct ColorBalanceEditor: View {
     }
 
     private func zone(_ kp: WritableKeyPath<ColorBalance, ColorZone>) -> Binding<ColorZone> {
-        Binding(get: { session.adjustments.colorBalance[keyPath: kp] },
-                set: { var a = session.adjustments; a.colorBalance[keyPath: kp] = $0; session.adjustments = a })
+        Binding(get: { session.layerAdjustments.colorBalance[keyPath: kp] },
+                set: { var a = session.layerAdjustments; a.colorBalance[keyPath: kp] = $0; session.layerAdjustments = a })
     }
 
 }
@@ -160,6 +153,7 @@ struct ColorBalanceEditor: View {
 /// radius; the arcs carry saturation again (as a position along an arc rather
 /// than a radius, which is what makes it grabbable) and luminance.
 struct ZoneWheel: View {
+    @GestureState private var adjusting = false
     @Binding var zone: ColorZone
     let wheel: CGFloat
     var label: String? = nil
@@ -223,7 +217,9 @@ struct ZoneWheel: View {
                 .offset(x: cos(a) * r, y: -sin(a) * r)
         }
         .contentShape(Circle())
-        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+        .preference(key: AdjustmentDragKey.self, value: adjusting)
+        .gesture(DragGesture(minimumDistance: 0)
+            .updating($adjusting) { _, active, _ in active = true }.onChanged { g in
             let c = CGPoint(x: wheel / 2, y: wheel / 2)
             let dx = g.location.x - c.x, dy = c.y - g.location.y
             let rr = min(hypot(dx, dy) / (wheel / 2 - 5), 1)
@@ -246,6 +242,7 @@ struct ZoneWheel: View {
 /// a saturation of zero, the zone's own hue at the top; black through grey to
 /// white for lightness.
 struct ArcSlider: View {
+    @GestureState private var adjusting = false
     typealias Side = ColorBalanceLayout.Side
 
     @Binding var value: Double
@@ -295,7 +292,9 @@ struct ArcSlider: View {
         // that took every click inside it would take the drag meant for the
         // wheel's point.
         .contentShape(ArcHit(wheel: wheel, side: side))
-        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+        .preference(key: AdjustmentDragKey.self, value: adjusting)
+        .gesture(DragGesture(minimumDistance: 0)
+            .updating($adjusting) { _, active, _ in active = true }.onChanged { g in
             // The angle about the *wheel*, not the touch's radius: the arc is
             // thin, and a drag that wanders off it radially should still track.
             value = value(at: g.location, centre: CGPoint(x: bandWidth / 2, y: bandWidth / 2))

@@ -20,6 +20,7 @@
 import SwiftUI
 
 struct DetentSlider: View {
+    @GestureState private var adjusting = false
     /// The stop, not a fraction of the way between two of them.
     @Binding var value: Int
     let range: ClosedRange<Int>
@@ -88,8 +89,10 @@ struct DetentSlider: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($adjusting) { _, active, _ in active = true }
                 .onChanged { g in value = nearest(to: g.location.x) }
         )
+        .preference(key: AdjustmentDragKey.self, value: adjusting)
         .help(help ?? "")
         .accessibilityValue("\(value)")
     }

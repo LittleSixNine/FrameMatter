@@ -133,6 +133,18 @@ final class FrontendV4Tests: XCTestCase {
                                         from: JSONSerialization.data(withJSONObject: json))
     }
 
+    func testLatitudeExposureMovesTheWindowWithoutMovingTheHistogram() throws {
+        let response = try reply(placed: nil)
+        let original = LatitudeReadout(response)
+        let adjusted = LatitudeReadout(response, exposureShift: -2)
+        XCTAssertEqual(adjusted.shadowEV, original.shadowEV + 2, accuracy: 1e-12)
+        XCTAssertEqual(adjusted.highlightEV, original.highlightEV + 2, accuracy: 1e-12)
+        XCTAssertEqual(adjusted.centres, original.centres)
+        XCTAssertEqual(adjusted.fractions, original.fractions)
+        XCTAssertLessThan(adjusted.above, original.above)
+        XCTAssertLessThan(LatitudeReadout(response, exposureShift: 2).below, original.below)
+    }
+
     /// The shares are counted on the placed histogram when there is one — the
     /// graph shows where Scene Placement lands the frame, not where it started.
     func testLatitudeReadoutCountsThePlacedFrame() throws {

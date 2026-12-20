@@ -1,11 +1,8 @@
 //  SectionHeader.swift — disclosure triangle, title, "•••" — the row every
 //  section in both rails starts with, and the well a list sits in.
 //
-//  **v3 (2026-09-18) added two things.** A section title's size is now a
-//  property of *which rail it is on* — 12 on the left, 10.5 on the right —
-//  so `SectionMetrics` carries the font and the two rails pass different
-//  ones (`SectionMetrics.left` / `.right`). And a header can carry a direct
-//  **reset** affordance beside its "•••", which v3 draws on Camera and Film.
+//  The editor uses one scaled title size. Export can supply its own font.
+//  Camera and Film can also show a reset action beside the menu.
 //  It is `action`, an explicit title-and-handler pair rather than a Boolean,
 //  because handoff §8.3 leaves reset *scope* unresolved: a bare arrow that
 //  might reset a slider or might reset a whole section is the ellipsis
@@ -28,11 +25,6 @@ import SwiftUI
 /// heavier title, so it passes its own (`Theme.Metric.Export` and
 /// `Theme.Font.Export`).
 struct SectionMetrics {
-    /// The left rail: 12 pt titles.
-    static let left = SectionMetrics()
-    /// The right rail: 10.5 pt titles, everything else the same.
-    static let right = SectionMetrics(titleFont: Theme.Font.rightSectionTitle)
-
     var headerHeight: CGFloat = Theme.Metric.headerHeight
     /// Air between the header and the content under it. **Zero on the
     /// editor's rails**: `headerHeight` was measured from one hairline to the
@@ -40,7 +32,7 @@ struct SectionMetrics {
     var headerToWell: CGFloat = 0
     /// Air under the content, before the next hairline.
     var wellToHeader: CGFloat = Theme.Metric.sectionBottom
-    var titleFont: Font = Theme.Font.leftSectionTitle
+    var titleFont: Font? = nil
 }
 
 /// A direct affordance on a section header, beside its menu. v3 draws one on
@@ -95,7 +87,7 @@ struct SectionHeader: View {
                     .padding(.leading, 8)
             }
             Text(title)
-                .font(metrics.titleFont)
+                .font(metrics.titleFont ?? Theme.Font.sectionTitle)
                 .foregroundStyle(Theme.text)
                 .padding(.leading, Theme.Metric.headerTitleGap)
                 .fixedSize()

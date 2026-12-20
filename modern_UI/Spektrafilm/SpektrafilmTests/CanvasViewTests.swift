@@ -24,6 +24,71 @@ final class CanvasViewTests: XCTestCase {
         .bgra10_xr, .bgra10_xr_srgb, .bgr10_xr, .bgr10_xr_srgb,
     ]
 
+    func testProcessingThresholdsAndReset() {
+        let start = ContinuousClock.now
+        var clock = CanvasWorkTiming()
+        clock.update(working: true, adjusting: false, now: start)
+        XCTAssertEqual(clock.display(at: start + .milliseconds(499)), .hidden)
+        XCTAssertEqual(clock.display(at: start + .milliseconds(500)), .compact)
+        XCTAssertEqual(clock.display(at: start + .milliseconds(2999)), .compact)
+        XCTAssertEqual(clock.display(at: start + .seconds(3)), .detailed)
+        clock.update(working: false, adjusting: false, now: start + .seconds(4))
+        XCTAssertEqual(clock.display(at: start + .seconds(5)), .hidden)
+        clock.update(working: true, adjusting: false, now: start + .seconds(5))
+        XCTAssertEqual(clock.display(at: start + .seconds(5)), .hidden)
+    }
+
+    func testProcessingStaysHiddenDuringAndAfterDrag() {
+        let start = ContinuousClock.now
+        var clock = CanvasWorkTiming()
+        clock.update(working: true, adjusting: false, now: start)
+        clock.update(working: true, adjusting: true, now: start + .seconds(1))
+        XCTAssertEqual(clock.display(at: start + .seconds(6)), .hidden)
+        clock.update(working: false, adjusting: false, now: start + .seconds(7))
+        clock.update(working: true, adjusting: false, now: start + .milliseconds(7400))
+        XCTAssertEqual(clock.display(at: start + .seconds(15)), .hidden)
+        clock.update(working: false, adjusting: false, now: start + .seconds(16))
+        clock.update(working: true, adjusting: false, now: start + .seconds(17))
+        XCTAssertEqual(clock.display(at: start + .seconds(18)), .compact)
+    }
+
+    func testExposureShowsImmediatelyThroughReleaseAndClearsOnCompletion() {
+        let start = ContinuousClock.now
+        var clock = CanvasWorkTiming()
+        clock.update(working: true, adjusting: true, now: start)
+        clock.update(working: true, adjusting: true, exposure: true, now: start)
+        XCTAssertEqual(clock.display(at: start), .compact)
+        clock.update(working: true, adjusting: false, exposure: true, now: start + .seconds(2))
+        XCTAssertEqual(clock.display(at: start + .seconds(3)), .detailed)
+        clock.update(working: false, adjusting: false, now: start + .seconds(4))
+        XCTAssertEqual(clock.display(at: start + .seconds(4)), .hidden)
+        clock.update(working: true, adjusting: true, now: start + .seconds(5))
+        XCTAssertEqual(clock.display(at: start + .seconds(6)), .hidden)
+    }
+
+    func testProcessingOverlayChangesSizeAcrossStagesAndDismisses() async throws {
+        let host = NSHostingView(rootView: CanvasProcessingHUD(stage: .decoding, adjusting: false))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 200),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(host.fittingSize.width, 0)
+        try await Task.sleep(for: .milliseconds(850))
+        let compact = host.fittingSize.width
+        XCTAssertGreaterThan(compact, 50)
+        host.rootView = CanvasProcessingHUD(stage: .developing, adjusting: false)
+        try await Task.sleep(for: .milliseconds(2480))
+        XCTAssertGreaterThan(host.fittingSize.width, compact)
+        host.rootView = CanvasProcessingHUD(stage: .developing, adjusting: true)
+        try await Task.sleep(for: .milliseconds(260))
+        XCTAssertEqual(host.fittingSize.width, 0)
+        host.rootView = CanvasProcessingHUD(stage: .developing, adjusting: false)
+        try await Task.sleep(for: .milliseconds(760))
+        XCTAssertEqual(host.fittingSize.width, 0)
+    }
+
     func testDrawableFormatIsOneCAMetalLayerAccepts() {
         XCTAssertTrue(Self.drawableFormats.contains(Renderer.drawableFormat),
                       "\(Renderer.drawableFormat) is not a drawable format; CAMetalLayer will throw")
@@ -70,6 +135,50 @@ final class CanvasViewTests: XCTestCase {
         session.renderer.viewport.resize(viewport: view.bounds.size, image: CGSize(width: 4, height: 2))
         session.renderer.draw(in: view)
         XCTAssertEqual(view.colorPixelFormat, Renderer.drawableFormat)
+    }
+
+    func testZoomCapsuleAndLatitudeUseTheSameHeight() {
+        let host = NSHostingView(rootView: CanvasZoomControls(session: Session()))
+        XCTAssertEqual(host.fittingSize.height, CanvasZoomControls.height, accuracy: 0.01)
+        XCTAssertEqual(CanvasZoomControls.height, 32)
+    }
+
+    func testPointPickerClickOnCanvasAndRangePreview() throws {
+        let session = Session()
+        let view = CanvasNSView.configured(host: session)
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        view.frame = frame
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        view.layoutSubtreeIfNeeded()
+        let r = session.renderer
+        let tex = try XCTUnwrap(r.store.makeWritable(width: 40, height: 30))
+        let data = (0..<1200).flatMap { i -> [UInt16] in
+            i % 40 < 20 ? [45000, 21000, 8000, 65535] : [5000, 12000, 42000, 65535]
+        }
+        data.withUnsafeBytes { tex.replace(region: MTLRegionMake2D(0,0,40,30), mipmapLevel: 0,
+            withBytes: $0.baseAddress!, bytesPerRow: 320) }
+        r.setLive(tex)
+        r.viewport.resize(viewport: frame.size, image: CGSize(width: 40, height: 30))
+        r.viewport.fit()
+        r.draw(in: view)
+        session.pointPickerActive = true
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x:100, y:150),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1))
+        view.mouseDown(with: event)
+        XCTAssertFalse(session.pickerActive)
+        let sample = try XCTUnwrap(session.layerAdjustments.pointColor?.sample)
+        XCTAssertGreaterThan(sample.x, sample.z)
+        session.showPointRange = true
+        r.draw(in: view)
+        let overlay = try XCTUnwrap(r.renderOffscreen(size: frame.size, backingScale: 1))
+        XCTAssertEqual(Session.sample(overlay, at: CGPoint(x:0.25,y:0.5))?.x, 1)
+        XCTAssertEqual(Session.sample(overlay, at: CGPoint(x:0.75,y:0.5))?.x, 0)
+        session.endPointPreview()
+        XCTAssertFalse(r.showPointRange)
     }
 
     func testOriginalCornerTracksPressAndReleaseOutsideItsBounds() throws {

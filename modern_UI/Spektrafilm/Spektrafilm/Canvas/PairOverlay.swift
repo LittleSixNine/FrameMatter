@@ -133,7 +133,11 @@ struct PairDrop: ViewModifier {
     private struct Target: DropDelegate {
         let session: Session
 
-        func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
+        // Only an internal thumbnail fills a pair. External files belong
+        // to the window's queue import, including multi-file drops.
+        func validateDrop(info: DropInfo) -> Bool {
+            session.draggedFrame != nil && info.hasItemsConforming(to: [.fileURL])
+        }
 
         func dropUpdated(info: DropInfo) -> DropProposal? {
             let n = session.renderer.photoPoint(atView: info.location, in: session.viewportSnapshot)

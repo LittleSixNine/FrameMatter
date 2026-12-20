@@ -550,6 +550,8 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
     var subfolder: String = "_prints"
     var naming = NamingRule()
     var existing: ExistingFilePolicy = .addSuffix
+    /// Edge-masked output sharpening after resampling, 0…100.
+    var sharpening: Double = 0
     /// JPEG only, 0…1.
     var quality: Double = 0.95
     /// Ordinary 16-bit TIFF only; legacy recipes keep LZW.
@@ -578,6 +580,7 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
         subfolder = (try? c.decode(String.self, forKey: .subfolder)) ?? "_prints"
         naming = (try? c.decode(NamingRule.self, forKey: .naming)) ?? NamingRule()
         existing = (try? c.decode(ExistingFilePolicy.self, forKey: .existing)) ?? .addSuffix
+        sharpening = ((try? c.decode(Double.self, forKey: .sharpening)) ?? 0).clamped(to: 0...100)
         quality = (try? c.decode(Double.self, forKey: .quality)) ?? 0.95
         tiffCompression = (try? c.decode(TIFFCompression.self, forKey: .tiffCompression)) ?? .lzw
         outputSize = (try? c.decode(OutputSize.self, forKey: .outputSize)) ?? .original
@@ -605,7 +608,7 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, format, colorSpace, folder, subfolder, naming, existing, quality,
-             outputSize, openWith, embedsPreview, tiffCompression
+             outputSize, openWith, embedsPreview, tiffCompression, sharpening
     }
 
     /// The directory this recipe writes into for a given source frame,

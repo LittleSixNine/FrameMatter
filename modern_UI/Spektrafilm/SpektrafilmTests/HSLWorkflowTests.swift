@@ -35,12 +35,31 @@ final class HSLWorkflowTests: XCTestCase {
         let defaults=try XCTUnwrap(UserDefaults(suiteName:"hsl-workflow-\(UUID())"))
         let diag=Diagnostics(defaults:defaults);diag.memoryReserveMegabytes=0
         let session=Session(diagnostics:diag,diskCache:try DiskCacheStore(root:root.appending(path:"cache")),clipboardDefaults:defaults)
-        session.open(urls:[url]);try await wait { session.decoded != nil };_ = await session.ensureDeveloped()
+        session.open(urls:[url])
+        try await wait { session.decoded != nil }
+        let rawFrame = try XCTUnwrap(session.decoded)
+        let shot = rawFrame.asShotTemperature
+        let auto = try XCTUnwrap(ImageDecoder.estimateBalance(rawFrame, current: BalanceShift()))
+        session.measureInputBalance()
+        try await wait { !session.measuringBalance }
+        XCTAssertEqual(session.decode.inputBalance.warmth, auto.warmth, accuracy: 0.01)
+        XCTAssertEqual(session.decode.inputBalance.tint, auto.tint, accuracy: 0.01)
+        XCTAssertFalse(session.decode.inputBalance.isNeutral)
+        _ = await session.ensureDeveloped()
+        XCTAssertEqual(session.decoded?.asShotTemperature, shot)
+        XCTAssertEqual(session.decode.whiteBalance, .asShot)
         try await wait { session.canvasIsSettled && session.renderer.showsFullRender }
         let original=try XCTUnwrap(session.renderer.fullRender).rgba16Bytes()
         let decodes=session.decodeCount
         let beforeRenderCount=session.log.records().filter { $0.message == "render" }.count
-        try session.applyAgentEdit(["adjustments":["hsl":["orange":["hue":12,"saturation":25],"blue":["lightness":-15]]]])
+        try session.applyAgentEdit(["adjustments":[
+            "shadowBalance":["tint":15], "highlightBalance":["warmth":-20],
+            "colorBalance":["master":["hue":45,"saturation":0.15]], "colorBalanceAmount":55,
+            "hsl":["orange":["hue":12,"saturation":25],"blue":["lightness":-15]]
+        ]])
+        XCTAssertEqual(session.adjustments.shadowBalance.tint, 15)
+        XCTAssertEqual(session.adjustments.highlightBalance.warmth, -20)
+        XCTAssertEqual(session.adjustments.colorBalanceAmount, 55)
         let adjusted=session.adjustments
         XCTAssertThrowsError(try session.applyAgentEdit(["adjustments":["exposure":1,"hsl":["red":["hue":31]]]]))
         XCTAssertEqual(session.adjustments,adjusted)
@@ -52,7 +71,7 @@ final class HSLWorkflowTests: XCTestCase {
         session.redo();XCTAssertEqual(session.adjustments,adjusted)
         XCTAssertEqual(session.log.records().filter { $0.message == "render" }.count,beforeRenderCount)
         session.flushSave();XCTAssertEqual(Sidecar.load(for:url)?.adjustments,adjusted)
-        XCTAssertFalse(session.clipboardGroups.contains(.postDev))
+        XCTAssertEqual(session.clipboardGroups, ClipboardGroup.copyDefaults)
         session.clipboardGroups=[.postDev];session.copySettings()
         session.adjustments=Adjustments();session.pasteSettings()
         XCTAssertEqual(session.adjustments,adjusted)
@@ -69,6 +88,7 @@ final class HSLWorkflowTests: XCTestCase {
         let proof = try XCTUnwrap(madeProof)
         let context=NamingRule.Context(originalName:"frame",filmStock:session.params.filmStock,printStock:session.params.printStock,
             pixelSize:try XCTUnwrap(session.decoded?.pixelSize),counter:1,date:Date())
+        session.showClipping = true
         let result=try await Exporter.export(session:session,recipe:recipe,context:context,sessionID:try XCTUnwrap(session.serviceSessionIDForExport))
         guard case .wrote(let files,_,_) = result else { return XCTFail("export failed") }
         let output=try XCTUnwrap(files.first), source=try XCTUnwrap(CGImageSourceCreateWithURL(output as CFURL,nil))

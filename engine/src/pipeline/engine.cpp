@@ -1222,7 +1222,9 @@ bool negative_for(spk_session* session, const Tier& tier, Progress* progress, Fi
     if (!tier_image(session, tier, source, error)) return false;
     // Every tier's node applies the frame's one EV (RFC-015 P.1).
     const CameraParams& camera = session->params.camera;
-    if (!ensure_meter(session, error, camera.auto_exposure)) return false;
+    // A direct or manually exposed frame consumes no meter reading. Explicit
+    // exposure solves still populate the cache on demand.
+    if (camera.auto_exposure && !ensure_meter(session, error)) return false;
     session->pipeline->set_auto_exposure_ev(
         camera.auto_exposure ? std::optional<double>(session->meter.evs.of(camera.auto_exposure_method))
                              : std::nullopt);
@@ -2114,6 +2116,20 @@ spk_status spk_overscan_geometry(spk_session* session, char** out_json) {
     if (!Json::parse(text, reply, parse_error)) { g_error = "overscan geometry: " + parse_error; return SPK_ERR_INTERNAL; }
     *out_json = dup_json(reply);
     return SPK_OK;
+}
+
+spk_status spk_overscan_picture_mask(spk_session* session, uint8_t* out, uint32_t width, uint32_t height) {
+    if (!session || !out || width == 0 || height == 0 || width > 1024 || height > 1024) {
+        g_error = "overscan: invalid picture mask buffer or dimensions";
+        return SPK_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> guard(session->lock);
+    g_error.clear();
+    auto* gpu = session->engine->gpu;
+    gpu->begin_frame();
+    const bool ok = session->pipeline && session->pipeline->overscan_picture_mask(out, width, height, g_error);
+    gpu->end_frame();
+    return ok ? SPK_OK : SPK_ERR_GPU;
 }
 
 spk_status spk_scene_latitude(spk_session* session, const char* request_json, char** out_json) {

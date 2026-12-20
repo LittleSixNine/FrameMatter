@@ -90,6 +90,17 @@ final class Session: CanvasHost {
     // MARK: the current frame
     var sidecar = Sidecar() {
         didSet {
+            if oldValue.params.simulateCapture != sidecar.params.simulateCapture {
+                cancelBalanceMeasurement()
+                resetLatitudeExposurePreview()
+                latitude.clear()
+                // Pair exposure is baked into the uploaded strip. Reopen it
+                // when either direction changes, even with identical wire fields.
+                if pair != nil {
+                    pairExposureTask?.cancel()
+                    releaseEngineFrame()
+                }
+            }
             if oldValue.noFilm != sidecar.noFilm { applyNoFilm() }
             if oldValue.paperBorder != sidecar.paperBorder { renderer.paperBorder = sidecar.paperBorder }
         }
@@ -119,6 +130,7 @@ final class Session: CanvasHost {
     /// picture, at the photograph's own size, under the frame's geometry.
     private func applyNoFilm() {
         renderer.noFilm = sidecar.noFilm
+        if sidecar.noFilm { resetLatitudeExposurePreview() }
         // Without a film edge or the date the print is the decode's shape,
         // so only the source of Layer 2 changes.
         if geometryIsInTheNegative { syncFilmEdgeFraming() }
@@ -155,14 +167,24 @@ final class Session: CanvasHost {
     var params: FilmParams {
         get { sidecar.params }
         set { guard newValue != sidecar.params else { return }
+              if latitude.exposureDraft != nil ||
+                  (latitude.pendingExposure != nil && latitude.pendingExposure != newValue.exposureCompensationEV) {
+                  resetLatitudeExposurePreview()
+              }
               pushUndo()
               // The film edge takes the crop into its gate and gives it back
               // (`Session+FilmEdge.swift`); the geometry moves before the
               // params land, so the develop below cuts the new framing.
               filmEdgeWillChange(from: sidecar.params, to: newValue)
+              let inputChanged = sidecar.requiresInputReopen(for: newValue, pair: pair != nil)
               sidecar.params = newValue
               renderer.geometry = canvasGeometry
-              requestPrint(); markStale(); scheduleSave() }
+              if inputChanged {
+                  wantsDevelop = true
+                  scheduleReopen()
+              } else { requestPrint() }
+              markStale()
+              scheduleSave() }
     }
     var adjustments: Adjustments {
         get { sidecar.adjustments }
@@ -184,6 +206,23 @@ final class Session: CanvasHost {
               if curvesChanged { renderer.setCurves(newValue.curves) } else { renderer.needsDraw?() }
               scheduleSave() }
     }
+    /// One direct-input adjustment for the photo or the complete half-frame strip.
+    var manualInput: ManualInput {
+        get { sidecar.decode.manualInput }
+        set {
+            guard selection != nil, !params.simulateCapture, newValue != manualInput else { return }
+            let was = sidecar.renderDecode
+            let exposureChanged = newValue.exposure != manualInput.exposure
+            let reset = newValue.isNeutral
+            if reset { lastUndoAt = .distantPast }
+            pushUndo()
+            sidecar.decode.manualInput = newValue
+            if reset { lastUndoAt = .distantPast }
+            scheduleSave()
+            if was != sidecar.renderDecode { scheduleReopen(exposure: exposureChanged) }
+        }
+    }
+
     var canCorrectPerspective: Bool { pair == nil && decoded?.isRAW == true }
 
     var decode: DecodeSettings {
@@ -554,8 +593,22 @@ final class Session: CanvasHost {
     private(set) var backend: Capabilities.Backend?
     var renderCore: String? { backend?.renderCore }
     var curvePickerActive = false
+    var showClipping = false {
+        didSet { renderer.showClipping = showClipping }
+    }
+    var pointPickerActive = false
+    var pointMessage: String?
+    var showPointRange = false { didSet { renderer.showPointRange = showPointRange } }
+    func endPointPreview() {
+        pointPickerActive = false
+        showPointRange = false
+        pointMessage = nil
+    }
     var wbPickerActive = false
-    var pickerActive: Bool { curvePickerActive || wbPickerActive || maskColorPick != nil }
+    private(set) var measuringBalance = false
+    private(set) var balanceMessage: String?
+    @ObservationIgnored private var balanceTask: Task<Void, Never>?
+    var pickerActive: Bool { pointPickerActive || curvePickerActive || wbPickerActive || maskColorPick != nil }
     var zoomPercent = 100
     var isFit = true
     /// Mirrors `Renderer.showOriginal` so the canvas badge can react: the
@@ -577,6 +630,9 @@ final class Session: CanvasHost {
         // original" was ambiguous about which; the label says which
         // (HANDOFF §6) — and that the decode is Apple's rendering of it.
         if showingOriginal { badges.append("original · decode") }
+        if showClipping && !showingOriginal && tool != .crop && selection != nil {
+            badges.append(L("Clipping · blue / red", zh: "裁切提示 · 蓝色为纯黑，红色为通道触顶"))
+        }
         if fullPending {
             badges.append("full resolution…")
         } else if renderer.showsFullRender {
@@ -660,6 +716,9 @@ final class Session: CanvasHost {
     /// photograph and the print is the film around a cut of it, so a split
     /// would set two different framings side by side (the gate's place in
     /// the canvas needs `spk_overscan_geometry`).
+    var canSharpenOutput: Bool {
+        paperBorder == nil && (noFilm || !geometryIsInTheNegative)
+    }
     var canCompare: Bool { selection != nil && renderer.canCompare && !filmEdgeShowsFilm }
     var histogram: [Float] = Array(repeating: 0, count: 1024)
     var hoverValue: SIMD3<Float>?      // encoded RGB under the cursor, for the curve readout
@@ -752,16 +811,12 @@ final class Session: CanvasHost {
     /// comparing this before and after the await is how that is known —
     /// `serviceGeneration` does not move for a print-layer edit.
     private(set) var rendersLanded = 0
-    /// The frame whose film canvas (the engine's own cut: a film edge, a date
-    /// under a crop) is on the canvas. While that frame is decoded again its
-    /// film stays up until the new print lands (`holdsFilmCanvas`).
-    @ObservationIgnored private var filmCanvasOn: URL?
-    /// The decode is not put over a film canvas that a develop is about to
-    /// replace: it is the same frame without its film and of another shape,
-    /// so for the length of a re-render the bare photograph stood where the
-    /// film was — correct at every instant and plainly wrong to look at.
+    /// Keep the previous developed photo on screen during input re-decode.
+    /// An intermediate RAW preview would temporarily lose the entire film look.
+    @ObservationIgnored private var printOnCanvas: URL?
     private var holdsFilmCanvas: Bool {
-        filmEdgeShowsFilm && wantsDevelop && renderer.live != nil && filmCanvasOn != nil && filmCanvasOn == selection
+        wantsDevelop && !noFilm && tool != .crop && renderer.live != nil &&
+            printOnCanvas != nil && printOnCanvas == selection
     }
 
     // The Browse grid is gone (2026-09-17). Opening a folder no longer
@@ -880,7 +935,8 @@ final class Session: CanvasHost {
             }
             do {
                 let rr = try await self.client.render(.reprint, RenderRequest(sessionID: sid,
-                    paramsDelta: ["preview_long_edge": .double(Double(clamped))]))
+                    paramsDelta: ["preview_long_edge": .double(Double(clamped))],
+                    includePictureMask: self.scheduler.sent.filmEdge.effective && self.pair == nil))
                 guard self.serviceSessionID == sid else { return }
                 self.applyRender(rr, generation: self.serviceGeneration, cacheKey: key)
             } catch {
@@ -893,18 +949,20 @@ final class Session: CanvasHost {
     private(set) var fullPending = false
     private var fullTask: Task<Void, Never>?
     private var fullGeneration = 0
+    private var presentedLatitudeExposure: Double?
+    private var exposureReopenID: UUID?
+    private var exposureFullGeneration: Int?
+    private var exposurePreviewTask: Task<Void, Never>?
+    private(set) var previewedExposure: Double?
 
-    /// The settings clipboard (RFC-027): what ⇧⌘C took, with the groups it was
-    /// taken with. In memory; a relaunch starts empty.
+    /// Legacy in-memory clip. The inspector only exposes live selection sync.
     private(set) var clipboard: SettingsClip?
     private(set) var developPresets: [DevelopPreset] = []
     var activeDevelopPresetID: UUID?
     private static let presetPrefix = "editor.developPreset."
 
 
-    /// The Settings Clipboard section's seven boxes: which groups the *next*
-    /// copy or sync takes. Persisted, and all seven by default, which is what ⇧⌘V
-    /// copied before the groups existed.
+    /// Preference store shared by presets and sync, with independent keys.
     @ObservationIgnored private let clipboardDefaults: UserDefaults
     /// The store's writes made outside this window (CLI, MCP server, a
     /// script): the open frame follows them instead of waiting for a relaunch.
@@ -916,11 +974,17 @@ final class Session: CanvasHost {
         }
     }
 
+    // Keep sync choices separate from the default scope of a new preset.
+    private static let syncKey = uiKey + "sync.items"
+    var syncItems: Set<PresetItem> {
+        didSet { clipboardDefaults.set(syncItems.map(\.rawValue).sorted(), forKey: Self.syncKey) }
+    }
+
     nonisolated static let clipboardGroupsKey = uiKey + "clipboard.groups"
 
     private static func storedClipboardGroups(in defaults: UserDefaults) -> Set<ClipboardGroup> {
         guard let raw = defaults.stringArray(forKey: clipboardGroupsKey)
-        else { return Set(ClipboardGroup.allCases.filter { $0 != .postDev && $0 != .perspective && $0 != .rawInterpretation }) }
+        else { return ClipboardGroup.copyDefaults }
         return Set(raw.compactMap(ClipboardGroup.init(rawValue:)))
     }
 
@@ -941,7 +1005,35 @@ final class Session: CanvasHost {
     /// Anything that holds the service or the user's attention. Drives the
     /// elapsed-time readout in the top bar; the service cannot report real
     /// progress over a blocking stdio transport (see `startClock`).
-    var working: Bool { busy || fullPending || exportProgress != nil }
+    private var loadingGeneration: Int?
+    private var solving = false
+    var working: Bool { busy || fullPending || loadingGeneration != nil || exportProgress != nil }
+
+    enum CanvasStage {
+        case decoding, developing, solving, fullResolution, exposure
+
+        @MainActor var title: String {
+            switch self {
+            case .exposure: L("Adjusting exposure", zh: "正在调整曝光")
+            case .decoding: L("Decoding", zh: "正在解码")
+            case .developing: L("Developing", zh: "正在显影")
+            case .solving: L("Balancing", zh: "正在配光")
+            case .fullResolution: L("Full-size render", zh: "全尺寸渲染")
+            }
+        }
+    }
+
+    var canvasStage: CanvasStage? {
+        guard selection != nil, serviceBlocked == nil, !batchExporting, exportProgress == nil else { return nil }
+        if exposurePreviewTask != nil || latitude.pendingExposure != nil ||
+            exposureReopenID != nil || (exposureFullGeneration == fullGeneration && fullTask != nil) {
+            return .exposure
+        }
+        if solving { return .solving }
+        if busy { return .developing }
+        if fullPending { return .fullResolution }
+        return loadingGeneration == nil ? nil : .decoding
+    }
 
     // MARK: engine
     let renderer: Renderer
@@ -996,7 +1088,7 @@ final class Session: CanvasHost {
     private func requestedPrintKey(for url: URL, tier: CacheTier) -> CacheKey? {
         guard canCacheSinglePrint, let version = diagnostics.engineVersion,
               version != "unknown" else { return nil }
-        return Self.printCacheKey(url: url, params: sidecar.params, settings: sidecar.decode,
+        return Self.printCacheKey(url: url, params: sidecar.params, settings: sidecar.renderDecode,
                                  tier: tier, previewLongEdge: previewLongEdge, engineVersion: version)
     }
 
@@ -1133,6 +1225,11 @@ final class Session: CanvasHost {
          diskCache: DiskCacheStore? = nil, clipboardDefaults: UserDefaults = .standard) {
         self.clipboardDefaults = clipboardDefaults
         self.clipboardGroups = Self.storedClipboardGroups(in: clipboardDefaults)
+        if let saved = clipboardDefaults.stringArray(forKey: Self.syncKey) {
+            self.syncItems = Set(saved.compactMap(PresetItem.init(rawValue:)))
+        } else {
+            self.syncItems = PresetItem.full.subtracting([.perspective, .lensCorrection, .rawInput])
+        }
         guard let renderer = renderer ?? Renderer(arena: diagnostics.arena) else {
             fatalError("Metal is required")
         }
@@ -1162,6 +1259,7 @@ final class Session: CanvasHost {
             // Three, deliberately: the status line gets something a user can
             // act on, the canvas trace keeps the engine's own words, and the
             // log gets both plus what produced it (RFC-016 §3 `error`).
+            self?.resetLatitudeExposurePreview()
             self?.noteFailure(error, operation: "render")
         }
         scheduler.onBusy = { [weak self] b in
@@ -1465,8 +1563,11 @@ final class Session: CanvasHost {
     /// where it went, because it is also what `remove(_:)` calls when the
     /// open frame is the one dropped.
     private func unloadSelection() {
+        cancelBalanceMeasurement()
         if let selection { enqueuePrintWriteback(for: selection) }
         selection = nil
+        clearLatitudeCanvas()
+        latitude.clear()
         sidecarWatch.watch(nil)
         pair = nil
         pairRightExif = nil
@@ -1487,6 +1588,7 @@ final class Session: CanvasHost {
         fullTask?.cancel(); fullTask = nil
         fullGeneration += 1
         loadTask?.cancel()
+        loadingGeneration = nil
         pipeline.supersede()
         renderer.dropFullRender()
         renderer.setLive(nil)
@@ -1503,6 +1605,7 @@ final class Session: CanvasHost {
     }
 
     func openPanel() { let urls = Library.chooseFilesOrFolder(); if !urls.isEmpty { open(urls: urls) } }
+    func importPanel() { addToQueue(Library.chooseFilesOrFolder()) }
 
     /// Re-read a frame's sidecar state — used after a reset from the grid.
     func refreshState(for url: URL) {
@@ -1562,10 +1665,11 @@ final class Session: CanvasHost {
         // Layer 1 changed: the engine has to print again. Layer 2 alone is a
         // draw, which is what makes a slider live. A decode change is an open,
         // not a delta.
-        if fresh.params != old.params || fresh.geometry != old.geometry {
-            requestPrint()
-        } else if fresh.decode != old.decode {
+        if fresh.renderDecode != old.renderDecode || old.requiresInputReopen(for: fresh.params, pair: pair != nil) {
+            if fresh.params != old.params { wantsDevelop = true }
             scheduleReopen()
+        } else if fresh.params != old.params || fresh.geometry != old.geometry {
+            requestPrint()
         } else {
             renderer.needsDraw?()
         }
@@ -1573,28 +1677,56 @@ final class Session: CanvasHost {
         log.info(.canvas, "sidecar reloaded", [.init("frame", url.lastPathComponent)])
     }
 
-    /// Drop a frame from the session. Never touches the file.
-    ///
-    /// It leaves the picked set with it: `selectedFrames` maps over `frames`,
-    /// so a url left in the set would be invisible — the batch would be short
-    /// by one with nothing on screen to say which one.
-    func remove(_ url: URL) {
-        if selection == url { enqueuePrintWriteback(for: url) }
-        frames.removeAll { $0.id == url }
-        frameStates[url] = nil
-        picked.remove(url)
-        renderer.store.invalidatePrint(for: url)
-        if frames.isEmpty {
-            selection = nil
-            renderer.setLive(nil)
-            status = "Open a folder or an image to begin."
-        } else if selection == url {
+    func removalTargets(for clicked: URL) -> [URL] {
+        isPicked(clicked) ? selectedFrames : [clicked]
+    }
+
+    func remove(_ url: URL) { removeFromQueue([url]) }
+
+    /// Queue membership only. Keep originals, pair files and saved edits.
+    func removeFromQueue(_ urls: [URL]) {
+        guard !batchExporting, !urls.isEmpty else { return }
+        let removing = Set(urls)
+        let currentRemoved = selection.map(removing.contains) == true
+        var replacement: URL?
+        if currentRemoved {
+            let visible = filmstripFrames.map(\.id)
+            let start = selection.flatMap { visible.firstIndex(of: $0) } ?? 0
+            replacement = visible.dropFirst(start).first { !removing.contains($0) }
+                ?? visible.prefix(start).last { !removing.contains($0) }
+            flushSave()
             unloadSelection()
+            undoStack.removeAll()
+            undoPairs.removeAll()
+            redoStack.removeAll()
+            redoPairs.removeAll()
+            redoURL = nil
+            activeDevelopPresetID = nil
+        }
+        frames.removeAll { removing.contains($0.id) }
+        picked.subtract(removing)
+        filmEdgeThumbnails.subtract(removing)
+        if let draggedFrame, removing.contains(draggedFrame) { self.draggedFrame = nil }
+        for url in removing {
+            frameStates[url] = nil
+            savedGeometry[url] = nil
+            lastSynced[url] = nil
+            renderer.store.invalidatePrint(for: url)
+        }
+        libraryTitle = frames.isEmpty ? "" : L("\(frames.count) photos", zh: "\(frames.count) 张照片")
+        if frames.isEmpty {
+            renderer.store.removeAll()
+            status = L("Import photos to begin.", zh: "请导入照片。")
+        } else if currentRemoved {
+            if let next = selectedFrames.first ?? replacement {
+                click(next)
+            } else {
+                status = L("No matching photos.", zh: "当前筛选条件下没有照片。")
+            }
         }
     }
 
-    /// A chevron or an arrow key: the same act as a plain click on the
-    /// neighbouring frame, and it collapses the set for the same reason.
+    /// Arrow keys and chevrons follow the same selection rule as a thumbnail click.
     func selectRelative(_ delta: Int) {
         guard !batchExporting, delta != 0 else { return }
         let visible = filmstripFrames
@@ -1607,28 +1739,21 @@ final class Session: CanvasHost {
         }
     }
 
-    /// A left click on a thumbnail — the only thing the person can do that
-    /// adds to or removes from the picked set.
-    ///
-    /// `command` is the ⌘ modifier. A plain click picks exactly this frame,
-    /// collapsing whatever set there was, and opens it; ⌘-click toggles one
-    /// frame's membership and **leaves the canvas where it is**, which is what
-    /// `notes.md` asks for ("the viewed image stays as the one the user is
-    /// previously on"). There is no ⇧-click and no range extension: the two
-    /// modifiers this app has are the two that change one frame at a time, so
-    /// a stray ⇧-click does nothing rather than silently adding a range.
-    ///
-    /// The modifier is a parameter and not read off `NSEvent` in here, so that
-    /// what a ⌘-click does is testable without synthesising one — the reading
-    /// itself stays in the gesture, once, at each call site.
+    /// A picked thumbnail becomes the source without changing the batch.
+    /// Clicking outside the set starts a new single-photo selection.
     func click(_ url: URL, command: Bool = false) {
         guard !batchExporting else { return }
-        guard command else {
-            picked = [url]
-            select(url)
+        if command, selection != nil {
+            togglePick(url)
             return
         }
-        togglePick(url)
+        if !picked.contains(url) { picked = [url] }
+        select(url)
+    }
+
+    func endMultiSelection() {
+        guard !batchExporting, let selection else { return }
+        picked = [selection]
     }
 
     var canSelectAllFrames: Bool { !batchExporting && !filmstripFrames.isEmpty }
@@ -1661,11 +1786,7 @@ final class Session: CanvasHost {
 
     /// Put a frame on the canvas without touching the picked set.
     ///
-    /// Not `click`: a plain click collapses the set, which is right in the
-    /// filmstrip (the set is invisible there) and wrong on the export page,
-    /// where the set *is* the page's content. Not `select` either: `select` is
-    /// the internal load, and the export run calls it deliberately for that
-    /// reason. This is the person's gesture on a page whose list is the batch.
+    /// The export page only accepts frames already in the batch.
     func open(_ url: URL) {
         guard !batchExporting, picked.contains(url) else { return }
         select(url)
@@ -1680,8 +1801,10 @@ final class Session: CanvasHost {
         }
         reopenTask?.cancel(); reopenTask = nil
         loadTask?.cancel()
+        loadingGeneration = nil
         selection = url
-        filmCanvasOn = nil
+        clearLatitudeCanvas()
+        printOnCanvas = nil
         latitude.clear()
         previewSoft = false
         sourceLongEdge = 0
@@ -1690,6 +1813,7 @@ final class Session: CanvasHost {
         fullPending = false
         fullTask?.cancel(); fullTask = nil
         fullGeneration += 1
+        cancelBalanceMeasurement()
         // A new frame has asked for nothing yet: it opens onto its decode, and
         // the develop waits for Solve or an edit (see `wantsDevelop`).
         wantsDevelop = false
@@ -1739,6 +1863,7 @@ final class Session: CanvasHost {
             }
         }
         if let cached = renderer.store.print(for: url) {
+            printOnCanvas = url
             renderer.setLive(cached, logical: printLogicalSize(for: cached, params: sidecar.params, frame: nativeSourceSize)
                              ?? CGSize(width: cached.width, height: cached.height)); previewSoft = true
         } else if let src = renderer.store.source(for: url) {
@@ -1901,7 +2026,7 @@ final class Session: CanvasHost {
             ])
             return
         }
-        scheduleNativeOriginal(d, for: url, settings: sidecar.decode,
+        scheduleNativeOriginal(d, for: url, settings: sidecar.renderDecode,
                                generation: decodedGeneration,
                                delayMs: trigger == "idle_delay" ? Session.fullRenderDebounceMs : 0)
     }
@@ -1973,7 +2098,7 @@ final class Session: CanvasHost {
                 box = TextureBox(ImageDecoder.makePreviewTexture(d, device: device, maxEdge: longEdge))
             }
             guard !Task.isCancelled, self.selection == url,
-                  self.sidecar.decode == settings, let tex = box.texture else { return }
+                  self.sidecar.renderDecode == settings, let tex = box.texture else { return }
             self.renderer.original = tex
             // And onto the canvas, while the canvas is still the decode. Since
             // D4 the viewport is expressed against the *frame*, so a 1600 px
@@ -2055,7 +2180,7 @@ final class Session: CanvasHost {
             sourceIdentity: sourceIdentity ?? CacheKey.sourceIdentity(for: url),
             configuration: "single-print-3;rgba16Unorm;" + CacheKey.decodeConfiguration(effectiveDecode)
                 + ";" + printStamp(params)
-                + (params.autoExposureMethod == "adaptive" ? ";adaptive-meter-v1;" + FrameFaceDetector.identity : ""),
+                + (params.simulateCapture && params.autoExposureMethod == "adaptive" ? ";adaptive-meter-v1;" + FrameFaceDetector.identity : ""),
             tier: tier,
             previewLongEdge: tier == .live ? previewLongEdge : nil,
             engineVersion: engineVersion
@@ -2152,6 +2277,12 @@ final class Session: CanvasHost {
     }
 
     private func load(_ url: URL, generation: Int, requiresDecode: Bool = false) async {
+        guard !Task.isCancelled, selection == url else { return }
+        loadingGeneration = generation
+        startClock()
+        defer {
+            if loadingGeneration == generation { loadingGeneration = nil }
+        }
         status = requiresDecode ? "Decoding \(url.lastPathComponent)…"
                                 : "Opening \(url.lastPathComponent)…"
         // Kept on the session as well as in this scope: a develop asked for
@@ -2164,7 +2295,8 @@ final class Session: CanvasHost {
         // what publishes it. See `awaitBoot`.
         await awaitBoot(clock)
         guard !Task.isCancelled, selection == url else { return }
-        let settings = sidecar.decode
+        let settings = sidecar.renderDecode
+        let directPair = pair != nil && !params.simulateCapture
         let printInput = PrintInput(source: CacheKey.sourceIdentity(for: url), decode: settings)
         let device = renderer.device
         let edge = previewLongEdge
@@ -2183,9 +2315,11 @@ final class Session: CanvasHost {
                 sourceWidth: Int(picture.sourceSize.width.rounded()),
                 sourceHeight: Int(picture.sourceSize.height.rounded())
             )
+            printOnCanvas = url
             renderer.setLive(picture.texture, logical: printLogicalSize(for: picture.texture, params: sidecar.params,
                                                                         frame: picture.sourceSize))
             previewSoft = false
+            if loadingGeneration == generation { loadingGeneration = nil }
             clock.lap("print-cache")
             // The print cache says nothing about the decode, and a relaunch
             // starts with an empty texture store — so `original` was nil and
@@ -2225,10 +2359,10 @@ final class Session: CanvasHost {
         decodeCount += 1
         if FeatureFlags.framePipeline {
             decodedImage = try? await pipeline.run(generation: generation) { checkpoint in
-                try ImageDecoder.decode(url, settings: settings, checkpoint: checkpoint)
+                try ImageDecoder.decode(url, settings: settings, directPair: directPair, checkpoint: checkpoint)
             }
         } else {
-            decodedImage = try? ImageDecoder.decode(url, settings: settings)
+            decodedImage = try? ImageDecoder.decode(url, settings: settings, directPair: directPair)
         }
         clock.lap("decode")
         guard !Task.isCancelled, selection == url, let d = decodedImage else {
@@ -2276,7 +2410,7 @@ final class Session: CanvasHost {
             sidecar.decode.temperature = t
             sidecar.decode.tint = tn
         }
-        let key = DecodeKey(url: url, settings: sidecar.decode)
+        let key = DecodeKey(url: url, settings: sidecar.renderDecode)
         decodeResidency.adopt(d, for: key)
         decodedPrintInput = printInput
         decodedGeneration = generation
@@ -2302,7 +2436,7 @@ final class Session: CanvasHost {
             if diskCache != nil {
                 let cacheKey = Self.displayCacheKey(
                     url: url,
-                    settings: sidecar.decode,
+                    settings: sidecar.renderDecode,
                     previewLongEdge: edge,
                     engineVersion: diagnostics.engineVersion ?? "unknown"
                 )
@@ -2314,6 +2448,7 @@ final class Session: CanvasHost {
         // Native original is deferred until evidence says it is useful: this
         // idle trigger is the baseline against which compare and zoom fires
         // are measured. The texture and clamp remain exactly the old path.
+        if !wantsDevelop, loadingGeneration == generation { loadingGeneration = nil }
         requestNativeOriginal(trigger: "idle_delay")
         if let diskCache, let diskWrite {
             try? await diskCache.store(
@@ -2473,14 +2608,30 @@ final class Session: CanvasHost {
     func requestPrint() {
         wantsDevelop = true
         resolveFilmEdge()
+        // A direct open has no metering report. Restore it when re-enabling capture.
+        if serviceSessionID != nil, params.simulateCapture, !scheduler.sent.simulateCapture {
+            releaseEngineFrame()
+        }
         // A film edge changes which frame the engine holds (the decode cut by
         // the crop), and that is an open, not a delta.
         if serviceSessionID != nil,
            engineFraming != wantedEngineFraming || (params.needsFaceEvidence && !engineHasFaceEvidence) {
             releaseEngineFrame()
         }
-        guard serviceSessionID == nil else { scheduler.request(params); return }
-        Task { await ensureDeveloped() }
+        guard serviceSessionID == nil else {
+            let finalExposure = latitude.pendingExposure == params.exposureCompensationEV
+            // If the finger outran the draft, show the exact live result first.
+            // When the draft already matches, go straight to native resolution.
+            let matchingDraft = finalExposure && previewedExposure == params.exposureCompensationEV
+            scheduler.request(params, tier: matchingDraft && wantsFullRender ? "full" : "live",
+                              settled: finalExposure)
+            return
+        }
+        let exposureID = exposureReopenID
+        Task {
+            await ensureDeveloped()
+            if let exposureID, exposureReopenID == exposureID { exposureReopenID = nil }
+        }
     }
 
     /// The warm-up gate, not a race (RFC-013 §2.2). Costs nothing once boot has
@@ -2636,16 +2787,22 @@ final class Session: CanvasHost {
             // measures and reports without touching the session, so it belongs
             // here; the filter pack is `solveNow`'s half, because it is what
             // the Solve pill means.
-            let solved = try await client.call(.solve, SolveRequest(sessionID: r.sessionID, target: "exposure"), as: SolveResponse.self)
-            guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
-            sidecar.solvedEV = solved.solvedParams["exposure_compensation_ev"]
-            exposureEvByMethod = solved.exposureEvByMethod
-            retargetSolvedEV()
+            if opened.simulateCapture {
+                let solved = try await client.call(.solve, SolveRequest(sessionID: r.sessionID, target: "exposure"), as: SolveResponse.self)
+                guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
+                sidecar.solvedEV = solved.solvedParams["exposure_compensation_ev"]
+                exposureEvByMethod = solved.exposureEvByMethod
+                retargetSolvedEV()
+            } else {
+                sidecar.solvedEV = nil
+                exposureEvByMethod = nil
+            }
             scheduleSave()
             clock.lap("solve")
             let issuedGeneration = serviceGeneration
             let key = residentPrintKey(for: url, params: scheduler.sent, tier: .live)
-            let rr = try await client.render(.reprint, RenderRequest(sessionID: r.sessionID))
+            let rr = try await client.render(.reprint, RenderRequest(sessionID: r.sessionID,
+                includePictureMask: scheduler.sent.filmEdge.effective && pair == nil))
             clock.lap("reprint")
             canvasLog(clock.summary()
                       + (warmUpMs.map { "  ·  warm_up \(Int($0)) ms" } ?? "")
@@ -2744,18 +2901,31 @@ final class Session: CanvasHost {
         // decides whether it is a memory boundary (§3).
         let firstPrint = renderer.store.print(for: url) == nil
         let sourceSize = decoded?.pixelSize
-        renderer.store.setPrint(
-            tex, stamp: Self.printStamp(scheduler.sent), for: url,
-            costMs: r.elapsedMs + (openClock?.setupMs ?? 0),
-            cacheKey: cacheKey,
-            sourceWidth: sourceSize.map { Int($0.width.rounded()) },
-            sourceHeight: sourceSize.map { Int($0.height.rounded()) }
-        )
-        // The frame's own size, and only when it is known: passing nil leaves
-        // whatever the decode established (D4).
-        renderer.setLive(tex, logical: scheduler.sent.cutsFrame && !sidecar.noFilm
-                         ? filmCanvasLogicalSize(for: tex, frame: nativeSourceSize) : nativeSourceSize)
-        filmCanvasOn = scheduler.sent.cutsFrame ? url : nil
+        let native = r.tier == "full"
+        let sourceWidth = sourceSize.map { Int($0.width.rounded()) }
+        let sourceHeight = sourceSize.map { Int($0.height.rounded()) }
+        if native {
+            renderer.store.setFullRender(tex, stamp: printStamp, costMs: r.elapsedMs,
+                cacheKey: residentPrintKey(for: url, params: scheduler.sent, tier: .full),
+                sourceWidth: sourceWidth, sourceHeight: sourceHeight, for: url)
+            renderer.setFullRender(tex)
+        } else {
+            renderer.store.setPrint(tex, stamp: Self.printStamp(scheduler.sent), for: url,
+                costMs: r.elapsedMs + (openClock?.setupMs ?? 0), cacheKey: cacheKey,
+                sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+            // Nil keeps the logical size the decode established (D4).
+            renderer.setLive(tex, logical: scheduler.sent.cutsFrame && !sidecar.noFilm
+                             ? filmCanvasLogicalSize(for: tex, frame: nativeSourceSize) : nativeSourceSize)
+        }
+        presentedLatitudeExposure = scheduler.sent.simulateCapture ? scheduler.sent.exposureCompensationEV : nil
+        renderer.exposurePreviewRequiresMask = scheduler.sent.filmEdge.effective
+        renderer.exposurePreviewMask = outcome.pictureMask
+        let finishingExposure = latitude.pendingExposure != nil && latitude.pendingExposure == presentedLatitudeExposure
+        if latitude.pendingExposure == presentedLatitudeExposure {
+            latitude.pendingExposure = nil
+            if latitude.exposureDraft == nil { discardExposureDraft() }
+        }
+        printOnCanvas = url
         // This print is at the **preview resolution**. For a frame bigger than
         // that it is interpolated at 100 %, so it is not the finished picture
         // yet — the native render that follows is, and this flag is what says
@@ -2765,6 +2935,9 @@ final class Session: CanvasHost {
         lastRenderMs = r.elapsedMs
         if pair != nil { refreshPairGates(); placementLanded() }
         if let base = statusBase { status = "\(base)  ·  \(r.reprint ? "reprint" : "render") \(Int(r.elapsedMs)) ms" }
+        if latitudeExposureEnabled, frameStates[url] == .unprocessed {
+            latitude.offerOverlayOnFirstPrint()
+        }
         frameStates[url] = .processed
         sidecar.state = .processed
         scheduleSave()
@@ -2777,7 +2950,10 @@ final class Session: CanvasHost {
         // it would be showing a different film; one made from these parameters
         // is still the truth, so an undo — or a slider dragged back to where
         // it started — shows it again instead of re-rendering.
-        if !wantsFullRender {
+        if native {
+            previewSoft = false
+            schedulePrintWriteback()
+        } else if !wantsFullRender {
             // Nothing a native render could add: after the crop the frame is
             // no bigger than the preview resolution, so what is on the canvas
             // already is the frame's own pixels.
@@ -2797,7 +2973,7 @@ final class Session: CanvasHost {
         } else {
             renderer.dropFullRender()
             renderer.store.dropFullRender()
-            scheduleFullRender()
+            scheduleFullRender(exposure: finishingExposure || exposureReopenID != nil)
         }
     }
 
@@ -2911,6 +3087,7 @@ final class Session: CanvasHost {
     /// the engine again on the frame as it now has to be cut (a film edge
     /// switched, or its framing moved). `scheduleReopen` without the decode.
     func releaseEngineFrame() {
+        resetLatitudeExposurePreview()
         developTask?.cancel(); developTask = nil
         scheduler.invalidate()
         releaseEngineAccounting()
@@ -2969,21 +3146,52 @@ final class Session: CanvasHost {
         FrameOrder.save(frames.map(\.id))
     }
 
-    /// Files let go over the window. Dropped from outside they are opened, as
-    /// ever — one file is "edit this". A frame of the open set is not opened
-    /// again (that replaced the whole folder with the one frame): the strip's
-    /// own thumbnail is ignored, and the same file from Finder goes on the
-    /// canvas with its folder still around it.
+    /// Ignore a thumbnail released over its own window. Finder drops, the
+    /// import button and subsequent file-open events share the queue path.
     func dropped(files urls: [URL]) {
         let own = draggedFrame
         draggedFrame = nil
-        guard !urls.isEmpty else { return }
-        let listed = Set(frames.map { $0.id.standardizedFileURL })
-        let known = urls.filter { listed.contains($0.standardizedFileURL) }
-        guard known.count == urls.count else { open(urls: urls); return }
         if let own, urls.count == 1, urls[0].standardizedFileURL == own.standardizedFileURL { return }
-        if urls.count == 1, let frame = frames.first(where: { $0.id.standardizedFileURL == urls[0].standardizedFileURL }) {
-            click(frame.id)
+        addToQueue(urls)
+    }
+
+    func addToQueue(_ urls: [URL]) {
+        guard !urls.isEmpty, !batchExporting else { return }
+        guard !frames.isEmpty else { open(urls: urls); return }
+
+        let files = Library.frames(from: urls)
+        let pairs = urls.filter { HalfFramePair.isPair($0) && HalfFramePair.load($0) != nil }
+        guard !files.isEmpty || !pairs.isEmpty else {
+            status = L("No supported photos found.", zh: "未找到可导入的照片。")
+            return
+        }
+        var seen = Set(frames.map { $0.id.standardizedFileURL })
+        let incoming = Self.withPairs(files) + pairs.map { Frame(id: $0) }
+        let additions = incoming.filter { seen.insert($0.id.standardizedFileURL).inserted }
+        if !additions.isEmpty {
+            // Freeze the visible sort before appending. Don't write a partial
+            // queue back as the folder's saved drag order.
+            frames = filmstripSort.applied(to: frames) + additions
+            filmstripSort = .manual
+            for frame in additions {
+                let saved = Sidecar.load(for: frame.id)
+                frameStates[frame.id] = saved?.state ?? .unprocessed
+                savedGeometry[frame.id] = saved?.geometry ?? .default
+                if saved?.params.cutsFrame == true { filmEdgeThumbnails.insert(frame.id) }
+            }
+            if additions.contains(where: { !filmstripFilter.includes(frameStates[$0.id] ?? .unprocessed) }) {
+                filmstripFilter = .all
+            }
+            libraryTitle = L("\(frames.count) photos", zh: "\(frames.count) 张照片")
+        }
+
+        // One photo opens immediately. A batch or an existing multi-selection
+        // keeps the current canvas and sync source intact.
+        if picked.count <= 1, files.count + pairs.count == 1,
+           let url = files.first?.id ?? pairs.first,
+           let frame = frames.first(where: { $0.id.standardizedFileURL == url.standardizedFileURL }) {
+            if !filmstripFilter.includes(frameStates[frame.id] ?? .unprocessed) { filmstripFilter = .all }
+            if frame.id != selection { click(frame.id) }
         }
     }
 
@@ -2994,7 +3202,14 @@ final class Session: CanvasHost {
         frameStates[frame.id] = .stale
     }
 
-    private func scheduleReopen() {
+    private func scheduleReopen(exposure: Bool = false) {
+        resetLatitudeExposurePreview()
+        // Include the debounce. An older decode must not dismiss a newer edit.
+        let exposureID = exposure ? UUID() : nil
+        exposureReopenID = exposureID
+        // A cached print can be visible without a live engine session. Reopen
+        // it through the film after an input edit, even on the first change.
+        if sidecar.state != .unprocessed { wantsDevelop = true }
         decodeIsStale = true
         reopenTask?.cancel()
         reopenTask = Task {
@@ -3053,7 +3268,10 @@ final class Session: CanvasHost {
             // tail would then keep that session as if it were the new one.
             decodeIsStale = true
             let gen = pipeline.supersede()
-            loadTask = Task { await load(url, generation: gen) }
+            loadTask = Task {
+                await load(url, generation: gen)
+                if let exposureID, exposureReopenID == exposureID { exposureReopenID = nil }
+            }
         }
     }
 
@@ -3107,7 +3325,7 @@ final class Session: CanvasHost {
                                          asShotTemperature: $0.asShotTemperature, asShotTint: $0.asShotTint) }
     }
 
-    /// Whether the white balance can move: a RAW (before the decode lands, by
+    /// Whether native temperature and tint are available (before the decode lands, by
     /// the file's name).
     var shotIsRAW: Bool {
         if let s = shot { return s.isRAW }
@@ -3155,20 +3373,35 @@ final class Session: CanvasHost {
         decode = d
     }
 
-    func pickNeutral(at n: CGPoint) {
-        // The point is on the film canvas, not on the photograph, while a
-        // film edge is shown; where the picture sits in it is the engine's
-        // to say (`spk_overscan_geometry`), so the picker does not guess.
-        guard let url = selection, !filmEdgeShowsFilm else { return }
-        Task {
-            guard let dec = await ensureDecoded(), dec.isRAW else { return }
-            let result = await Task.detached(priority: .userInitiated) {
-                ImageDecoder.neutral(at: n, in: url)
+    func cancelBalanceMeasurement() {
+        balanceTask?.cancel()
+        balanceTask = nil
+        measuringBalance = false
+        wbPickerActive = false
+        balanceMessage = nil
+    }
+
+    func measureInputBalance(at point: CGPoint? = nil) {
+        guard let url = selection, pair == nil, !batchExporting,
+              point == nil || !filmEdgeShowsFilm else { return }
+        cancelBalanceMeasurement()
+        measuringBalance = true
+        balanceTask = Task {
+            defer {
+                if !Task.isCancelled { measuringBalance = false; balanceTask = nil }
+            }
+            guard let frame = await ensureDecoded(), selection == url, !Task.isCancelled else { return }
+            let originalSettings = decode
+            let shift = await Task.detached(priority: .userInitiated) {
+                ImageDecoder.estimateBalance(frame, current: originalSettings.inputBalance, point: point)
             }.value
-            guard let r = result, selection == url else { return }
-            var d = decode
-            d.whiteBalance = .custom; d.temperature = r.temperature; d.tint = r.tint
-            decode = d
+            guard !Task.isCancelled, selection == url, decode == originalSettings,
+                  decoded?.lifetime === frame.lifetime, !batchExporting else { return }
+            guard let shift else {
+                balanceMessage = L("No reliable neutral. Try another grey area.", zh: "未找到可靠中性色，请选另一处灰色区域。")
+                return
+            }
+            decode.inputBalance = shift
         }
     }
 
@@ -3201,7 +3434,28 @@ final class Session: CanvasHost {
         isFit = renderer.viewport.isFit || renderer.editingCrop
     }
     func picked(normalised n: CGPoint) {
-        if wbPickerActive { wbPickerActive = false; pickNeutral(at: n) }
+        if pointPickerActive {
+            pointPickerActive = false
+            let source = canvasGeometry.sourcePoint(forOutput: n, imageSize: sourceImageSize)
+            guard pair == nil, let rgb = renderer.pointSample(at: source),
+                  rgb.max() - rgb.min() > 0.01 else {
+                pointMessage = L("Pick a more colourful area.", zh: "请点选颜色更明显的区域。")
+                return
+            }
+            pointMessage = nil
+            var a = layerAdjustments
+            var point = a.pointColor ?? PointColor(sample: rgb)
+            point.sample = rgb
+            a.pointColor = point
+            layerAdjustments = a
+        }
+        else if wbPickerActive {
+            wbPickerActive = false
+            // The pointer belongs to the cropped/turned output. The linear
+            // decode already includes RAW perspective, but no canvas geometry.
+            let source = canvasGeometry.sourcePoint(forOutput: n, imageSize: sourceImageSize)
+            measureInputBalance(at: source)
+        }
         else if curvePickerActive { curvePickerActive = false; addCurvePoint(at: n) }
         else if let id = maskColorPick { maskColorPick = nil; pickMaskColor(id, at: n) }
     }
@@ -3303,7 +3557,8 @@ final class Session: CanvasHost {
                     as: SetParamsResponse.self)
                 guard self.serviceSessionID == sid, self.selection != nil else { return }
                 let key = self.selection.flatMap { self.residentPrintKey(for: $0, params: self.scheduler.sent, tier: .live) }
-                if let rr = try? await self.client.render(.reprint, RenderRequest(sessionID: sid)) {
+                if let rr = try? await self.client.render(.reprint, RenderRequest(sessionID: sid,
+                    includePictureMask: self.scheduler.sent.filmEdge.effective && self.pair == nil)) {
                     guard self.serviceSessionID == sid else { return }
                     self.applyRender(rr, generation: self.serviceGeneration, cacheKey: key)
                 }
@@ -3332,6 +3587,7 @@ final class Session: CanvasHost {
     /// has already made a pairing of their own. The film list's rule, here so
     /// the agent layer (RFC-026) chooses a film exactly as a click does.
     func selectFilmStock(_ id: String) {
+        let original = params
         var p = params
         p.filmStock = id
         if let target = catalog.stock(id)?.targetPrint,
@@ -3350,6 +3606,9 @@ final class Session: CanvasHost {
         // was — which is the point: coming back to a negative restores the
         // paper rather than landing on a default.
         applyFilmStageRule()
+        if params == original, let selection, frameStates[selection] == .unprocessed {
+            requestPrint()
+        }
     }
 
     /// Choosing a film decides whether there is a print stage at all.
@@ -3384,8 +3643,24 @@ final class Session: CanvasHost {
     // the engine side, and `CIRAWFilter` on the decode side. No route and no
     // parameter was added for any of it.
 
-    /// The AE Method pill: the four metering intents plus `Custom`, which is
-    /// the meter switched off (`AEMethod`).
+    /// The switch gates the exposure controls without overwriting their stored values.
+    var simulatesCapture: Bool {
+        get { selection != nil && params.simulateCapture }
+        set {
+            guard selection != nil, newValue != params.simulateCapture else { return }
+            lastUndoAt = .distantPast
+            var p = params
+            p.simulateCapture = newValue
+            params = p
+            retargetSolvedEV()
+            lastUndoAt = .distantPast
+            if newValue {
+                scheduleLatitudeRefresh()
+                resolvePendingPlacement()
+            }
+        }
+    }
+
     var aeMethod: AEMethod {
         get {
             // On a pair: the picked frame's own meter.
@@ -3398,6 +3673,7 @@ final class Session: CanvasHost {
             return AEMethod.of(params)
         }
         set {
+            latitude.showsExposureHint = false
             guard newValue != aeMethod else { return }
             if let side = focusSide, pair != nil {
                 var p = FilmParams.default
@@ -3650,7 +3926,7 @@ final class Session: CanvasHost {
     /// Undo needs no equivalent: it restores the whole `Sidecar`, `solvedEV`
     /// included, so the label comes back with the parameters that produced it.
     private func retargetSolvedEV() {
-        guard sidecar.params.autoExposure else {
+        guard sidecar.params.simulateCapture, sidecar.params.autoExposure else {
             sidecar.solvedEV = nil
             scheduleSave()
             return
@@ -3752,7 +4028,7 @@ final class Session: CanvasHost {
     /// (HANDOFF §4). The value comes from `solve(target:"exposure")` after
     /// `open` and is stored in the sidecar.
     var solvedEVLabel: String? {
-        guard let ev = sidecar.solvedEV else { return nil }
+        guard params.simulateCapture, let ev = sidecar.solvedEV else { return nil }
         return String(format: "auto %+.1f EV", ev)
     }
 
@@ -3915,17 +4191,20 @@ final class Session: CanvasHost {
     /// keeps a dragged slider from starting one per step; the generation is
     /// what keeps a slow render from landing on a frame or a grade the user
     /// has moved on from.
-    private func scheduleFullRender() {
+    private func scheduleFullRender(exposure: Bool = false) {
         fullTask?.cancel()
         fullTask = nil
         fullPending = false
-        guard wantsFullRender, let url = selection, let sid = serviceSessionID else { return }
+        guard latitude.exposureDraft == nil, latitude.pendingExposure == nil,
+              wantsFullRender, let url = selection, let sid = serviceSessionID else { return }
         fullGeneration += 1
         let gen = fullGeneration
+        exposureFullGeneration = exposure ? gen : nil
         fullTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(Session.fullRenderDebounceMs))
             guard let self, !Task.isCancelled, gen == self.fullGeneration else { return }
             await self.renderFullRender(for: url, sessionID: sid, generation: gen)
+            if self.exposureFullGeneration == gen { self.exposureFullGeneration = nil }
         }
     }
 
@@ -3984,7 +4263,9 @@ final class Session: CanvasHost {
         // go idle and ask again, rather than dropping it.
         guard !busy, !scheduler.pending, selection == url, serviceSessionID == sid,
               gen == fullGeneration, wantsFullRender else {
-            if selection == url, serviceSessionID == sid { scheduleFullRender() }
+            if selection == url, serviceSessionID == sid {
+                scheduleFullRender(exposure: exposureFullGeneration == gen)
+            }
             return
         }
         fullPending = true
@@ -4007,7 +4288,8 @@ final class Session: CanvasHost {
         defer { fullPending = false }
         do {
             let outcome = try await client.render(.reprint,
-                RenderRequest(sessionID: sid, tier: "full"))
+                RenderRequest(sessionID: sid, tier: "full",
+                    includePictureMask: scheduler.sent.filmEdge.effective && pair == nil))
             let r = outcome.response
             // A render already committed to the engine outlives a cancelled
             // `fullTask`, and a reopen (a white-balance change) moves neither
@@ -4032,6 +4314,7 @@ final class Session: CanvasHost {
                 sourceHeight: sourceSize.map { Int($0.height.rounded()) },
                 for: url
             )
+            renderer.exposurePreviewMask = outcome.pictureMask
             renderer.setFullRender(tex)
             // The canvas is the frame at its own resolution now, which is the
             // whole point: nothing on screen is interpolated any more.
@@ -4115,7 +4398,7 @@ final class Session: CanvasHost {
             status = action
             return
         }
-        if current.decode != previous.decode {
+        if current.renderDecode != previous.renderDecode || current.requiresInputReopen(for: previous.params, pair: pair != nil) {
             previewSoft = true
             scheduleReopen()
         } else {
@@ -4131,8 +4414,12 @@ final class Session: CanvasHost {
     var canPasteSettings: Bool { clipboard != nil && selection != nil && !batchExporting }
 
     var syncTargets: [URL] { selectedFrames.filter { $0 != selection } }
+    var showsSelectionSync: Bool {
+        inspectorTab != .presets && picked.count > 1 && selection.map(picked.contains) == true
+    }
+
     var canSyncSettings: Bool {
-        !batchExporting && selection != nil && !clipboardGroups.isEmpty && !syncTargets.isEmpty
+        !batchExporting && selection.map(picked.contains) == true && !syncItems.isEmpty && !syncTargets.isEmpty
     }
 
     /// Sync takes a fresh snapshot, never the older clipboard. The source is
@@ -4140,11 +4427,11 @@ final class Session: CanvasHost {
     /// Offline targets use the same sidecar/cache path as a settings paste.
     func syncSettings() {
         guard canSyncSettings, let source = selection else { return }
-        let clip = SettingsClip(groups: clipboardGroups, settings: sidecar,
-                                sourceName: source.lastPathComponent)
+        let snapshot = DevelopPreset(name: source.lastPathComponent, source: sidecar, items: syncItems)
+        let clip = snapshot.clip
         var written = 0, failed = 0
         for url in syncTargets {
-            switch pasteOffline(clip, to: url) {
+            switch pasteOffline(clip, to: url, preset: snapshot) {
             case .written: written += 1
             case .failed: failed += 1
             case .unchanged: break
@@ -4210,7 +4497,7 @@ final class Session: CanvasHost {
         for url in targets where url != current {
             if pasteOffline(preset.clip, to: url, preset: preset) == .failed { failures += 1 }
         }
-        if targets.contains(current) { _ = pasteLive(preset.clip, preset: preset) }
+        if targets.contains(current) { pasteLive(preset.clip, preset: preset) }
         activeDevelopPresetID = preset.id
         status = L("Applied preset", zh: "已应用预设") + " · " + preset.name + " · \(targets.count - failures)/\(targets.count)"
         if failures > 0 { status += L(" · Some photos failed to save", zh: " · 部分照片保存失败") }
@@ -4226,7 +4513,8 @@ final class Session: CanvasHost {
         guard let url = selection, !clipboardGroups.isEmpty else { return }
         clipboard = SettingsClip(groups: clipboardGroups, settings: sidecar,
                                  sourceName: url.lastPathComponent)
-        status = "Copied \(clipboardGroups.count) of \(ClipboardGroup.allCases.count) groups from \(url.lastPathComponent)."
+        status = L("Copied", zh: "已复制") + " · " + url.lastPathComponent + " · " +
+            ClipboardGroup.offered.filter { clipboardGroups.contains($0) }.map(\.title).joined(separator: " / ")
     }
 
     /// Write what the clipboard holds onto every paste target (RFC-027 §4).
@@ -4235,14 +4523,17 @@ final class Session: CanvasHost {
     func pasteSettings() {
         guard let clip = clipboard, let open = selection, !batchExporting else { return }
         let targets = pasteTargets
-        var written = 0
+        var written = 0, failed = 0
         for url in targets where url != open {
-            if pasteOffline(clip, to: url) == .written { written += 1 }
+            switch pasteOffline(clip, to: url) {
+            case .written: written += 1
+            case .failed: failed += 1
+            case .unchanged: break
+            }
         }
         if targets.contains(open), pasteLive(clip) { written += 1 }
-        status = written == 0
-            ? "Nothing to paste — the frames already have these settings."
-            : "Pasted \(clip.groups.count) group\(clip.groups.count == 1 ? "" : "s") onto \(written) frame\(written == 1 ? "" : "s")."
+        status = failed > 0 ? String(format: L(.clipSyncResult), written, failed)
+            : written > 0 ? String(format: L(.clipSyncDone), written) : L(.clipSyncNothing)
     }
 
     /// The paste on the frame on the canvas: one undo step, then each side
@@ -4251,13 +4542,17 @@ final class Session: CanvasHost {
     private func pasteLive(_ clip: SettingsClip, preset: DevelopPreset? = nil) -> Bool {
         let prior = sidecar
         let next = preset?.applied(to: prior, perspectiveAllowed: canCorrectPerspective) ?? clip.applied(to: prior, perspectiveAllowed: canCorrectPerspective)
-        guard next != sidecar else { return false }
-        pushUndo()
-        let decodeChanged = next.decode != sidecar.decode
+        // Identical settings can still mean "develop" on a fresh decode.
+        // Record pending film work on disk too, in case the next click moves away.
+        let needsFirstPrint = clip.groups.contains(.filmAndPaper) && prior.state == .unprocessed
+        guard next != prior || needsFirstPrint else { return false }
+        if next != prior { pushUndo() }
+        let decodeChanged = next.renderDecode != prior.renderDecode || prior.requiresInputReopen(for: next.params, pair: pair != nil)
         filmEdgeWillChange(from: prior.params, to: next.params)
         let framed = sidecar
         sidecar = next
-        if preset?.includesEffects == true { sidecar.geometry = framed.geometry; sidecar.heldCrop = framed.heldCrop }
+        if needsFirstPrint { sidecar.state = .stale }
+        if preset?.transfersEdge == true { sidecar.geometry = framed.geometry; sidecar.heldCrop = framed.heldCrop }
         pushLayer2(next.adjustments)
         if clip.groups.contains(.filmEffects) { recomputeFilmFormat(beforeOpen: true) }
         // The clip carries a Tone, so the label follows the paste the same way
@@ -4270,9 +4565,11 @@ final class Session: CanvasHost {
         let onlyGrade = pair == nil && next.params == prior.params && next.geometry == prior.geometry
             && next.decode == prior.decode && next.masks == prior.masks && next.noFilm == prior.noFilm
         if decodeChanged {
+            // The load following a re-decode must open the engine with the NEW pixels.
+            wantsDevelop = true
             previewSoft = true
             scheduleReopen()
-        } else if !onlyGrade {
+        } else if !onlyGrade || needsFirstPrint {
             requestPrint()
         }
         if !onlyGrade { markStale() }
@@ -4305,7 +4602,8 @@ final class Session: CanvasHost {
     private func pasteOffline(_ clip: SettingsClip, to url: URL, preset: DevelopPreset? = nil) -> SettingsWriteResult {
         let current = Sidecar.load(for: url) ?? Sidecar.newPhoto
         var next = preset?.applied(to: current, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased())) ?? clip.applied(to: current, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
-        guard next != current else { return .unchanged }
+        guard next != current || (clip.groups.contains(.filmAndPaper) && current.state == .unprocessed)
+        else { return .unchanged }
         next.state = .stale
         do {
             try next.save(for: url)
@@ -4350,15 +4648,17 @@ final class Session: CanvasHost {
         startClock()
         status = "Solving…"
         Task {
-            defer { busy = false }
+            defer { busy = false; solving = false }
             do {
                 // On a frame that is still only decoded, Solve is also the
                 // develop — and the session it returns is the one to solve.
                 guard let sid = await ensureDeveloped(), serviceSessionID == sid else { return }
+                solving = true
                 try await solveFilterPack(sessionID: sid)
                 guard serviceSessionID == sid else { return }
                 let key = selection.flatMap { residentPrintKey(for: $0, params: scheduler.sent, tier: .live) }
-                let rr = try await client.render(.reprint, RenderRequest(sessionID: sid))
+                let rr = try await client.render(.reprint, RenderRequest(sessionID: sid,
+                    includePictureMask: scheduler.sent.filmEdge.effective && pair == nil))
                 guard serviceSessionID == sid else { return }
                 applyRender(rr, generation: serviceGeneration, cacheKey: key)
                 status = "Solved  ·  reprint \(Int(rr.response.elapsedMs)) ms"
@@ -4379,7 +4679,8 @@ final class Session: CanvasHost {
     /// session once the pack has been re-solved, so its generation is reopened
     /// rather than trusted.
     private func solveFilterPack(sessionID sid: String) async throws {
-        _ = try await client.call(.solve, SolveRequest(sessionID: sid, target: "both"),
+        let target = params.simulateCapture ? "both" : "filter_pack"
+        _ = try await client.call(.solve, SolveRequest(sessionID: sid, target: target),
                                   as: SolveResponse.self)
         guard serviceSessionID == sid else { return }
         var p = params
@@ -4393,6 +4694,7 @@ final class Session: CanvasHost {
     /// The Python process can die; `ServiceClient.start()` is idempotent, so a
     /// restart is a stop and a reload from the sidecar (HANDOFF §5).
     func restartService() {
+        resetLatitudeExposurePreview()
         loadTask?.cancel()
         // A develop in flight belongs to the engine that is being stopped.
         developTask?.cancel(); developTask = nil
@@ -4787,6 +5089,8 @@ extension Session {
             noteFailure(error, operation: "pair", frame: url.lastPathComponent)
             return
         }
+        let exposureChanged = p.left?.exposureEV != pair?.left?.exposureEV ||
+            p.right?.exposureEV != pair?.right?.exposureEV
         pair = p
         pairRightExif = p.right.flatMap { EXIFReadout.read($0.url) }
         exif = EXIFReadout.read(p.left?.url ?? url)
@@ -4806,6 +5110,7 @@ extension Session {
             schedulePairReopen()
         } else {
             pairExposureTask?.cancel()
+            exposureReopenID = exposureChanged ? UUID() : nil
             pairExposureTask = Task {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, selection == url else { return }
@@ -4888,7 +5193,7 @@ extension Session {
     /// metered once (for its frame, decode and intent) and the reading is
     /// kept in the pair's file.
     func pairExposure(_ d: DecodedImage, for url: URL) async throws -> [HalfFramePair.Side: Double]? {
-        guard var p = pair, let layout = pairLayout(for: d.pixelSize) else { return nil }
+        guard params.simulateCapture, var p = pair, let layout = pairLayout(for: d.pixelSize) else { return nil }
         let pairMethod = sidecar.params.autoExposureMethod
         var stops: [HalfFramePair.Side: Double] = [:]
         var metered = false
@@ -5439,6 +5744,87 @@ extension Session {
 
     var focusHole: HalfFramePair.Hole? { focusSide.flatMap { pair?[$0] } }
 
+    nonisolated static let filmExposureRange: ClosedRange<Double> = -4...4
+
+    func beginLatitudeExposureDrag() -> Bool {
+        guard latitudeExposureEnabled, latitude.exposureDraft == nil,
+              presentedLatitudeExposure != nil, serviceSessionID != nil else { return false }
+        latitude.exposureDraft = filmExposure
+        fullTask?.cancel()
+        fullTask = nil
+        fullPending = false
+        fullGeneration += 1
+        return true
+    }
+
+    func previewLatitudeExposure(_ ev: Double) {
+        guard latitude.exposureDraft != nil else { return }
+        let target = ev.clamped(to: Self.filmExposureRange)
+        guard target != latitude.exposureDraft else { return }
+        latitude.showsExposureHint = true
+        latitude.exposureDraft = target
+        canvasLog("latitude draft t=\(ProcessInfo.processInfo.systemUptime) ev=\(target)")
+        guard exposurePreviewTask == nil, let id = serviceSessionID else { return }
+        // At most one print in flight. Each pass reads the latest slider
+        // position, discarding intermediate requests rather than queuing them.
+        let generation = serviceGeneration
+        exposurePreviewTask = Task { [weak self, client] in
+            defer { if !Task.isCancelled { self?.exposurePreviewTask = nil } }
+            do {
+                try await Task.sleep(for: .milliseconds(16))
+                while let self, !Task.isCancelled, self.serviceGeneration == generation,
+                      let ev = self.latitude.exposureDraft, ev != self.previewedExposure {
+                    let result = try await client.exposurePreview(sessionID: id, ev: ev)
+                    guard !Task.isCancelled, self.serviceGeneration == generation,
+                          self.serviceSessionID == id, self.latitude.exposureDraft != nil,
+                          let texture = result.texture else { return }
+                    self.renderer.exposureDraftTexture = texture
+                    self.previewedExposure = ev
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                canvasLog("exposure preview: \(error)")
+            }
+        }
+    }
+
+    func endLatitudeExposureDrag(commit: Bool) {
+        guard let ev = latitude.exposureDraft else { return }
+        latitude.exposureDraft = nil
+        exposurePreviewTask?.cancel()
+        exposurePreviewTask = nil
+        if commit, ev != filmExposure {
+            latitude.pendingExposure = ev
+            canvasLog("latitude commit t=\(ProcessInfo.processInfo.systemUptime) ev=\(ev)")
+            filmExposure = ev
+        } else {
+            discardExposureDraft()
+            if previewSoft { scheduleFullRender() }
+        }
+    }
+
+    private func discardExposureDraft() {
+        exposurePreviewTask?.cancel()
+        exposurePreviewTask = nil
+        previewedExposure = nil
+        if renderer.exposureDraftTexture != nil { renderer.exposureDraftTexture = nil }
+    }
+
+    private func resetLatitudeExposurePreview() {
+        latitude.exposureDraft = nil
+        latitude.pendingExposure = nil
+        discardExposureDraft()
+    }
+
+    private func clearLatitudeCanvas() {
+        exposureReopenID = nil
+        resetLatitudeExposurePreview()
+        presentedLatitudeExposure = nil
+        renderer.exposurePreviewMask = nil
+        renderer.exposurePreviewRequiresMask = false
+    }
+
     /// Film Exposure as the Input / Camera section shows it: a frame's own
     /// (`exposure_compensation_ev`), or on a pair the picked frame's.
     var filmExposure: Double {
@@ -5446,6 +5832,10 @@ extension Session {
         set {
             if let side = focusSide, pair != nil { setHoleExposure(side, newValue); return }
             var p = params
+            // A cached print can be visible before there's a session for live drafts.
+            if serviceSessionID == nil, selection != nil, newValue != p.exposureCompensationEV {
+                exposureReopenID = UUID()
+            }
             p.exposureCompensationEV = newValue
             params = p
         }

@@ -329,6 +329,17 @@ final class HalfFramePairTests: XCTestCase {
         let print = try XCTUnwrap(session.renderer.live)
         XCTAssertEqual(Double(print.width) / Double(print.height), decoded.width / decoded.height, accuracy: 0.01,
                        "the print is the piece")
+        // Direct mode leaves both holes alone. Switching modes must re-upload
+        // the strip because each hole's gain is baked before the engine opens.
+        XCTAssertFalse(session.simulatesCapture)
+        XCTAssertEqual(session.pairMeterRuns, 0)
+        XCTAssertNil(session.pair?.left?.meteredEV)
+        let directSession = session.serviceSessionIDForExport
+        session.simulatesCapture = true
+        try await waitUntil("both holes to be metered", timeout: 60) {
+            session.serviceSessionIDForExport != nil && session.serviceSessionIDForExport != directSession
+                && session.pairMeterRuns == 2 && !session.working
+        }
         // Each hole was metered alone, and the readings are kept with the pair.
         let kept = try XCTUnwrap(HalfFramePair.load(pairURL))
         let l = try XCTUnwrap(kept.left?.meteredEV), r = try XCTUnwrap(kept.right?.meteredEV)
@@ -473,6 +484,7 @@ final class HalfFramePairTests: XCTestCase {
         s.pairLayer = .right
         XCTAssertEqual(s.focusSide, .right)
         s.filmExposure = 1
+        XCTAssertEqual(s.canvasStage, .exposure)
         XCTAssertEqual(s.pair?.right?.exposureEV, 1)
         XCTAssertEqual(s.pair?.left?.exposureEV, 0)
         XCTAssertEqual(s.sidecar.params.exposureCompensationEV, 0, "the strip's own exposure moved")

@@ -81,7 +81,7 @@ struct CanvasUniforms {
     var magnification: Float = 1
     var geometry = Geometry.Uniform()
     var editingCrop: UInt32 = 0
-    var checker: UInt32 = 0
+    var showClipping: UInt32 = 0
     /// 0 off · 1 split · 2 before-only. See `CompareMode`.
     var compare: UInt32 = 0
     /// Where the split sits, 0…1 across the output.
@@ -91,6 +91,8 @@ struct CanvasUniforms {
     /// is what keeps the frame still: while it is the crop's centre the
     /// photo turns under a level frame. Only read while `editingCrop != 0`.
     var pivot = SIMD2<Float>(0.5, 0.5)
+    var exposurePreviewGain: Float = 1
+    var exposurePreviewMasked: UInt32 = 0
     /// xy = origin, zw = extent of the cropped photo on the sheet (zero when off).
     var paperPhotoRect = SIMD4<Float>.zero
 
@@ -173,6 +175,14 @@ final class Renderer: NSObject {
     /// "Don't apply film simulation" (`Sidecar.noFilm`): Layer 2 runs on the
     /// decode instead of the print.
     var noFilm = false { didSet { if oldValue != noFilm { layer2Dirty = true; needsDraw?() } } }
+    /// Canvas only. Leave the committed print and export inputs untouched.
+    var exposureDraftTexture: MTLTexture? {
+        didSet { layer2Dirty = true; needsDraw?() }
+    }
+    private var canvasInput: MTLTexture? {
+        if !noFilm, !editingCrop, let exposureDraftTexture { return exposureDraftTexture }
+        return graded
+    }
     /// What Layer 2 grades: the print, or the decode when the film is off.
     var graded: MTLTexture? { noFilm ? (original ?? base) : base }
     /// The display decode at the frame's **own** resolution — Apple's
@@ -242,6 +252,10 @@ final class Renderer: NSObject {
     }
 
     var viewport = ViewportState()
+    var showPointRange = false { didSet {
+        if oldValue != showPointRange { layer2Dirty = true; needsDraw?() }
+    } }
+    var showClipping = false { didSet { if oldValue != showClipping { needsDraw?() } } }
     var showOriginal = false { didSet { if oldValue != showOriginal { needsDraw?() } } }
     /// Split-view before/after. Independent of `showOriginal`: holding Space
     /// while a split is up shows the whole original, and releasing it returns
@@ -620,7 +634,7 @@ final class Renderer: NSObject {
         return device.makeTexture(descriptor: d)
     }()
 
-    private func encodeLayer2(_ cb: MTLCommandBuffer, src: MTLTexture, dst: MTLTexture) {
+    private func encodeLayer2(_ cb: MTLCommandBuffer, src: MTLTexture, dst: MTLTexture, canvas: Bool = false, override: HSLUniforms? = nil) {
         guard let enc = cb.makeComputeCommandEncoder() else { return }
         enc.setComputePipelineState(layer2Pipeline)
         enc.setTexture(src, index: 0)
@@ -632,7 +646,8 @@ final class Renderer: NSObject {
         u.inputDecode = decode ? 1 : 0
         enc.setTexture(cineonTable, index: 4)
         enc.setBytes(&u, length: MemoryLayout<Layer2Uniforms>.stride, index: 0)
-        var globalHSL = hsl
+        var globalHSL = override ?? hsl
+        if canvas && showPointRange && globalHSL.sampleRGB.w > 0 { globalHSL.mode = 1 }
         enc.setBytes(&globalHSL, length: MemoryLayout<HSLUniforms>.stride, index: 4)
         var list = Array(masks.prefix(EditMask.maxCount))
         var count = UInt32(list.count)
@@ -882,6 +897,12 @@ final class Renderer: NSObject {
     /// render would draw 5.2× too large — which is exactly what the first
     /// capture of this path showed: a black canvas, because only a corner of
     /// the magnified image was on screen.
+    var exposurePreviewGain: Float = 1 {
+        didSet { if oldValue != exposurePreviewGain { needsDraw?() } }
+    }
+    var exposurePreviewMask: MTLTexture?
+    var exposurePreviewRequiresMask = false
+
     private func canvasUniforms(shown: MTLTexture?, viewportSize: CGSize, backingScale: CGFloat) -> CanvasUniforms {
         var u = CanvasUniforms()
         u.viewportSize = SIMD2(Float(viewportSize.width), Float(viewportSize.height))
@@ -917,8 +938,13 @@ final class Renderer: NSObject {
         }
         u.editingCrop = editingCrop ? 1 : 0
         u.compare = compareMode.rawValue
+        u.showClipping = showClipping && !showOriginal && !editingCrop ? 1 : 0
         u.compareSplit = comparePosition
         u.pivot = SIMD2(Float(cropPivot.x), Float(cropPivot.y))
+        if !showOriginal, !noFilm, !editingCrop, !exposurePreviewRequiresMask || exposurePreviewMask != nil {
+            u.exposurePreviewGain = exposurePreviewGain
+            u.exposurePreviewMasked = exposurePreviewRequiresMask ? 1 : 0
+        }
         return u
     }
 
@@ -942,7 +968,7 @@ final class Renderer: NSObject {
             return
         }
         var shown: MTLTexture? = nil
-        if let base = graded {
+        if let base = canvasInput {
             if showOriginal, let original {
                 shown = original
                 // The plot follows the picture: Space and the split's left
@@ -954,7 +980,7 @@ final class Renderer: NSObject {
                 // change when its contents do; the histogram has to be told.
                 let gradeChanged = layer2Dirty
                 if gradeChanged {
-                    encodeLayer2(cb, src: base, dst: dst)
+                    encodeLayer2(cb, src: base, dst: dst, canvas: true)
                     layer2Dirty = false
                 }
                 // The histogram is taken of **what the canvas draws** —
@@ -977,19 +1003,19 @@ final class Renderer: NSObject {
         // the intervals are the frame intervals.
         let t = ProcessInfo.processInfo.systemUptime
         log(String(format: "t=%.6f base=%@ shown=%@ full=%@ scale=%f offset=(%.2f, %.2f) " +
-                   "drawable=(%.0f, %.0f) bounds=(%.2f, %.2f) vp=(%.2f, %.2f) bs=%.1f",
+                   "drawable=(%.0f, %.0f) bounds=(%.2f, %.2f) vp=(%.2f, %.2f) bs=%.1f exposureGain=%.4f",
                    t, base.map { "\($0.width)x\($0.height)" } ?? "nil", "\(shown != nil)",
                    "\(showsFullRender)", viewport.scale, viewport.offset.x, viewport.offset.y,
                    view.drawableSize.width, view.drawableSize.height,
                    view.bounds.width, view.bounds.height,
                    viewport.viewport.width, viewport.viewport.height,
-                   view.window?.backingScaleFactor ?? -1))
+                   view.window?.backingScaleFactor ?? -1, u.exposurePreviewGain))
         rpd.colorAttachments[0].loadAction = .clear
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: Double(u.surroundGray), green: Double(u.surroundGray), blue: Double(u.surroundGray), alpha: 1)
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return }
         if let shown {
             encodeQuad(enc, pipeline: quadPipelineDrawable, image: shown, before: before ?? shown,
-                       paper: paperTexture, uniforms: &u)
+                       mask: exposurePreviewMask ?? shown, paper: paperTexture, uniforms: &u)
         }
         enc.endEncoding()
         cb.present(drawable)
@@ -997,12 +1023,13 @@ final class Renderer: NSObject {
     }
 
     private func encodeQuad(_ enc: MTLRenderCommandEncoder, pipeline: MTLRenderPipelineState,
-                            image: MTLTexture, before: MTLTexture,
+                            image: MTLTexture, before: MTLTexture, mask: MTLTexture,
                             paper: MTLTexture?, uniforms: inout CanvasUniforms) {
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentTexture(image, index: 0)
         enc.setFragmentTexture(before, index: 1)
-        enc.setFragmentTexture(paper ?? image, index: 2)
+        enc.setFragmentTexture(mask, index: 2)
+        enc.setFragmentTexture(paper ?? image, index: 3)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
     }
@@ -1025,11 +1052,34 @@ final class Renderer: NSObject {
         u.magnification = 0
         u.geometry = geometry.uniform(for: source)
         u.setPaper(style, photo: geometry.outputSize(for: source))
-        encodeQuad(enc, pipeline: quadPipelineOffscreen, image: src, before: src, paper: paper, uniforms: &u)
+        encodeQuad(enc, pipeline: quadPipelineOffscreen, image: src, before: src, mask: src, paper: paper, uniforms: &u)
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
         return cb.status == .completed
+    }
+
+    /// Only dispatch nine threads. Sampling a 45 MP frame must not allocate another full print.
+    func pointSample(at n: CGPoint) -> SIMD3<Float>? {
+        guard let src = graded, layer2.enabled != 0,
+              (0...1).contains(n.x), (0...1).contains(n.y),
+              let dst = store.makeWritable(width: 3, height: 3),
+              let cb = queue.makeCommandBuffer() else { return nil }
+        var pick = hsl
+        pick.mode = 2
+        pick.detail.z = Float(min(src.width-1, Int(n.x * CGFloat(src.width))))
+        pick.detail.w = Float(min(src.height-1, Int(n.y * CGFloat(src.height))))
+        encodeLayer2(cb, src: src, dst: dst, override: pick)
+        cb.commit()
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { return nil }
+        var pixels = [UInt16](repeating: 0, count: 36)
+        dst.getBytes(&pixels, bytesPerRow: 24, from: MTLRegionMake2D(0, 0, 3, 3), mipmapLevel: 0)
+        var sum = SIMD3<Float>.zero
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            sum += SIMD3(Float(pixels[i]), Float(pixels[i+1]), Float(pixels[i+2]))
+        }
+        return sum / (9 * 65535)
     }
 
     /// Run Layer 2 over any texture synchronously. Used by export at full
@@ -1153,8 +1203,8 @@ final class Renderer: NSObject {
             // The capture is of the original, so the plot it carries must be
             // the original's too (the same swap `draw` makes).
             encodeHistogram(cb, src: original)
-        } else if let base = graded, let dst = ensureAdjusted(for: base) {
-            encodeLayer2(cb, src: base, dst: dst)
+        } else if let base = canvasInput, let dst = ensureAdjusted(for: base) {
+            encodeLayer2(cb, src: base, dst: dst, canvas: true)
             layer2Dirty = false
             shown = dst
             encodeHistogram(cb, src: dst)
@@ -1169,7 +1219,7 @@ final class Renderer: NSObject {
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
         if let shown {
             encodeQuad(enc, pipeline: quadPipelineOffscreen, image: shown, before: before ?? shown,
-                       paper: paperTexture, uniforms: &u)
+                       mask: exposurePreviewMask ?? shown, paper: paperTexture, uniforms: &u)
         }
         enc.endEncoding()
         cb.commit()

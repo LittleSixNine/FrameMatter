@@ -41,7 +41,7 @@ struct Layer2Uniforms {           // must match Adjustments.swift
     uint inputDecode;
 };
 
-struct HSLUniforms { float4 bands[8]; uint active; float vibrance; uint mixerActive; uint pad; float4 mixR; float4 mixG; float4 mixB; };
+struct HSLUniforms { float4 bands[8]; uint active; float vibrance; uint mixerActive; uint mode; float4 sampleRGB, widths, shift, detail; float4 splitBalance; float4 mixR; float4 mixG; float4 mixB; };
 
 struct GeometryUniform {           // must match Geometry.Uniform in Geometry.swift
     float2 centre;                // crop centre, normalised to the source
@@ -63,10 +63,12 @@ struct CanvasUniforms {           // must match Renderer.swift
     float magnification;          // device pixels per *source texture* pixel
     GeometryUniform geometry;
     uint editingCrop;             // show the whole frame, dim outside the crop
-    uint checker;                 // draw a soft focus frame (unused)
+    uint showClipping;            // canvas only, never export
     uint compare;                 // 0 off, 1 split, 2 before-only
     float compareSplit;           // split position, 0…1 across the *output*
     float2 pivot;                 // crop tool's edit-space pivot, source-normalised
+    float exposurePreviewGain;
+    uint exposurePreviewMasked;
     float4 paperPhotoRect;
 };
 
@@ -271,25 +273,53 @@ static inline float maskCoverage(constant MaskUniform &m, float2 uv, float3 rgb,
 /// tone scale and a vignette is a lens, and neither means anything applied to
 /// a region.
 // HSL on the encoded working-space RGB. Circular smooth interpolation avoids seams at red.
-static inline float3 layer2HSL(float3 source, constant HSLUniforms &u) {
-    if (u.active == 0) return source;
+static inline float3 hslCoordinates(float3 source) {
     float3 c = saturate(source);
     float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));
     float d = hi - lo;
-    if (d <= 1e-5) return source;
+    if (d <= 1e-5) return float3(0, 0, lo);
     float l = (hi + lo) * 0.5;
     float s = d / max(1e-5f, 1.0f - abs(2.0f*l - 1.0f));
     float h = hi == c.r ? (c.g-c.b)/d : (hi == c.g ? (c.b-c.r)/d+2.0f : (c.r-c.g)/d+4.0f);
     h = fract(h / 6.0f + 1.0f);
+    return float3(h, s, l);
+}
+
+static inline float3 layer2HSL(float3 source, constant HSLUniforms &u) {
+    bool overlay = u.mode == 1;
+    bool point = u.sampleRGB.w > 0 && (overlay || any(u.shift.xyz != 0));
+    if (!point && u.active == 0) return source;
+    float3 c = saturate(source);
+    float d = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    if (d <= 1e-5f) return overlay ? float3(0) : source;
+    float3 hsl = hslCoordinates(c);
+    float h = hsl.x, s = hsl.y, l = hsl.z;
+    float weight = 0;
+    if (point) {
+        float3 distance = abs(hsl - hslCoordinates(u.sampleRGB.rgb));
+        distance.x = min(distance.x, 1.0f - distance.x);
+        float3 w = 1.0f - smoothstep(float3(0), u.widths.xyz, distance);
+        weight = w.x * w.y * w.z * smoothstep(0.005f, 0.05f, d);
+        if (overlay) return float3(weight);
+    }
     constexpr float anchors[9] = {0, 30, 60, 120, 180, 240, 270, 300, 360};
     uint i = 0; float degrees = h * 360.0f;
     while (i < 7 && degrees >= anchors[i+1]) ++i;
     float t = smoothstep(anchors[i], anchors[i+1], degrees);
     float3 a = mix(u.bands[i].xyz, u.bands[(i+1)%8].xyz, t);
+    if (weight > 0) {
+        a += weight * u.shift.xyz;
+        a.yz = clamp(a.yz, -1.0f, 1.0f);
+    }
     if (all(a == float3(0))) return source;
     h = fract(h + a.x + 1.0f);
-    s = a.y >= 0 ? mix(s, 1.0f, a.y) : s*(1.0f+a.y);
-    l = a.z >= 0 ? mix(l, 1.0f, a.z) : l*(1.0f+a.z);
+    // Scale existing colour. Positive gain tapers towards the gamut boundary
+    // and never promotes a tiny colour cast to a fixed saturation floor.
+    s += a.y * s * (a.y > 0.0f ? 1.0f - s : 1.0f);
+    // Weight by original RGB chroma, not HSL saturation (even a nearly
+    // white pixel can have S=1). Fade grain-sized chroma smoothly to grey.
+    // d <= 2*min(l,1-l), so both ends retain headroom even at full scale.
+    l += 0.45f * a.z * d * smoothstep(0.0f, 0.06f, d);
     float3 wheel = saturate(abs(fract(h + float3(0, 2.0f/3.0f, 1.0f/3.0f))*6.0f-3.0f)-1.0f);
     return l + (wheel-0.5f)*(1.0f-abs(2.0f*l-1.0f))*s + (source - c);
 }
@@ -311,7 +341,9 @@ static inline float3 layer2Tone(float3 c, constant Layer2Uniforms &u) {
     }
     // 3. highlights / shadows — tone-region masks on luma, measured from
     // mid-grey rather than from 0.5 (D1)
-    float l = tonePosition(luma(c), u.midGrey);
+    // Allow over-range RGB to reach later stages, but keep the weights
+    // bounded. Squaring an extrapolated position can invert bright whites.
+    float l = saturate(tonePosition(luma(c), u.midGrey));
     if (u.shadows != 0.0) {
         float w = (1.0 - l); w = w * w;
         c += u.shadows * 0.25 * w * (1.0 - c);
@@ -339,6 +371,60 @@ static inline float3 layer2Tone(float3 c, constant Layer2Uniforms &u) {
     return c;
 }
 
+// Sample the same decoded print for both the centre and its neighbourhood.
+static inline float3 printRGB(texture2d<float, access::read> src, texture3d<float> lut,
+                              int2 p, bool decode) {
+    int2 last = int2(src.get_width(), src.get_height()) - 1;
+    float3 c = src.read(uint2(clamp(p, int2(0), last))).rgb;
+    if (!decode) return c;
+    constexpr sampler linearLUT(filter::linear, address::clamp_to_edge, coord::normalized);
+    float n = float(lut.get_width());
+    return lut.sample(linearLUT, (saturate(c) * (n - 1.0f) + 0.5f) / n).rgb;
+}
+
+// Spatial contrast on luminance. Suppress large steps across silhouettes
+// and small variations in grain. Scale radii with the rendered long edge.
+static inline float3 localDetail(texture2d<float, access::read> src, texture3d<float> lut,
+                                int2 p, bool decode, float3 c, float2 amounts) {
+    float y = luma(c);
+    if (y <= 0 || y >= 1) return c;
+    float scale = float(max(src.get_width(), src.get_height())) / 3000.0f;
+    float delta = 0;
+    for (int band = 0; band < 2; ++band) {
+        if (amounts[band] == 0) continue;
+        float radius = max(1.0f, scale * (band == 0 ? 18.0f : 2.0f));
+        float sum = 0, total = 1;
+        for (int j = -2; j <= 2; ++j) for (int i = -2; i <= 2; ++i) {
+            if (i == 0 && j == 0) continue;
+            int2 q = p + int2(round(float2(i,j) * radius));
+            float diff = y - luma(printRGB(src, lut, q, decode));
+            float w = exp2(-0.55f * float(i*i+j*j) - 64.0f * diff * diff);
+            sum += diff * w;
+            total += w;
+        }
+        float hp = sum / total;
+        float limit = band == 0 ? 0.08f : 0.04f;
+        delta += amounts[band] * limit * tanh(hp / limit) * smoothstep(0.002f, 0.018f, abs(hp));
+    }
+    return c * (1.0f + delta * 4.0f * (1.0f - y));
+}
+
+static inline float3 sharpenOutput(texture2d<float, access::read> src, int2 p, float amount) {
+    int2 last = int2(src.get_width(), src.get_height()) - 1;
+    float3 c = src.read(uint2(p)).rgb;
+    float y = luma(c), sum = 0;
+    float2 gradient = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        float v = luma(src.read(uint2(clamp(p + int2(i,j), int2(0), last))).rgb);
+        float w = float((2-abs(i))*(2-abs(j)));
+        gradient += float2(i,j) * (v*w*0.25f);
+        sum += v*w;
+    }
+    float edge = smoothstep(0.025f, 0.14f, length(gradient));
+    float hp = clamp(y - sum/16.0f, -0.04f, 0.04f);
+    return c + amount * hp * edge * (4.0f * y * (1.0f-y));
+}
+
 kernel void layer2(texture2d<float, access::read> src [[texture(0)]],
                    texture2d<float, access::write> dst [[texture(1)]],
                    texture2d<float> curves [[texture(2)]],
@@ -352,13 +438,13 @@ kernel void layer2(texture2d<float, access::read> src [[texture(0)]],
                    uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
-    float3 c = src.read(gid).rgb;
-    if (u.inputDecode != 0) {
-        // Trilinear between the grid's texel centres, as any .cube host does.
-        constexpr sampler lutSampler(filter::linear, address::clamp_to_edge, coord::normalized);
-        float n = float(inputLUT.get_width());
-        c = inputLUT.sample(lutSampler, (clamp(c, 0.0, 1.0) * (n - 1.0) + 0.5) / n).rgb;
+    if (hsl.mode == 3) {
+        dst.write(float4(sharpenOutput(src, int2(gid), hsl.detail.z), 1), gid);
+        return;
     }
+    int2 p = int2(gid);
+    if (hsl.mode == 2) p += int2(hsl.detail.zw) - 1;
+    float3 c = printRGB(src, inputLUT, p, u.inputDecode != 0);
     if (u.enabled == 0 && maskCount == 0) { dst.write(float4(c, 1), gid); return; }
 
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
@@ -376,6 +462,19 @@ kernel void layer2(texture2d<float, access::read> src [[texture(0)]],
     float3 masked = c;
 
     if (u.enabled != 0) {
+        if (any(hsl.detail.xy != 0))
+            c = localDetail(src, inputLUT, p, u.inputDecode != 0, c, hsl.detail.xy);
+        if (any(hsl.splitBalance != 0.0f)) {
+            // Meter before the correction so neither zone moves its own mask.
+            float tone = saturate(tonePosition(luma(c), u.midGrey));
+            float2 shift = hsl.splitBalance.xy * (1.0f - smoothstep(0.0f, 0.5f, tone))
+                         + hsl.splitBalance.zw * smoothstep(0.5f, 1.0f, tone);
+            float3 gain = float3(1.0f + 0.0018f * shift.x, 1.0f - 0.0012f * shift.y,
+                                 1.0f - 0.0018f * shift.x);
+            // Keep neutral mid-grey and the luminance of each affected pixel.
+            float oldY = luma(c), newY = luma(c * gain);
+            if (min(oldY, newY) > 1e-6f) c *= gain * (oldY / newY);
+        }
         c = layer2Tone(c, u);
         // SpektraLab 2.2.0 colour math; retain FrameMatter's existing CB/HSL order and ProPhoto space.
         if (hsl.vibrance != 0.0f) {
@@ -384,7 +483,9 @@ kernel void layer2(texture2d<float, access::read> src [[texture(0)]],
             float y = luma(c);
             c = y + (c - y) * max(1.0f + hsl.vibrance * (1.0f - sat), 0.0f);
         }
+        if (hsl.mode == 2) { dst.write(float4(c, 1), gid); return; }
         c = layer2HSL(c, hsl);
+        if (hsl.mode == 1) { dst.write(float4(c, 1), gid); return; }
         if (hsl.mixerActive != 0) { c = float3(dot(c, hsl.mixR.xyz), dot(c, hsl.mixG.xyz), dot(c, hsl.mixB.xyz)); }
         // 7. curves — luma, then RGB master, then per channel
         if (u.curvesActive != 0) {
@@ -496,7 +597,8 @@ vertex QuadOut canvasVertex(uint vid [[vertex_id]]) {
 fragment float4 canvasFragment(QuadOut in [[stage_in]],
                                texture2d<float> image [[texture(0)]],
                                texture2d<float> before [[texture(1)]],
-                               texture2d<float> paper [[texture(2)]],
+                               texture2d<float> pictureMask [[texture(2)]],
+                               texture2d<float> paper [[texture(3)]],
                                constant CanvasUniforms &u [[buffer(0)]])
 {
     // Below 100 % the image is minified: linear. At or above 100 % every
@@ -556,6 +658,16 @@ fragment float4 canvasFragment(QuadOut in [[stage_in]],
         c = (u.magnification >= 1.0) ? before.sample(near, suv).rgb : before.sample(lin, suv).rgb;
     } else {
         c = (u.magnification >= 1.0) ? image.sample(near, suv).rgb : image.sample(lin, suv).rgb;
+        if (u.exposurePreviewGain != 1.0f) {
+            const float picture = u.exposurePreviewMasked != 0u ? pictureMask.sample(lin, suv).r : 1.0f;
+            c *= mix(1.0f, u.exposurePreviewGain, picture);
+        }
+    }
+    // Flag the displayed working-space sample, before adding the paper border.
+    if (u.showClipping != 0u && !useBefore) {
+        float peak = max(c.r, max(c.g, c.b));
+        if (peak >= 1.0f) c = float3(1.0f, 0.16f, 0.10f);
+        else if (peak <= 0.0f) c = float3(0.12f, 0.35f, 1.0f);
     }
     if (u.editingCrop != 0 && u.geometry.active != 0 && !insideCrop(suv, u.geometry)) {
         c = mix(c, ground, 0.6);

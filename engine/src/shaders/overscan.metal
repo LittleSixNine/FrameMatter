@@ -742,6 +742,21 @@ kernel void spk_overscan_light(device const float* rgb [[buffer(0)]],
     out[3u * i + 2u] = r3.z;
 }
 
+kernel void spk_overscan_picture_mask(device const float* P [[buffer(0)]],
+                                      constant uint2& size [[buffer(1)]],
+                                      device uchar* mask [[buffer(2)]],
+                                      uint3 tid [[thread_position_in_grid]]) {
+    const uint i = tid.x;
+    if (i >= size.x * size.y) return;
+    const float2 stride = float2(P[P_CW], P[P_CH]) / float2(size);
+    const float2 pixel = (float2(i % size.x, i / size.x) + 0.5f) * stride - 0.5f;
+    const float2 st = canvas_to_film(pixel.x, pixel.y, P);
+    // Match the exposed opening. A mask-space inset leaves a visible unedited rim.
+    const float coverage = penumbra(exposure_gate_sdf(st, P), P[P_PENUMBRA]);
+    const float film = film_alpha(st, P);
+    mask[i] = uchar(round(255.0f * saturate(coverage) * step(0.999f, film)));
+}
+
 // Local user textures contain processed, assumed-sRGB RGB16 values, not spectral radiance.
 static float3 wide_sample(device const ushort* texture, uint w, uint h, float2 uv) {
     const float2 p = clamp(uv, 0.0f, 1.0f) * float2(w-1u, h-1u);

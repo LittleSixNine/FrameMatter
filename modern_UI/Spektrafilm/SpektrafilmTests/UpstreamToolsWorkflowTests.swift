@@ -65,7 +65,7 @@ final class UpstreamToolsWorkflowTests: XCTestCase {
         session.redo();XCTAssertEqual(session.adjustments,adjusted)
         XCTAssertEqual(session.log.records().filter { $0.message == "render" }.count,beforeRenderCount)
         session.flushSave();XCTAssertEqual(Sidecar.load(for:url)?.adjustments,adjusted)
-        XCTAssertFalse(session.clipboardGroups.contains(.postDev))
+        XCTAssertEqual(session.clipboardGroups, ClipboardGroup.copyDefaults)
         session.clipboardGroups=[.postDev];session.copySettings()
         session.adjustments=Adjustments();session.pasteSettings()
         XCTAssertEqual(session.adjustments,adjusted)
@@ -73,12 +73,18 @@ final class UpstreamToolsWorkflowTests: XCTestCase {
         XCTAssertEqual(session.renderer.hsl.mixerActive,1)
         session.geometry.crop = CropRect(x:0.1,y:0.15,width:0.6,height:0.7)
         session.geometry.quarterTurns = 1
+        try await ws.settle()
+        XCTAssertEqual(session.log.records().filter { $0.message == "render" }.count, beforeRenderCount,
+                       "downstream geometry acknowledgement must not render the film")
         let preview = try await ws.preview(to:root.appending(path:"agent-preview.jpg"),longEdge:512)
         let previewSource=try XCTUnwrap(CGImageSourceCreateWithURL(preview as CFURL,nil))
         let previewImage=try XCTUnwrap(CGImageSourceCreateImageAtIndex(previewSource,0,nil))
         let logical=session.renderer.logicalSize(forSource:session.sourceImageSize)
         XCTAssertEqual(Double(previewImage.width)/Double(previewImage.height),logical.width/logical.height,accuracy:0.01)
-        XCTAssertEqual(session.log.records().filter {$0.message == "render"}.count,beforeRenderCount,"downstream geometry acknowledgement must not render the film")
+        // Agent previews explicitly call Exporter.filePixels, which requests one full print.
+        let previewRenders = session.log.records().filter { $0.message == "render" }.dropFirst(beforeRenderCount)
+        XCTAssertEqual(previewRenders.count, 1)
+        XCTAssertEqual(previewRenders.first?.value("tier"), .string("full"))
         XCTAssertEqual(session.decodeCount,decodes)
 
         let store=ExportRecipeStore(url:root.appending(path:"recipes.json"))

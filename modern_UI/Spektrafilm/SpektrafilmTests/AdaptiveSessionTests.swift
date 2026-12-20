@@ -41,6 +41,112 @@ final class AdaptiveSessionTests: XCTestCase {
         return session
     }
 
+    func testDirectModeUsesOriginalWhiteBalanceAndCanRestoreCapture() async throws {
+        let url = try image()
+        var saved = Sidecar.newPhoto
+        saved.decode.inputBalance = BalanceShift(warmth: 60, tint: -10)
+        try saved.save(for: url)
+        let session = try await opened(url)
+        let middle = CGPoint(x: 0.5, y: 0.5)
+        let original = try ImageDecoder.decode(url, settings: DecodeSettings())
+        let expected = try XCTUnwrap(ImageDecoder.sampleLinear(original, at: middle))
+        let actual = try XCTUnwrap(ImageDecoder.sampleLinear(try XCTUnwrap(session.decoded), at: middle))
+        XCTAssertEqual(actual.x, expected.x, accuracy: 0.0001)
+        XCTAssertEqual(actual.z, expected.z, accuracy: 0.0001)
+        session.simulatesCapture = true
+        let decoded = await session.ensureDecoded()
+        let restored = try XCTUnwrap(ImageDecoder.sampleLinear(try XCTUnwrap(decoded), at: middle))
+        XCTAssertEqual(restored.x, expected.x * saved.decode.inputBalance.linearGains.x, accuracy: 0.0001)
+        session.remove(url)
+        await session.client.stop()
+    }
+
+    func testManualInputGainBalanceAndBypass() async throws {
+        let url = try image()
+        let s = try await opened(url)
+        let point = CGPoint(x: 0.5, y: 0.5)
+        func read() async throws -> SIMD3<Double> {
+            let frame = await s.ensureDecoded()
+            return try XCTUnwrap(ImageDecoder.sampleLinear(try XCTUnwrap(frame), at: point))
+        }
+        let original = try await read()
+        let baseKey = CacheKey.decodeConfiguration(s.sidecar.renderDecode)
+        XCTAssertTrue(s.manualInput.isNeutral)
+        s.manualInput = ManualInput(exposure: 1)
+        XCTAssertEqual(s.canvasStage, .exposure)
+        let brighter = try await read()
+        XCTAssertNotEqual(s.canvasStage, .exposure)
+        XCTAssertEqual(brighter.x, 2 * original.x, accuracy: 0.0002)
+        XCTAssertEqual(brighter.y, 2 * original.y, accuracy: 0.0002)
+        XCTAssertNotEqual(CacheKey.decodeConfiguration(s.sidecar.renderDecode), baseKey)
+        s.manualInput.balance = BalanceShift(warmth: 30, tint: 20)
+        let adjusted = try await read()
+        XCTAssertGreaterThan(adjusted.x / adjusted.z, original.x / original.z)
+        XCTAssertLessThan(adjusted.y / adjusted.x, original.y / original.x)
+        s.manualInput = ManualInput()
+        let disabled = try await read()
+        XCTAssertEqual(disabled, original)
+        XCTAssertEqual(CacheKey.decodeConfiguration(s.sidecar.renderDecode), baseKey)
+        XCTAssertTrue(s.manualInput.isNeutral)
+        s.undo()
+        let undone = try await read()
+        XCTAssertEqual(undone, adjusted)
+        s.simulatesCapture = true
+        let simulated = try await read()
+        XCTAssertEqual(simulated, original)
+        s.simulatesCapture = false
+        let again = try await read()
+        XCTAssertEqual(again, adjusted)
+        s.flushSave()
+        let saved = try XCTUnwrap(Sidecar.load(for: url))
+        XCTAssertEqual(saved.decode.manualInput, s.manualInput)
+        XCTAssertFalse(saved.params.needsFaceEvidence)
+        XCTAssertEqual(DevelopPreset(name: "manual", source: saved, items: PresetItem.full).applied(to: Sidecar()).renderDecode.manualInput, s.manualInput)
+        s.remove(url)
+        await s.client.stop()
+    }
+
+    func testDirectCaptureRoundTripRestoresPixelsAndExposure() async throws {
+        let url = try image(highlight: true)
+        var saved = Sidecar.newPhoto
+        saved.params.grainActive = false
+        saved.params.glareActive = false
+        saved.params.exposureCompensationEV = -1.5
+        saved.params.sceneCurve.luma.points = [.zero, CGPoint(x: 0.5, y: 0.65), CGPoint(x: 1, y: 1)]
+        try saved.save(for: url)
+        let session = try await opened(url)
+        XCTAssertFalse(session.simulatesCapture)
+        XCTAssertFalse(CanvasArea.showsLatitude(for: session))
+        XCTAssertNil(session.sidecar.solvedEV)
+        let direct = try XCTUnwrap(session.renderer.live).rgba16Bytes()
+        let initial = session.rendersLanded
+        session.simulatesCapture = true
+        try await wait { session.rendersLanded > initial && session.latitude.reply != nil && !session.working }
+        XCTAssertNotNil(session.sidecar.solvedEV)
+        XCTAssertTrue(CanvasArea.showsLatitude(for: session))
+        let simulated = try XCTUnwrap(session.renderer.live).rgba16Bytes()
+        XCTAssertNotEqual(simulated, direct)
+        let next = session.rendersLanded
+        session.simulatesCapture = false
+        try await wait { session.rendersLanded > next && !session.working }
+        XCTAssertEqual(try XCTUnwrap(session.renderer.live).rgba16Bytes(), direct)
+        XCTAssertNil(session.latitude.reply)
+        XCTAssertEqual(session.params.sceneCurve, saved.params.sceneCurve)
+        XCTAssertFalse(CanvasArea.showsLatitude(for: session))
+        session.flushSave()
+        let disk = try XCTUnwrap(Sidecar.load(for: url))
+        XCTAssertFalse(disk.params.simulateCapture)
+        XCTAssertEqual(disk.params.exposureCompensationEV, -1.5)
+        session.undo()
+        XCTAssertTrue(session.simulatesCapture)
+        try await wait { session.latitude.reply != nil && !session.working }
+        XCTAssertEqual(try XCTUnwrap(session.renderer.live).rgba16Bytes(), simulated)
+        session.redo()
+        XCTAssertFalse(session.simulatesCapture)
+        session.remove(url)
+        await session.client.stop()
+    }
+
     func testNewPhotoSavesReopensAndDecodeUndoRedoIsIndependentOfMeter() async throws {
         let url = try image()
         let session = try await opened(url)
@@ -87,6 +193,7 @@ final class AdaptiveSessionTests: XCTestCase {
     func testCustomDormantAdaptiveSolvesPrintWithoutApplyingExposureThenReturnsAdaptive() async throws {
         let url = try image()
         var saved = Sidecar.newPhoto
+        saved.params.simulateCapture = true
         saved.params.autoExposure = false
         saved.params.exposureCompensationEV = 0.75
         try saved.save(for: url)
@@ -120,6 +227,7 @@ final class AdaptiveSessionTests: XCTestCase {
         let url = HalfFramePair.newURL(in: folder)
         try pair.save(to: url)
         var look = Sidecar.newPhoto
+        look.params.simulateCapture = true
         look.params.autoExposure = false
         try look.save(for: url)
         let session = try await opened(url)
@@ -192,6 +300,7 @@ final class AdaptiveSessionTests: XCTestCase {
         let url = HalfFramePair.newURL(in: folder)
         try pair.save(to: url)
         var look = Sidecar.newPhoto
+        look.params.simulateCapture = true
         look.params.autoExposure = false
         try look.save(for: url)
         let session = try await opened(url)
@@ -206,6 +315,9 @@ final class AdaptiveSessionTests: XCTestCase {
 
     func testAdaptivePairExposureEqualsIndependentSourceDespitePlacement() async throws {
         let source = try image(gradient: true)
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: source)
         let independent = try await opened(source)
         let expected = try XCTUnwrap(independent.sidecar.solvedEV)
         independent.flushSave()
@@ -221,6 +333,7 @@ final class AdaptiveSessionTests: XCTestCase {
         let url = HalfFramePair.newURL(in: folder)
         try pair.save(to: url)
         var look = Sidecar.newPhoto
+        look.params.simulateCapture = true
         look.params.autoExposure = false
         try look.save(for: url)
         let session = try await opened(url)

@@ -39,12 +39,72 @@ final class FrameOrderTests: XCTestCase {
         session.dropped(files: [urls[2]])
         XCTAssertEqual(session.frames.count, 4)
         XCTAssertEqual(session.selection, urls[2])
-        // A file from somewhere else is opened, as it always was.
+        addTeardownBlock { Sidecar.remove(for: urls[2]) }
+        // An external file is appended and opens without removing the folder.
         let other = FileManager.default.temporaryDirectory.appending(path: "spk-order-\(UUID().uuidString).png")
         try Data().write(to: other)
         addTeardownBlock { try? FileManager.default.removeItem(at: other) }
         session.dropped(files: [other])
-        XCTAssertEqual(names(session), [other.lastPathComponent])
+        XCTAssertEqual(names(session), ["a.png", "b.png", "c.png", "d.png", other.lastPathComponent])
+        XCTAssertEqual(session.selection, other)
+        session.dropped(files: [other])
+        XCTAssertEqual(session.frames.count, 5)
+    }
+
+    func testRepeatedImportsAppendInOrderAndPreserveEdits() throws {
+        let (session, urls) = try folder(["a.png", "b.png", "c.png", "d.png"])
+        defer { urls.forEach { Sidecar.remove(for: $0) } }
+        session.open(urls: [urls[2]])
+        session.sidecar.adjustments.contrast = 17
+        session.dropped(files: [urls[0]])
+        XCTAssertEqual(session.filmstripFrames.map(\.id), [urls[2], urls[0]])
+        XCTAssertEqual(session.selection, urls[0])
+        XCTAssertEqual(Sidecar.load(for: urls[2])?.adjustments.contrast, 17)
+        var saved = Sidecar()
+        saved.state = .processed
+        saved.geometry.quarterTurns = 1
+        try saved.save(for: urls[3])
+        session.dropped(files: [urls[0], urls[3], urls[3], urls[1]])
+        XCTAssertEqual(session.filmstripFrames.map(\.id), [urls[2], urls[0], urls[3], urls[1]])
+        XCTAssertEqual(session.selection, urls[0])
+        XCTAssertEqual(session.frameStates[urls[3]], .processed)
+        XCTAssertEqual(session.savedGeometry[urls[3]], saved.geometry)
+        session.dropped(files: [urls[2]])
+        XCTAssertEqual(session.sidecar.adjustments.contrast, 17)
+        XCTAssertEqual(session.frames.count, 4)
+    }
+
+    func testQueueAcceptsSameNamesInDifferentFoldersAndSkipsDuplicates() throws {
+        let (session, urls) = try folder(["a.png", "b.png"])
+        let (_, other) = try folder(["a.png"])
+        defer { (urls + other).forEach { Sidecar.remove(for: $0) } }
+        session.click(urls[0])
+        session.filmstripFilter = .processed
+        session.batchExporting = true
+        session.addToQueue(other)
+        XCTAssertEqual(session.frames.map(\.id), urls)
+        session.batchExporting = false
+        session.addToQueue(other)
+        XCTAssertEqual(session.filmstripFrames.map(\.id), urls + other)
+        XCTAssertEqual(session.selection, other[0])
+        session.addToQueue([other[0].deletingLastPathComponent().appendingPathComponent("./a.png")])
+        XCTAssertEqual(session.frames.map(\.id), urls + other)
+    }
+
+    func testAddingFolderPreservesVisibleOrderAndMultiSelection() throws {
+        let (session, urls) = try folder(["a.png", "b.png", "c.png", "d.png"])
+        defer { urls.forEach { Sidecar.remove(for: $0) } }
+        session.open(urls: Array(urls.prefix(2)))
+        session.filmstripSort = .fileNameDescending
+        session.selectAllFrames()
+        let selected = session.selectedFrames
+        let source = session.selection
+        session.dropped(files: [urls[0].deletingLastPathComponent()])
+        XCTAssertEqual(names(session), ["b.png", "a.png", "c.png", "d.png"])
+        XCTAssertEqual(session.selectedFrames, selected)
+        XCTAssertEqual(session.selection, source)
+        session.open(urls: [urls[0]])
+        XCTAssertEqual(names(session), ["a.png"])
     }
 
     func testADragAlongTheStripMovesTheFrameAndTheFolderKeepsTheOrder() throws {

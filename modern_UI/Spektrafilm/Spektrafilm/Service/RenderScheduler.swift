@@ -21,6 +21,8 @@ final class RenderScheduler {
     private let log: Log
     private(set) var sent = FilmParams.default
     private var wanted = FilmParams.default
+    private var wantedTier = "live"
+    private var wantedSettled = false
     private var loop: Task<Void, Never>?
     private var generation = 0
     private var sessionID: String?
@@ -60,8 +62,10 @@ final class RenderScheduler {
         sessionID = nil
     }
 
-    func request(_ params: FilmParams) {
+    func request(_ params: FilmParams, tier: String = "live", settled: Bool = false) {
         wanted = params
+        wantedTier = tier
+        wantedSettled = settled
         guard sessionID != nil else { return }
         if loop == nil { loop = Task { await run() } }
     }
@@ -102,7 +106,7 @@ final class RenderScheduler {
                 return
             }
             let shoot = layers.contains(.shoot)
-            try? await Task.sleep(for: .milliseconds(shoot ? 220 : 40))
+            if !wantedSettled { try? await Task.sleep(for: .milliseconds(shoot ? 220 : 40)) }
             if Task.isCancelled || gen != generation {
                 // A render that was never issued: the edit it was for has been
                 // superseded before the engine saw anything. Recorded at
@@ -122,7 +126,8 @@ final class RenderScheduler {
             if d2.isEmpty { continue }
             onBusy?(true)
             do {
-                var req = RenderRequest(sessionID: sid, paramsDelta: d2)
+                var req = RenderRequest(sessionID: sid, paramsDelta: d2, tier: wantedTier,
+                                        includePictureMask: target.filmEdge.effective && !target.filmEdge.pair)
                 let r: RenderOutcome
                 let cacheKey = cacheKeyForRender?(target)
                 if l2.contains(.shoot) {

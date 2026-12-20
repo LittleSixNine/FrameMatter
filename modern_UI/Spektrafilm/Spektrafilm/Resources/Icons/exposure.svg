@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="42" height="42" viewBox="0 0 42 42" role="img" aria-labelledby="title">
+  <title id="title">调整曝光：开口太阳</title>
+  <circle cx="21" cy="21" r="21" fill="#252527"/>
+  <g transform="translate(9.8 9.9)" fill="none" stroke="#f1efeb" stroke-width="1.7" stroke-linecap="round">
+    <path d="M14.46 11.1 A4.7 4.7 0 1 0 10.3 15.17"/>
+    <path d="M9.8 2v1.45M3.79 4.49l1.03 1.03M1.3 10.5h1.45M3.79 16.51l1.03-1.03M15.81 4.49l-1.03 1.03"/>
+    <path d="M12.6 19.4v-2.5m3.7 2.5v-5.8m3.7 5.8v-3.9"/>
+  </g>
+</svg>

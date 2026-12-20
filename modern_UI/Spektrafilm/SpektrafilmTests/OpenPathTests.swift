@@ -113,9 +113,9 @@ final class OpenPathTests: XCTestCase {
         }
 
         XCTAssertFalse(session.previewSoft, "the canvas is still showing the decode")
-        // The develop reports the exposure baseline the Exp. Comp. slider is an
-        // offset from (HANDOFF-FRONTEND-POLISH §4); Solve must not skip it.
-        XCTAssertNotNil(session.sidecar.solvedEV, "the develop did not report the solved exposure")
+        // Solving the enlarger alone must not turn on metering in direct mode.
+        XCTAssertFalse(session.simulatesCapture)
+        XCTAssertNil(session.sidecar.solvedEV)
         // A shift left on top of a freshly solved pack means Solve visibly did
         // not solve, so the button zeroes them.
         XCTAssertEqual(session.params.yFilterShift, 0)
@@ -145,6 +145,9 @@ final class OpenPathTests: XCTestCase {
     /// sitting orders of magnitude under the signal.
     func testACameraWhiteBalanceChangeReachesThePrint() async throws {
         let url = try rawFrame()
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
         let session = Session()
         session.open(urls: [url])
         try await waitUntil("the frame to decode", timeout: 90) { session.decoded != nil }
@@ -196,6 +199,9 @@ final class OpenPathTests: XCTestCase {
     /// where dropping one can go wrong quietly.
     func testAWhiteBalanceChangeOnADecodedFrameDoesNotDevelopIt() async throws {
         let url = try rawFrame()
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
         let session = Session()
         session.open(urls: [url])
         try await waitUntil("the frame to decode", timeout: 90) { session.decoded != nil }
@@ -242,6 +248,9 @@ final class OpenPathTests: XCTestCase {
     /// follows the *print*, so this needs no viewport at all.)
     func testAWhiteBalanceChangeReachesTheNativeRender() async throws {
         let url = try rawFrame()
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
         let session = Session()
         session.open(urls: [url])
         try await waitUntil("the frame to decode", timeout: 90) { session.decoded != nil }
@@ -479,6 +488,9 @@ final class OpenPathTests: XCTestCase {
     /// racy interleaving is the deterministic one here, not a coin flip.
     func testSolveDuringASecondReopenLandsOnTheFinalSession() async throws {
         let url = try rawFrame()
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
         let session = Session()
         session.open(urls: [url])
         try await waitUntil("the frame to decode", timeout: 90) { session.decoded != nil }

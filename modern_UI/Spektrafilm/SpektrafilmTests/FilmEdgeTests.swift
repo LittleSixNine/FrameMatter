@@ -60,7 +60,7 @@ final class FilmEdgeTests: XCTestCase {
         target.params.filmEdge.rollOffset = -2
         var preset = DevelopPreset(name: "Gate", source: source)
         preset.settings = source
-        preset.includesEffects = true
+        preset.items = [.edge]
         let result = preset.applied(to: target)
         XCTAssertEqual(result.params.filmEdge.gateSampleDivisor, target.params.filmEdge.gateSampleDivisor)
         XCTAssertEqual(result.params.filmEdge.gateDepth, 2.75)

@@ -37,6 +37,7 @@ struct PillMenu<T: Hashable>: View {
     var reason: String = ""
     /// An extra mark after the value: the `CINE` pill, on a cine film type.
     var trailingBadge: (T) -> Bool = { _ in false }
+    var selectionTitle: String? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -54,7 +55,7 @@ struct PillMenu<T: Hashable>: View {
                 }
             } label: {
                 HStack(spacing: 0) {
-                    Text(title(selection)).font(font).foregroundStyle(Theme.text).lineLimit(1)
+                    Text(selectionTitle ?? title(selection)).font(font).foregroundStyle(Theme.text).lineLimit(1)
                         .padding(.leading, 10)
                     if trailingBadge(selection) { CinePill().padding(.leading, 5) }
                     Spacer(minLength: 4)

@@ -2726,6 +2726,23 @@ std::string Pipeline::overscan_geometry_json() const {
     return s;
 }
 
+bool Pipeline::overscan_picture_mask(uint8_t* out, uint32_t width, uint32_t height, std::string& error) {
+    if (!overscan_wanted() || !overscan_.valid) {
+        error = "overscan: picture mask requires a rendered film gate";
+        return false;
+    }
+    std::vector<float> geometry;
+    overscan_params_block(geometry);
+    const size_t count = size_t(width) * height;
+    auto params = gpu_->upload(geometry.data(), geometry.size() * sizeof(float), error);
+    auto mask = gpu_->alloc(count, error);
+    const uint32_t size[] = {width, height};
+    return params && mask &&
+        gpu_->dispatch("spk_overscan_picture_mask",
+                       {gpu::Arg::buf(params), gpu::Arg::inline_bytes(size, 2), gpu::Arg::buf(mask)}, count, error) &&
+        gpu_->flush(error) && gpu_->read(mask.get(), 0, out, count, error);
+}
+
 // ---------------------------------------------------------------------------
 // The nodes.
 // ---------------------------------------------------------------------------

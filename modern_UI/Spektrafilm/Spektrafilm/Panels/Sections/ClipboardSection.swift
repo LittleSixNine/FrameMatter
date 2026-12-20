@@ -14,7 +14,7 @@ struct DevelopPresetsSection: View {
     @State private var removal: DevelopPreset?
     @State private var visiblePreviewIDs: Set<UUID> = []
     @State private var previewPhoto: URL?
-    @State private var previews: [UUID: NSImage] = [:]
+    @State private var previews: [String: NSImage] = [:]
     @State private var previewErrors: [UUID: String] = [:]
     @State private var error: String?
     private var categories: [String] {
@@ -98,8 +98,9 @@ struct DevelopPresetsSection: View {
             .padding(.top, 14).padding(.bottom, 12)
 
             if let active = session.developPresets.first(where: { $0.id == session.activeDevelopPresetID }) {
-                let saved = active.applied(to: session.sidecar)
-                let modified = saved.params != session.params || saved.adjustments != session.adjustments || saved.decode != session.sidecar.decode
+                let saved = active.applied(to: session.sidecar, perspectiveAllowed: session.canCorrectPerspective)
+                let modified = saved.params != session.params || saved.adjustments != session.adjustments
+                    || saved.decode != session.sidecar.decode || saved.paperBorder != session.sidecar.paperBorder
                 VStack(spacing: 0) {
                     Hairline()
                     HStack(spacing: 12) {
@@ -178,7 +179,7 @@ struct DevelopPresetsSection: View {
                     Button { session.applyDevelopPreset(preset) } label: {
                         ZStack {
                             Rectangle().fill(Theme.ground)
-                            if previewPhoto == session.selection, let image = previews[preset.id] {
+                            if previewPhoto == session.selection, let image = previews[preset.previewScopeID] {
                                 Image(nsImage: image).resizable().scaledToFit()
                             } else if session.selection != nil && previewErrors[preset.id] == nil {
                                 ProgressView().controlSize(.small)
@@ -188,8 +189,11 @@ struct DevelopPresetsSection: View {
                         }.aspectRatio(1.25, contentMode: .fit)
                             .clipShape(RoundedRectangle(cornerRadius: 5))
                             .overlay(RoundedRectangle(cornerRadius: 5).stroke(session.activeDevelopPresetID == preset.id ? Theme.accent : .clear, lineWidth: 2))
+                            .overlay(alignment: .topLeading) {
+                                PresetScopeBadges(items: preset.selectedItems)
+                            }
                             .overlay(alignment: .bottomLeading) {
-                                if (preset.includedGroups ?? DevelopPreset.groups).contains(.filmAndPaper),
+                                if preset.selectedItems.contains(.film),
                                    let artwork = FilmArtwork.selected(for: preset.settings.params.filmStock,
                                                                       choices: artworkChoices, alternate: alternateArtwork),
                                    let url = artwork.url, let image = NSImage(contentsOf: url) {
@@ -260,12 +264,7 @@ struct DevelopPresetsSection: View {
     }
 
     private func newPreset() {
-        var draft = DevelopPreset(name: "", source: session.sidecar)
-        draft.settings = session.sidecar
-        draft.includedGroups = [.filmAndPaper, .filmEffects, .printEffects, .postDev]
-        draft.includesEffects = true
-        draft.includesSecondPhoto = false
-        editing = draft
+        editing = DevelopPreset(name: "", source: session.sidecar)
     }
 
     private func persist(_ preset: DevelopPreset) {
@@ -282,12 +281,12 @@ struct DevelopPresetsSection: View {
         }
         let requested = requestedPreviews
         let pending = requested.filter { preset in
-            if previews[preset.id] == nil {
-                previews[preset.id] = PresetPreviewCache.shared.image(for: PresetPreviewCache.previousKey(for: preset, url: url))
+            if previews[preset.previewScopeID] == nil {
+                previews[preset.previewScopeID] = PresetPreviewCache.shared.image(for: PresetPreviewCache.previousKey(for: preset, url: url))
             }
             let key = PresetPreviewCache.key(for: preset, target: session.sidecar, url: url)
             if let image = PresetPreviewCache.shared.image(for: key) {
-                previews[preset.id] = image
+                previews[preset.previewScopeID] = image
                 previewErrors[preset.id] = nil
                 return false
             }
@@ -303,12 +302,12 @@ struct DevelopPresetsSection: View {
             do {
                 previewErrors[preset.id] = nil
                 let previewCacheKey = PresetPreviewCache.key(for: preset, target: target, url: url)
-                var applied = preset.applied(to: target, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
-                let key = CacheKey.encodedConfiguration(applied.decode)
+                var applied = preset.previewInput(for: target, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
+                let key = CacheKey.encodedConfiguration(applied.renderDecode)
                 let decoded: DecodedImage
                 if let cached = decodes[key] { decoded = cached }
                 else {
-                    let decodeSettings = applied.decode
+                    let decodeSettings = applied.renderDecode
                     decoded = try await Task.detached(priority: .utility) {
                         try ImageDecoder.decode(url, settings: decodeSettings)
                     }.value
@@ -337,15 +336,16 @@ struct DevelopPresetsSection: View {
                 delta["preview_long_edge"] = .double(Double(DevelopPreset.previewLongEdge))
                 delta["product_defaults"] = .bool(true)
                 let opened = try await client.open(frame, paramsDelta: delta)
-                let _: SolveResponse = try await client.call(.solve, SolveRequest(sessionID: opened.sessionID, target: "both"))
+                let solveTarget = applied.params.simulateCapture ? "both" : "filter_pack"
+                let _: SolveResponse = try await client.call(.solve, SolveRequest(sessionID: opened.sessionID, target: solveTarget))
                 let rendered = try await client.render(.reprint, RenderRequest(sessionID: opened.sessionID))
                 try Task.checkCancellation()
                 if let texture = rendered.texture,
-                   let image = DevelopPreset.previewImage(texture: texture, adjustments: applied.adjustments, device: device, geometry: applied.params.cutsFrame ? .default : applied.geometry) {
+                   let image = DevelopPreset.previewImage(texture: texture, adjustments: applied.adjustments, device: device, geometry: applied.params.cutsFrame ? .default : applied.geometry, paperBorder: applied.paperBorder) {
                     let thumbnail = NSImage(cgImage: image, size: .zero)
                     PresetPreviewCache.shared.store(thumbnail, for: previewCacheKey)
                     PresetPreviewCache.shared.store(thumbnail, for: PresetPreviewCache.previousKey(for: preset, url: url))
-                    previews[preset.id] = thumbnail
+                    previews[preset.previewScopeID] = thumbnail
                 } else { previewErrors[preset.id] = L("Preview unavailable", zh: "预览暂不可用") }
             } catch {
                 if !Task.isCancelled { previewErrors[preset.id] = String(describing: error) }
@@ -378,16 +378,17 @@ final class PresetPreviewCache {
     }
 
     static func key(for preset: DevelopPreset, target: Sidecar, url: URL) -> String {
-        let applied = preset.applied(to: target,
+        let applied = preset.previewInput(for: target,
             perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
         // Keep file state and render inputs; library names, stars and categories do not change pixels.
         var look = Sidecar()
         look.params = applied.params
         look.adjustments = applied.adjustments
-        look.decode = applied.decode
+        look.decode = applied.renderDecode
         look.geometry = applied.geometry
         look.heldCrop = target.heldCrop
         look.noFilm = applied.noFilm
+        look.paperBorder = applied.paperBorder
         let second = applied.params.doubleExposure
         return fileKey(url) + (second.active ? fileKey(URL(fileURLWithPath: second.path)) : "")
             + CacheKey.encodedConfiguration(look)
@@ -396,13 +397,251 @@ final class PresetPreviewCache {
     }
 
     static func previousKey(for preset: DevelopPreset, url: URL) -> String {
-        "previous|" + fileKey(url) + preset.id.uuidString
+        "previous|" + fileKey(url) + preset.previewScopeID
     }
 
     private static func fileKey(_ url: URL) -> String {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return url.path + "|" + String((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
             + "|" + String((attributes?[.size] as? Int) ?? 0) + "|"
+    }
+}
+
+private struct PresetScopeBadges: View {
+    let items: Set<PresetItem>
+
+    var body: some View {
+        let input = !items.isDisjoint(with: Set(ParametersTab.preDev.presetItems)
+            .subtracting(PresetSection.filmFormat.items).subtracting([.mode]))
+        let effects = !items.isDisjoint(with: ParametersTab.effects.presetItems)
+        if items.contains(.mode) || input || effects {
+            badges(input: input, effects: effects)
+        }
+    }
+
+    private func badges(input: Bool, effects: Bool) -> some View {
+        HStack(spacing: 3) {
+            if items.contains(.mode) {
+                Image(systemName: "camera.fill").help(L("Includes capture mode", zh: "包含模拟拍摄开关"))
+            }
+            if input {
+                Image(systemName: "plusminus.circle.fill").help(L("Includes input corrections", zh: "包含显影前调整"))
+            }
+            if effects {
+                Image(systemName: "film").help(L("Includes effects", zh: "包含特殊效果"))
+            }
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(.white)
+        .padding(4)
+        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+        .padding(5)
+    }
+}
+
+private struct AdjustmentScope: View {
+    let title: String
+    @Binding var selectedItems: Set<PresetItem>
+    @State private var openTabs: Set<ParametersTab> = [.film]
+    @State private var expanded: Set<PresetSection> = []
+
+    private func setItems(_ items: [PresetItem], on: Bool) {
+        var selected = selectedItems
+        if on { selected.formUnion(items) } else { selected.subtract(items) }
+        selectedItems = selected
+    }
+
+    private func selection(_ item: PresetItem) -> Binding<Bool> {
+        Binding(get: { selectedItems.contains(item) }, set: { setItems([item], on: $0) })
+    }
+
+    private func itemToggle(_ item: PresetItem) -> some View {
+        Toggle(item.title, isOn: selection(item))
+            .toggleStyle(.checkbox)
+            .accessibilityIdentifier("preset.item." + item.rawValue)
+    }
+
+    private func scopeCheck(_ count: Int, of total: Int) -> some View {
+        Image(systemName: count == 0 ? "square" : (count == total ? "checkmark.square.fill" : "minus.square.fill"))
+            .font(.system(size: 15))
+            .foregroundStyle(count == 0 ? Theme.secondaryText : Theme.accent)
+            .frame(width: 20, height: 26)
+            .contentShape(Rectangle())
+    }
+
+    private func scopeHeader(_ title: String, id: String, options: [PresetItem],
+                             open: Bool, primary: Bool, extra: PresetItem? = nil,
+                             toggle: @escaping () -> Void) -> some View {
+        let count = selectedItems.intersection(options).count
+        return HStack(spacing: 9) {
+            Button {
+                let turnOn = count != options.count
+                setItems(turnOn ? options : options + (extra.map { [$0] } ?? []), on: turnOn)
+            } label: {
+                scopeCheck(count, of: options.count)
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue("\(count) / \(options.count)")
+            .accessibilityIdentifier("preset.group." + id)
+            Button(action: toggle) {
+                HStack {
+                    Text(title).font(primary ? .headline : .body)
+                    Spacer()
+                    if let extra, selectedItems.contains(extra) {
+                        Image(systemName: "link").foregroundStyle(Theme.accent)
+                    }
+                    Text("\(count) / \(options.count)").monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.caption).frame(width: 13).foregroundStyle(.secondary)
+                }.frame(height: primary ? 36 : 29).contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("preset.expand." + id)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder private func scopeRow(_ section: PresetSection) -> some View {
+        if section.items.count == 1, let item = section.items.first {
+            let checked = selectedItems.contains(item)
+            Button { setItems([item], on: !checked) } label: {
+                HStack(spacing: 9) {
+                    scopeCheck(checked ? 1 : 0, of: 1)
+                    Text(section.title)
+                }.frame(height: 29).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(checked ? L("On", zh: "已选") : L("Off", zh: "未选"))
+            .accessibilityIdentifier("preset.item." + item.rawValue)
+            if item == .second {
+                Text(L("Select separately. The second photo must remain available.",
+                       zh: "需单独勾选，套用时需能访问第二张照片原文件。"))
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 22)
+            }
+        } else {
+            let open = expanded.contains(section)
+            scopeHeader(section.title, id: section.rawValue, options: section.items, open: open, primary: false) {
+                if open { expanded.remove(section) } else { expanded.insert(section) }
+            }
+            if open {
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading),
+                                    GridItem(.flexible(), alignment: .leading)], spacing: 10) {
+                    ForEach(section.items) { item in itemToggle(item) }
+                }
+                .font(.callout).padding(.leading, 29).padding(.vertical, 9)
+            }
+        }
+    }
+
+    private func tabRow(_ tab: ParametersTab) -> some View {
+        let open = openTabs.contains(tab)
+        let options = tab.presetItems.filter { $0 != .second }
+        return VStack(alignment: .leading, spacing: 0) {
+            scopeHeader(tab.title, id: "tab." + tab.rawValue, options: options, open: open, primary: true,
+                        extra: tab == .effects ? .second : nil) {
+                if open { openTabs.remove(tab) } else { openTabs.insert(tab) }
+            }
+            if open {
+                VStack(alignment: .leading, spacing: 0) {
+                    if tab == .postDev {
+                        itemToggle(.gradeSwitch).font(.caption).frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    ForEach(tab.presetSections) { section in scopeRow(section) }
+                }
+                .padding(.leading, 24).padding(.bottom, 8)
+            }
+            Divider()
+        }
+        .padding(.horizontal, 12)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(title).font(.headline)
+                Spacer()
+                Button(L("All", zh: "全选")) { setItems(Array(PresetItem.full), on: true) }
+                Button(L("Clear", zh: "清空")) { setItems(PresetItem.allCases, on: false) }
+            }.controlSize(.small)
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(ParametersTab.allCases.filter { !$0.presetSections.isEmpty }) { tab in tabRow(tab) }
+                }
+            }
+            .frame(height: 365)
+            .background(Theme.field.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+}
+
+struct SelectionSyncBar: View {
+    @Bindable var session: Session
+    @State private var choosing = false
+    @State private var draft: DevelopPreset?
+
+    var body: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 6) {
+                Text(L("Source", zh: "当前照片")).foregroundStyle(Theme.secondaryText)
+                Text(session.selection?.lastPathComponent ?? "").lineLimit(1).truncationMode(.middle)
+                    .help(session.selection?.lastPathComponent ?? "")
+                Spacer(minLength: 0)
+                Button { session.endMultiSelection() } label: {
+                    Image(systemName: "xmark").frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help(L("Keep only the current photo selected", zh: "取消多选，只保留当前照片"))
+                .accessibilityIdentifier("sync.endSelection")
+            }
+            .font(Theme.Font.caption)
+            HStack(spacing: 8) {
+                Button {
+                    session.reloadDevelopPresets()
+                    draft = DevelopPreset(name: "", source: session.sidecar, items: session.syncItems)
+                } label: {
+                    Text(L("Save new preset", zh: "保存新预设"))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .contentShape(Rectangle())
+                }
+                .background(Color(hex: 0x424242), in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityIdentifier("sync.savePreset")
+                HStack(spacing: 0) {
+                    let count = session.syncTargets.count
+                    Button { session.syncSettings() } label: {
+                        Text(L("Sync to \(count)", zh: "同步到 \(count) 张"))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(!session.canSyncSettings)
+                    .help(session.syncItems.isEmpty
+                          ? L("Choose adjustments first", zh: "请先选择同步项")
+                          : L("Sync to the other selected photos. No batch undo.",
+                              zh: "同步到其余选中照片。无法整批撤销。"))
+                    .accessibilityIdentifier("sync.apply")
+                    Rectangle().fill(Theme.ground).frame(width: 1, height: 32)
+                    Button { choosing.toggle() } label: {
+                        Image(systemName: "gearshape").frame(width: 30, height: 32).contentShape(Rectangle())
+                    }
+                    .help(L("Choose adjustments to sync", zh: "选择同步范围"))
+                    .accessibilityIdentifier("sync.scope")
+                    .popover(isPresented: $choosing, arrowEdge: .leading) {
+                        AdjustmentScope(title: L("Sync scope", zh: "同步范围"), selectedItems: $session.syncItems)
+                            .frame(width: 420).padding(16)
+                    }
+                }
+                .background(Color(hex: 0x424242), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .font(Theme.Font.label)
+            .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, Theme.Metric.rowInset).padding(.vertical, 12)
+        .disabled(session.batchExporting)
+        .sheet(item: $draft) { preset in
+            PresetEditor(preset: preset,
+                         categories: Array(Set(session.developPresets.compactMap(\.category).filter { !$0.isEmpty })).sorted(),
+                         existing: false, save: { try session.storeDevelopPreset($0) })
+        }
     }
 }
 
@@ -413,7 +652,6 @@ private struct PresetEditor: View {
     let existing: Bool
     let save: (DevelopPreset) throws -> Void
     @State private var error: String?
-    private let offered: [ClipboardGroup] = [.filmAndPaper, .filmEffects, .printEffects, .postDev, .exposure, .whiteBalance, .scenePlacement]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -425,19 +663,8 @@ private struct PresetEditor: View {
                     ForEach(categories, id: \.self) { category in Button(category) { preset.category = category } }
                 }
             }
-            Text(L("Include adjustments", zh: "保存范围")).font(.headline)
-            ForEach(offered) { group in
-                Toggle(group.title, isOn: Binding(get: { (preset.includedGroups ?? DevelopPreset.groups).contains(group) }, set: { on in
-                    var groups = preset.includedGroups ?? DevelopPreset.groups
-                    if on { groups.insert(group) } else { groups.remove(group) }
-                    preset.includedGroups = groups
-                }))
-            }
-            Toggle(L("Effects · diffusion, borders, light and wear", zh: "效果 · 柔光镜、片边、漏光与做旧"), isOn: Binding(get: { preset.includesEffects == true }, set: { preset.includesEffects = $0 }))
-            Toggle(L("Include second photo for double exposure", zh: "包含双重曝光的第二张照片"), isOn: Binding(get: { preset.includesSecondPhoto == true }, set: { preset.includesSecondPhoto = $0 }))
-            if preset.includesSecondPhoto == true {
-                Text(L("The original file must remain available.", zh: "应用时需要能访问第二张照片原文件。")).font(.caption).foregroundStyle(Theme.secondaryText)
-            }
+            AdjustmentScope(title: L("Save scope", zh: "保存范围"), selectedItems: Binding(
+                get: { preset.selectedItems }, set: { preset.items = $0 }))
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
                 Button(L("Cancel", zh: "取消")) { dismiss() }
@@ -445,9 +672,9 @@ private struct PresetEditor: View {
                 if existing { Button(L("Save as New", zh: "另存为")) { commit(copy: true) } }
                 Button(existing ? L("Update Preset", zh: "更新原预设") : L("Save", zh: "保存")) { commit(copy: false) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(preset.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(preset.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || preset.selectedItems.isEmpty)
             }
-        }.padding(24).frame(width: 390)
+        }.padding(22).frame(width: 480)
     }
 
     private func commit(copy: Bool) {
@@ -460,6 +687,27 @@ private struct PresetEditor: View {
 
 
 extension DevelopPreset {
+    var previewScopeID: String {
+        id.uuidString + "|" + selectedItems.map(\.rawValue).sorted().joined(separator: ",")
+    }
+
+    // Thumbnail previews isolate the saved look. Applying the preset to
+    // the canvas still merges only the selected fields into the live edit.
+    func previewInput(for target: Sidecar, perspectiveAllowed: Bool = true) -> Sidecar {
+        var base = Sidecar.newPhoto
+        base.geometry = target.geometry
+        base.heldCrop = target.heldCrop
+        base.decode.rawInterpretation = target.decode.rawInterpretation
+        base.params.grainActive = false
+        base.params.halationActive = false
+        base.params.glareActive = false
+        base.params.filmEdge.cameraSeed = target.params.filmEdge.cameraSeed
+        base.params.filmEdge.frameSeed = target.params.filmEdge.frameSeed
+        base.params.filmEdge.gateSeed = target.params.filmEdge.gateSeed
+        base.params.filmEdge.frameNumber = target.params.filmEdge.frameNumber
+        return applied(to: base, perspectiveAllowed: perspectiveAllowed)
+    }
+
     @MainActor static func previewSettings(_ applied: Sidecar, target: Sidecar, size: CGSize,
                                             shooting: ShootingData, stock: Stock?) -> Sidecar {
         var result = applied
@@ -483,16 +731,18 @@ extension DevelopPreset {
         return result
     }
 
-    @MainActor static func previewImage(texture: MTLTexture, adjustments: Adjustments, device: MTLDevice, geometry: Geometry = .default) -> CGImage? {
+    @MainActor static func previewImage(texture: MTLTexture, adjustments: Adjustments, device: MTLDevice, geometry: Geometry = .default, paperBorder: PaperBorder? = nil) -> CGImage? {
         guard let renderer = Renderer(device: device) else { return nil }
         let size = CGSize(width: 240, height: 180)
         renderer.setLive(texture)
         renderer.geometry = geometry
+        renderer.paperBorder = paperBorder
         renderer.layer2 = adjustments.uniforms
         renderer.hsl = adjustments.colorUniforms
         renderer.setCurves(adjustments.curves)
         renderer.viewport.backingScale = 1
-        renderer.viewport.resize(viewport: size, image: CGSize(width: texture.width, height: texture.height))
+        let source = CGSize(width: texture.width, height: texture.height)
+        renderer.viewport.resize(viewport: size, image: renderer.logicalSize(forSource: source))
         renderer.viewport.fit()
         return renderer.renderOffscreen(size: size, backingScale: 1)?.makeCGImage()
     }

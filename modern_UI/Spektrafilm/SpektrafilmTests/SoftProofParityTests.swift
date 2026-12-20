@@ -331,7 +331,15 @@ final class SoftProofParityTests: XCTestCase {
     /// was proofed at the wrong size and the page captioned it wrongly.
     func testTheProofIsTheFilesSize() async throws {
         let url = try frame()
+        var source = Sidecar.newPhoto
+        source.decode.manualInput = ManualInput(exposure: -0.75, contrast: 14, brightness: -5,
+            highlights: -35, shadows: 24, balance: BalanceShift(warmth: 20, tint: -12), saturation: 12)
+        source.decode.whiteBalance = .tungsten
+        source.decode.temperature = 3200
+        try source.save(for: url)
         let session = try await developed(url, stochastic: false)
+        XCTAssertEqual(session.sidecar.renderDecode.whiteBalance, .asShot)
+        XCTAssertEqual(session.manualInput, source.decode.manualInput)
         let dir = FileManager.default.temporaryDirectory.appending(path: "spk-proof-size-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
@@ -349,7 +357,14 @@ final class SoftProofParityTests: XCTestCase {
             filmStock: session.params.filmStock, printStock: session.params.printStock,
             pixelSize: .zero, counter: 1, date: Date())
 
+        session.adjustments.clarity = 30
+        session.adjustments.texture = -15
+        session.adjustments.pointColor = PointColor(sample: SIMD3(0.45, 0.35, 0.25))
+        session.adjustments.pointColor?.shift.hue = 15
+        session.showPointRange = true
         for size in [OutputSize.original, .longEdge(2000)] {
+            recipe.sharpening = size.isOriginal ? 0 : 70
+            XCTAssertEqual(try JSONDecoder().decode(ExportRecipe.self, from: JSONEncoder().encode(recipe)), recipe)
             recipe.outputSize = size
             let outcome = try await Exporter.export(session: session, recipe: recipe, context: context,
                                                     sessionID: try XCTUnwrap(session.serviceSessionIDForExport))

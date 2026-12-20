@@ -91,6 +91,14 @@ final class SessionPrintWritebackTests: XCTestCase {
         XCTAssertEqual(restored.rgba16Bytes(), bytes)
         XCTAssertEqual(second.decodeCount, 0,
                        "the restored print decoded a frame before it was needed")
+        second.decode.inputBalance = BalanceShift(warmth: 30, tint: -10)
+        try await waitUntil("a new film print after input white balance", timeout: 20) {
+            guard let current = second.renderer.store.print(for: firstURL) else { return false }
+            return current !== restored && second.serviceSessionIDForExport != nil && !second.busy
+        }
+        let changed = try XCTUnwrap(second.renderer.store.print(for: firstURL))
+        XCTAssertFalse(changed.rgba16Bytes() == bytes)
+        XCTAssertNotEqual(second.renderer.store.printEntry(for: firstURL)?.cacheKey, key)
     }
     /// Real RAW / independent sessions: A remains on disk while another
     /// session saves B. A fresh open must not claim A is B's finished print.

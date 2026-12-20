@@ -18,13 +18,13 @@ struct TopBar: View {
                     .padding(.horizontal, 8)
                 HStack(spacing: 0) {
                     dragSpace
-                    exportButton.padding(.trailing, 12)
+                    exportButton
                 }
                 .frame(minWidth: 0, maxWidth: .infinity)
             } else {
                 titleContent
                 dragSpace
-                exportButton.padding(.trailing, 12)
+                exportButton
             }
         }
         .frame(height: Theme.Metric.topBarHeight)
@@ -110,18 +110,22 @@ struct TopBar: View {
     }
 
     private var exportButton: some View {
+        let inset: CGFloat = 6
+        // Match the window's approximately 17 pt corner inside the same inset on both axes.
+        let shape = RoundedRectangle(cornerRadius: 17 - inset, style: .continuous)
         let title = L("Export", zh: "导出")
+        let iconSize = Theme.Font.bodySize * 1.25
         return Button { session.showExport = true } label: {
             HStack(spacing: 6) {
-                PhotoTransferIcon(importing: false)
-                    .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                    .frame(width: 24, height: 24)
+                ExportGlyph()
+                    .stroke(style: StrokeStyle(lineWidth: 1.9 * iconSize / 24, lineCap: .round, lineJoin: .round))
+                    .frame(width: iconSize, height: iconSize)
                 Text(title).font(Theme.Font.body)
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background(Color(hex: 0xA82E13), in: RoundedRectangle(cornerRadius: 6))
+            .frame(height: Theme.Metric.topBarHeight - 2 * inset)
+            .background(Color(hex: 0xA82E13), in: shape)
         }
         .buttonStyle(.plain)
         .disabled(session.selection == nil)
@@ -129,11 +133,11 @@ struct TopBar: View {
         .accessibilityLabel(title)
         .accessibilityIdentifier("toolbar.export")
         .help(L(.helpExport) + " (⌘E)")
+        .padding(.trailing, inset)
     }
 }
 
-struct PhotoTransferIcon: Shape {
-    let importing: Bool
+private struct ExportGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
         p.move(to: CGPoint(x: 3.5, y: 13.6))
@@ -143,20 +147,18 @@ struct PhotoTransferIcon: Shape {
         p.addQuadCurve(to: CGPoint(x: 20.5, y: 18.5), control: CGPoint(x: 20.5, y: 20))
         p.addLine(to: CGPoint(x: 20.5, y: 13.6))
 
-        let tip: CGFloat = importing ? 14.5 : 3.5
-        let base: CGFloat = importing ? 3.5 : 14.5
-        let shoulder: CGFloat = importing ? 10.75 : 7.25
-        p.move(to: CGPoint(x: 12, y: base))
-        p.addLine(to: CGPoint(x: 12, y: tip))
-        p.move(to: CGPoint(x: 8.25, y: shoulder))
-        p.addLine(to: CGPoint(x: 12, y: tip))
-        p.addLine(to: CGPoint(x: 15.75, y: shoulder))
+        p.move(to: CGPoint(x: 12, y: 14.5))
+        p.addLine(to: CGPoint(x: 12, y: 3.5))
+        p.move(to: CGPoint(x: 8.25, y: 7.25))
+        p.addLine(to: CGPoint(x: 12, y: 3.5))
+        p.addLine(to: CGPoint(x: 15.75, y: 7.25))
         return p.applying(CGAffineTransform(a: rect.width / 24, b: 0, c: 0, d: rect.height / 24,
                                             tx: rect.minX, ty: rect.minY))
     }
 }
 
 struct CanvasZoomControls: View {
+    static let height: CGFloat = 32
     @Bindable var session: Session
 
     var body: some View {
@@ -179,7 +181,7 @@ struct CanvasZoomControls: View {
             .help(L(.helpBeforeAfter) + " (⌥\\)")
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .frame(height: Self.height)
         .background(Theme.card.opacity(0.92), in: Capsule())
     }
 

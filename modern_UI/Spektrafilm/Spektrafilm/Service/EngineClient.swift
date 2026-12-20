@@ -54,6 +54,7 @@ struct RenderOutcome: @unchecked Sendable {
     /// render rather than fetched afterwards, so nothing else can render in
     /// between and hand back somebody else's exposure (RFC-016 §1.4).
     var progress: ProgressResponse?
+    var pictureMask: MTLTexture? = nil
 }
 
 /// `preview_stock_lut`'s result: the same kind of texture a render returns,
@@ -556,6 +557,21 @@ actor EngineClient {
         return try decode(out, as: SceneLatitudeResponse.self)
     }
 
+    /// A real live-tier print of the current negative at a temporary EV.
+    /// Read and restore inside the same actor turn, including on cancellation.
+    /// The normal scheduler never receives or persists the draft.
+    func exposurePreview(sessionID id: String, ev: Double) throws -> RenderOutcome {
+        try Task.checkCancellation()
+        guard sessionID == id, let session else { throw CancellationError() }
+        struct Exposure: Decodable { let exposure_compensation_ev: Double }
+        var json: UnsafeMutablePointer<CChar>?
+        guard spk_get_params(session, &json) == SPK_OK else { throw ClientError.engine(lastError()) }
+        let current = try decode(json, as: Exposure.self)
+        let key = "exposure_compensation_ev"
+        return try renderLayers(sessionID: id, tier: "live", layers: [[key: .double(ev)]],
+                                restore: [key: .double(current.exposure_compensation_ev)])[0]
+    }
+
     /// Prints of the session's negative at several print settings, one after
     /// the other with nothing in between: each layer's delta is set, the tier
     /// reprinted, and `restore` put back at the end, so the session is left
@@ -720,7 +736,25 @@ actor EngineClient {
         // drop, which never reach a callback the app can see.
         let progress = progressLocked()
         noteRender(method, request, response, progress: progress)
-        return RenderOutcome(response: response, texture: texture, progress: progress)
+        let mask = request.includePictureMask ? texture.flatMap { pictureMask(session: session, print: $0) } : nil
+        return RenderOutcome(response: response, texture: texture, progress: progress, pictureMask: mask)
+    }
+
+    private func pictureMask(session: OpaquePointer, print: MTLTexture) -> MTLTexture? {
+        let scale = min(1.0, 1024.0 / Double(max(print.width, print.height)))
+        let width = max(1, Int((Double(print.width) * scale).rounded()))
+        let height = max(1, Int((Double(print.height) * scale).rounded()))
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        guard spk_overscan_picture_mask(session, &pixels, UInt32(width), UInt32(height)) == SPK_OK else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        pixels.withUnsafeBytes {
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                            withBytes: $0.baseAddress!, bytesPerRow: width)
+        }
+        return texture
     }
 
     // MARK: - what a render leaves in the log

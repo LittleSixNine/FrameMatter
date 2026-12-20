@@ -383,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        session?.open(urls: urls)
+        session?.addToQueue(urls)
     }
 
     /// A path passed on the command line opens too, so a capture or a script

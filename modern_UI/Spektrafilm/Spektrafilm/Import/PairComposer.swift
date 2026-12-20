@@ -34,7 +34,7 @@ enum PairComposer {
 
     /// The pair at `url` as a decode. A hole whose file is gone, or will not
     /// decode, is an empty hole rather than a failed pair.
-    static func decode(_ url: URL, checkpoint: () throws -> Void = {}) throws -> DecodedImage {
+    static func decode(_ url: URL, directInput: ManualInput? = nil, checkpoint: () throws -> Void = {}) throws -> DecodedImage {
         guard let pair = HalfFramePair.load(url) else { throw ImageDecoder.Failure.unsupported(url) }
         struct Source { let hole: HalfFramePair.Hole; let decoded: DecodedImage; let framed: CGSize }
         var sources: [HalfFramePair.Side: Source] = [:]
@@ -42,7 +42,9 @@ enum PairComposer {
             guard let hole = pair[side], hole.exists else { continue }
             try checkpoint()
             // A recipe, not pixels: the RAW is not demosaiced until something renders it.
-            guard let d = try? ImageDecoder.decode(hole.url, settings: decodeSettings(for: hole), checkpoint: checkpoint)
+            var input = decodeSettings(for: hole).forCapture(directInput == nil)
+            if let directInput { input.manualInput = directInput }
+            guard let d = try? ImageDecoder.decode(hole.url, settings: input, checkpoint: checkpoint)
             else { continue }
             sources[side] = Source(hole: hole, decoded: d, framed: hole.geometry.outputSize(for: d.pixelSize))
             shots.set(Shot(isRAW: d.isRAW, lensCorrectionSupported: d.lensCorrectionSupported,
@@ -189,6 +191,7 @@ enum PairComposer {
                 "\(p.scale),\(p.x),\(p.y),\(p.quarterTurns)",
                 "\(Int(size.width))x\(Int(size.height))", "\(Int(target.width))x\(Int(target.height))",
                 String(aspect)].joined(separator: "|")
+            + (d.inputBalance.isNeutral ? "" : "|wb:" + CacheKey.encodedConfiguration(d.inputBalance))
             + (d.rawInterpretation == .legacy ? "" : "|" + d.rawInterpretation.rawValue)
     }
 

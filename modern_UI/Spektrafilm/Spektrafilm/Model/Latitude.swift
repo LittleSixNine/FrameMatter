@@ -1,7 +1,8 @@
 //  Latitude.swift — what the Latitude section draws and what Scene Placement
 //  commits, both read off one engine call (`spk_scene_latitude`, RFC-023).
 //
-//  The section is a measurement, never a setting: the medium's response is a
+//  The section measures the medium and lets the user move its range using
+//  the existing Film Exposure control. The medium's response is a
 //  neutral ramp through the session's own film and paper, its boundaries are
 //  the ISO 6846 range the Fit targets (RFC-023 §8.2), and the histogram is
 //  the frame on the same stop axis. Nothing here is drawn by eye, which is
@@ -31,10 +32,21 @@ import Foundation
 @MainActor
 @Observable
 final class LatitudeModel {
+    enum Overlay: Equatable {
+        case collapsed, waiting, automatic, expanded
+
+        var isOpen: Bool { self == .automatic || self == .expanded }
+    }
+
     /// The last probe, and the frame it was taken on. Kept while a newer one
     /// is on its way, so the graph does not blink on every edit.
     private(set) var reply: SceneLatitudeResponse?
     private(set) var frame: URL?
+    private(set) var measuredExposure = 0.0
+    var showsExposureHint = false
+    var exposureDraft: Double?
+    var pendingExposure: Double?
+    private(set) var overlay: Overlay = .collapsed
     /// Why the last placement was refused, if it was.
     private(set) var refusal: SceneLatitudeResponse.Fit.Issue?
     /// Why the frame on screen could not be measured, in words; nil when it
@@ -47,23 +59,52 @@ final class LatitudeModel {
     /// sliders' loop so a drag during it is not swallowed.
     fileprivate var pastedFitTask: Task<Void, Never>?
 
-    fileprivate func take(_ reply: SceneLatitudeResponse, frame: URL) {
+    fileprivate func take(_ reply: SceneLatitudeResponse, frame: URL, exposure: Double) {
         self.reply = reply
         self.frame = frame
+        measuredExposure = exposure
         failure = nil
+        if overlay == .waiting { overlay = .automatic }
     }
 
     fileprivate func fail(_ why: String, frame: URL) {
         reply = nil
         self.frame = frame
         failure = why
+        if overlay == .waiting { overlay = .collapsed }
     }
 
     fileprivate func refuse(_ issue: SceneLatitudeResponse.Fit.Issue?) { refusal = issue }
 
+    func offerOverlayOnFirstPrint() {
+        if overlay == .collapsed { overlay = .waiting }
+    }
+
+    func expandOverlay() { overlay = .expanded }
+
+    func keepOverlayOpen() {
+        if overlay == .automatic { expandOverlay() }
+    }
+
+    @discardableResult
+    func collapseOverlay() -> Bool {
+        guard overlay.isOpen else { return false }
+        overlay = .collapsed
+        return true
+    }
+
+    func collapseIdleOverlay() {
+        if overlay == .automatic { collapseOverlay() }
+    }
+
     func clear() {
         refreshTask?.cancel()
+        pastedFitTask?.cancel()
         reply = nil; frame = nil; refusal = nil; failure = nil
+        showsExposureHint = false
+        exposureDraft = nil
+        pendingExposure = nil
+        overlay = .collapsed
     }
 
     /// The side a refusal is about, so each row shows only its own, in the
@@ -350,15 +391,15 @@ struct LatitudeReadout: Equatable {
         a.fractions == b.fractions && a.shadowEV == b.shadowEV && a.highlightEV == b.highlightEV
     }
 
-    init(_ r: SceneLatitudeResponse) {
+    init(_ r: SceneLatitudeResponse, exposureShift: Double = 0) {
         let h = r.scene.histogram
         let f = h.placedFractions ?? h.fractions
         let n = max(f.count, 1)
         binWidth = (h.hiEV - h.loEV) / Double(n)
         centres = (0..<f.count).map { h.loEV + (Double($0) + 0.5) * (h.hiEV - h.loEV) / Double(n) }
         fractions = f
-        shadowEV = r.medium.shadowEV
-        highlightEV = r.medium.highlightEV
+        shadowEV = r.medium.shadowEV - exposureShift
+        highlightEV = r.medium.highlightEV - exposureShift
         var b = 0.0, a = 0.0, total = 0.0
         for (c, v) in zip(centres, f) {
             total += v
@@ -375,7 +416,8 @@ struct LatitudeReadout: Equatable {
         let ev = r.medium.rampEV, y = r.medium.rampY.map(lstar)
         var slopes: [(Double, Double)] = []
         for i in 0..<max(ev.count - 1, 0) where ev[i + 1] > ev[i] {
-            slopes.append(((ev[i] + ev[i + 1]) / 2, max(0, (y[i + 1] - y[i]) / (ev[i + 1] - ev[i]))))
+            slopes.append(((ev[i] + ev[i + 1]) / 2 - exposureShift,
+                           max(0, (y[i + 1] - y[i]) / (ev[i + 1] - ev[i]))))
         }
         let peak = slopes.map(\.1).max() ?? 0
         separation = peak > 0 ? slopes.map { ($0.0, $0.1 / peak) } : []
@@ -385,12 +427,47 @@ struct LatitudeReadout: Equatable {
 }
 
 extension Session {
+    var latitudeExposureEnabled: Bool { params.simulateCapture && pair == nil && !noFilm && !batchExporting }
+    var latitudeExposureValue: Double { latitude.exposureDraft ?? filmExposure }
+
+    /// The direction of the user's compensation, independent of the auto meter.
+    var latitudeExposureHint: ExposureMethod? {
+        guard pair == nil, !noFilm, latitude.showsExposureHint else { return nil }
+        if latitudeExposureValue < 0 { return .protectHighlights }
+        if latitudeExposureValue > 0 { return .protectShadows }
+        return nil
+    }
+
+    func adjustLatitudeExposure(to ev: Double) {
+        guard latitudeExposureEnabled, let selection, latitude.frame == selection, latitude.reply != nil else { return }
+        latitude.showsExposureHint = true
+        editFilmExposure(ev)
+    }
+
+    func editFilmExposure(_ ev: Double) {
+        if latitude.exposureDraft != nil { previewLatitudeExposure(ev) }
+        else { filmExposure = ev.clamped(to: Self.filmExposureRange) }
+    }
+
+    /// A cached print has pixels but no engine session. Join any open already
+    /// in progress and let the normal first print schedule its measurement.
+    func prepareInputLatitude(for url: URL) async {
+        guard params.simulateCapture, selection == url, !noFilm, !batchExporting, latitude.frame != url else { return }
+        if serviceSessionIDForExport != nil {
+            scheduleLatitudeRefresh()
+        } else if await ensureDeveloped() == nil, !Task.isCancelled, selection == url,
+                  !noFilm, !batchExporting, latitude.frame != url {
+            latitude.fail(L("Could not develop this frame.", zh: "这张照片未能显影。"), frame: url)
+        }
+    }
+
     /// Re-measure after the canvas has a new print. Debounced: a scrub lands
     /// a render per step, and the probe only has to follow the one that
     /// settles. The medium and the scene are cached engine-side on the
     /// fields they read, so a probe after a Layer 2 or crop edit is cheap.
     func scheduleLatitudeRefresh() {
         latitude.refreshTask?.cancel()
+        guard params.simulateCapture else { return }
         latitude.refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let self else { return }
@@ -514,7 +591,7 @@ extension Session {
     /// defect this replaces. A refusal leaves the placement off, with the
     /// reason where the section already shows one.
     func resolvePendingPlacement() {
-        guard sidecar.placementNeedsFit, serviceReady, serviceSessionIDForExport != nil,
+        guard params.simulateCapture, sidecar.placementNeedsFit, serviceReady, serviceSessionIDForExport != nil,
               !scheduler.pending, latitude.pastedFitTask == nil, let url = selection else { return }
         let want = params.sceneLatitude
         latitude.pastedFitTask = Task { [weak self] in
@@ -523,7 +600,7 @@ extension Session {
             let reply = await self.probeLatitude(highlight: want.highlightPullBack,
                                                  shadow: want.shadowPullBack)
             // Superseded: another frame, or the user placed it meanwhile.
-            guard self.selection == url, self.sidecar.placementNeedsFit,
+            guard !Task.isCancelled, self.params.simulateCapture, self.selection == url, self.sidecar.placementNeedsFit,
                   self.params.sceneLatitude == want else { return }
             var placed = want
             if let reply, placed.apply(reply.fit) {
@@ -549,19 +626,25 @@ extension Session {
 
     @discardableResult
     private func probeLatitude(highlight: Double, shadow: Double) async -> SceneLatitudeResponse? {
-        guard serviceReady, let url = selection, serviceSessionIDForExport != nil else { return nil }
+        guard serviceReady, let url = selection, let id = serviceSessionIDForExport else { return nil }
+        let exposure = scheduler.sent.exposureCompensationEV
+        let exposureSettled = !scheduler.pending || exposure == filmExposure
         let request = latitudeRequest(highlight: highlight, shadow: shadow)
         do {
             let reply = try await client.sceneLatitude(request)
-            guard selection == url else { return nil }
-            latitude.take(reply, frame: url)
+            guard selection == url, serviceSessionIDForExport == id, !Task.isCancelled else { return nil }
+            // A queued exposure render may have reached the engine before this probe.
+            // The following render refreshes the graph with the settled value.
+            if exposureSettled && exposure == scheduler.sent.exposureCompensationEV {
+                latitude.take(reply, frame: url, exposure: exposure)
+            }
             return reply
         } catch {
             // Say why, rather than going blank. The engine's two expected
             // refusals get plain words; anything else is passed on as it is.
             // Not cached engine-side, so the probe tries again after the next
             // render — cheap (~6 ms measured), and right once the pair changes.
-            guard selection == url else { return nil }
+            guard selection == url, serviceSessionIDForExport == id, !Task.isCancelled else { return nil }
             let text = "\(error)"
             let why = text.contains("boundaries do not lie inside") ? L(.latitudeUnmeasurable)
                     : text.contains("no positive pixels") ? L(.latitudeNoLight)

@@ -257,6 +257,11 @@ spk_status spk_scene_latitude(spk_session* session, const char* request_json, ch
  * quads hold at every tier. Never renders. */
 spk_status spk_overscan_geometry(spk_session* session, char** out_json);
 
+/* Canvas-only picture coverage from the last rendered film gate, as row-major
+ * R8 in a caller-owned width*height buffer. Use at most 1024 pixels per side.
+ * Coverage follows the exposure penumbra and excludes rebates and perforations. */
+spk_status spk_overscan_picture_mask(spk_session* session, uint8_t* out, uint32_t width, uint32_t height);
+
 /* Tiers are the three API-SPEC §6 names: "live", "preview", "full". */
 spk_status spk_reprint(spk_session* session, const char* tier, spk_result* out);
 spk_status spk_render(spk_session* session, const char* tier, spk_result* out);

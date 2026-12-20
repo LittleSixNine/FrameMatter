@@ -16,10 +16,138 @@
 //     that is still a film render away (RFC-015 §3).
 
 import Metal
+import CoreImage
 import XCTest
 
 @MainActor
 final class WhiteBalanceTests: XCTestCase {
+
+    func testInputBalanceUsesLinearMidtonesAndRejectsClippedOrSaturatedSamples() throws {
+        func frame(_ rgb: SIMD3<Double>) -> DecodedImage {
+            let color = CIColor(red: rgb.x, green: rgb.y, blue: rgb.z, alpha: 1,
+                                colorSpace: ImageDecoder.linearP3)!
+            let image = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 80, height: 60))
+            return DecodedImage(linear: image, display: image, pixelSize: image.extent.size, isRAW: false,
+                                sourceURL: URL(fileURLWithPath: "/unused"), asShotTemperature: nil, asShotTint: nil)
+        }
+        for bad in [SIMD3<Double>(0,0,0), SIMD3(1,1,1), SIMD3(0.88,0.1,0.03)] {
+            XCTAssertNil(ImageDecoder.estimateBalance(frame(bad), current: BalanceShift()))
+        }
+        let grey = frame([0.34,0.31,0.22])
+        let neutral = try XCTUnwrap(ImageDecoder.estimateBalance(grey, current: BalanceShift()))
+        XCTAssertLessThan(neutral.warmth, 0)
+        XCTAssertGreaterThan(neutral.tint, 0)
+        let corrected = grey.balanced(neutral)
+        let center = CGPoint(x: 0.5, y: 0.5)
+        let rgb = try XCTUnwrap(ImageDecoder.sampleLinear(corrected, at: center))
+        XCTAssertEqual(rgb.x, rgb.y, accuracy: 0.001)
+        XCTAssertEqual(rgb.y, rgb.z, accuracy: 0.001)
+        let repeated = try XCTUnwrap(ImageDecoder.estimateBalance(corrected, current: neutral, point: center))
+        XCTAssertEqual(repeated.warmth, neutral.warmth, accuracy: 0.2)
+        XCTAssertEqual(repeated.tint, neutral.tint, accuracy: 0.2)
+    }
+
+    func testAutomaticAndPickedBalanceOnJPEGWithUndo() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appending(path: "warm.jpg")
+        let source = CIImage(color: CIColor(red: 0.62, green: 0.58, blue: 0.49))
+            .cropped(to: CGRect(x: 0, y: 0, width: 192, height: 128))
+        try ImageDecoder.context.writeJPEGRepresentation(of: source, to: url, colorSpace: ImageDecoder.displayP3)
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
+        let s = Session()
+        s.open(urls: [url])
+        try await waitUntil("JPEG") { s.decoded != nil }
+        let original = s.decode
+        s.measureInputBalance()
+        try await waitUntil("auto WB") { !s.measuringBalance }
+        let corrected = s.decode
+        XCTAssertLessThan(corrected.inputBalance.warmth, -10)
+        let next = await s.ensureDecoded()
+        let sample = try XCTUnwrap(ImageDecoder.sampleLinear(try XCTUnwrap(next), at: CGPoint(x: 0.5, y: 0.5)))
+        XCTAssertEqual(sample.x, sample.z, accuracy: 0.002)
+        s.undo()
+        XCTAssertEqual(s.decode, original)
+        s.measureInputBalance(at: CGPoint(x: 0.5, y: 0.5))
+        try await waitUntil("grey picker") { !s.measuringBalance }
+        XCTAssertEqual(s.decode.inputBalance.warmth, corrected.inputBalance.warmth, accuracy: 0.5)
+        s.flushSave()
+        XCTAssertEqual(Sidecar.load(for: url)?.decode.inputBalance, s.decode.inputBalance)
+        _ = await s.ensureDecoded()
+    }
+
+    func testPickerTracksTheCroppedAndFlippedImage() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appending(path: "split.jpg")
+        let warm = CIImage(color: CIColor(red: 0.62, green: 0.58, blue: 0.49))
+            .cropped(to: CGRect(x: 0, y: 0, width: 64, height: 128))
+        let cool = CIImage(color: CIColor(red: 0.49, green: 0.58, blue: 0.62))
+            .cropped(to: CGRect(x: 0, y: 0, width: 256, height: 128))
+        try ImageDecoder.context.writeJPEGRepresentation(of: warm.composited(over: cool), to: url, colorSpace: ImageDecoder.displayP3)
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
+        let s = Session()
+        s.open(urls: [url])
+        try await waitUntil("split JPEG") { s.decoded != nil }
+        s.geometry.crop = CropRect(x: 0, y: 0, width: 0.5, height: 1)
+        s.geometry.flipH = true
+        s.wbPickerActive = true
+        s.picked(normalised: CGPoint(x: 0.75, y: 0.5))
+        try await waitUntil("sample warm quarter") { !s.measuringBalance }
+        XCTAssertLessThan(s.decode.inputBalance.warmth, -10)
+        XCTAssertFalse(s.wbPickerActive)
+        _ = await s.ensureDecoded()
+    }
+
+    func testTIFFCorrectsBothDecodePathsAndRejectsOldFramePick() async throws {
+        let a = try frame(), b = try frame()
+        let s = Session()
+        s.open(urls: [a, b])
+        s.click(a)
+        try await waitUntil("TIFF") { s.decoded != nil }
+        let before = try XCTUnwrap(s.decoded)
+        let point = CGPoint(x: 0.5, y: 0.5)
+        let grey = try XCTUnwrap(ImageDecoder.sampleLinear(before, at: point))
+        var d = s.decode
+        d.inputBalance = BalanceShift(warmth: 45, tint: -10)
+        s.decode = d
+        let newFrame = await s.ensureDecoded()
+        let after = try XCTUnwrap(newFrame)
+        let warm = try XCTUnwrap(ImageDecoder.sampleLinear(after, at: point))
+        XCTAssertGreaterThan(warm.x, grey.x)
+        XCTAssertLessThan(warm.z, grey.z)
+        XCTAssertNotEqual(try XCTUnwrap(ImageDecoder.makePreviewTexture(before, device: s.renderer.device, maxEdge: 80, storageMode: .shared)).rgba16Bytes(),
+                          try XCTUnwrap(ImageDecoder.makePreviewTexture(after, device: s.renderer.device, maxEdge: 80, storageMode: .shared)).rgba16Bytes())
+        s.measureInputBalance(at: point)
+        s.click(b)
+        try await waitUntil("next TIFF") { s.decoded?.sourceURL == b && !s.measuringBalance }
+        XCTAssertTrue(s.decode.inputBalance.isNeutral)
+    }
+
+    func testInputAndPrintCorrectionsHaveIndependentScope() throws {
+        var s = Sidecar.newPhoto
+        s.decode.inputBalance = BalanceShift(warmth: 22, tint: 4)
+        s.adjustments.shadowBalance.tint = 37
+        s.adjustments.highlightBalance.warmth = -31
+        s.adjustments.colorBalanceAmount = 25
+        let t = Sidecar.newPhoto
+        let input = SettingsClip(groups: [.whiteBalance], settings: s, sourceName: "").applied(to: t)
+        XCTAssertEqual(input.decode.inputBalance, s.decode.inputBalance)
+        XCTAssertEqual(input.adjustments, t.adjustments)
+        let post = SettingsClip(groups: [.postDev], settings: s, sourceName: "").applied(to: t)
+        XCTAssertEqual(post.adjustments, s.adjustments)
+        XCTAssertEqual(post.decode, t.decode)
+        XCTAssertNotEqual(CacheKey.decodeConfiguration(s.decode), CacheKey.decodeConfiguration(t.decode))
+        XCTAssertThrowsError(try AgentDocument.validate(["decode":["inputBalance":["warmth":101]]]))
+        let restored = try JSONDecoder().decode(Sidecar.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(restored, s)
+    }
 
     // MARK: - the wire
 
@@ -274,7 +402,11 @@ final class WhiteBalanceTests: XCTestCase {
     /// shortest way to make the two disagree.
     func testAPasteRetargetsTheLabel() async throws {
         let url = try frame()
-        let session = Session()
+        let suite = "wb-paste-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(clipboardDefaults: defaults)
+        XCTAssertTrue(session.clipboardGroups.contains(.exposure))
         session.open(urls: [url])
         try await waitUntil("the frame to decode") { session.decoded != nil }
         try await waitUntil("the engine to warm up") { session.serviceReady }

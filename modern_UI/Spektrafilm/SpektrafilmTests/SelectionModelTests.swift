@@ -5,7 +5,7 @@
 //  `session.selectedFrames`), so every rule here is a rule about which
 //  photographs get written. Four of them:
 //
-//  * a plain click picks exactly one frame, collapsing whatever set there was;
+//  * a click inside the set chooses the source, one outside starts a new set;
 //  * ⌘-click toggles one frame, in both directions;
 //  * the frame on the canvas cannot be removed from the set;
 //  * the filmstrip and the Browse grid draw the same marks, from the one
@@ -162,11 +162,11 @@ final class SelectionModelTests: XCTestCase {
                        "⌘-clicking the open frame removed it from the batch")
         XCTAssertEqual(session.selection, urls[1], "…and it moved the canvas doing it")
 
-        // The way to drop it is to open another frame, which is a plain click
-        // — and that collapses the set, so the frame it left is gone too. Both
-        // are the same rule: the set is never short of the open frame.
         session.click(urls[2])
-        XCTAssertEqual(session.selectedFrames, [urls[2]])
+        XCTAssertEqual(session.selection, urls[2])
+        XCTAssertEqual(session.selectedFrames, [urls[0], urls[1], urls[2]])
+        session.click(urls[1], command: true)
+        XCTAssertEqual(session.selectedFrames, [urls[0], urls[2]])
         XCTAssertTrue(session.selectedFrames.contains(try XCTUnwrap(session.selection)))
     }
 
@@ -174,6 +174,35 @@ final class SelectionModelTests: XCTestCase {
     ///
     /// `selectedFrames` maps over `frames`, so a url left behind is invisible
     /// — the batch would be short by one with nothing on screen to say which.
+    func testRemoveSelectedFromQueueKeepsFilesAndSavedEdits() throws {
+        let (s, urls) = try openedSession()
+        defer { urls.forEach { Sidecar.remove(for: $0) } }
+        s.click(urls[1])
+        s.sidecar.adjustments.contrast = 22
+        s.click(urls[2], command: true)
+        XCTAssertEqual(s.removalTargets(for: urls[0]), [urls[0]])
+        XCTAssertEqual(s.removalTargets(for: urls[2]), [urls[1], urls[2]])
+        s.batchExporting = true
+        s.removeFromQueue(s.selectedFrames)
+        XCTAssertEqual(s.frames.count, 4)
+        s.batchExporting = false
+        s.removeFromQueue(s.removalTargets(for: urls[2]))
+        XCTAssertEqual(s.frames.map(\.id), [urls[0], urls[3]])
+        XCTAssertEqual(s.selectedFrames, [urls[3]])
+        XCTAssertEqual(s.selection, urls[3])
+        XCTAssertEqual(Sidecar.load(for: urls[1])?.adjustments.contrast, 22)
+        XCTAssertNil(s.frameStates[urls[1]])
+        XCTAssertNil(s.savedGeometry[urls[1]])
+        s.selectAllFrames()
+        s.removeFromQueue(s.selectedFrames)
+        XCTAssertTrue(s.frames.isEmpty)
+        XCTAssertNil(s.selection)
+        XCTAssertTrue(s.selectedFrames.isEmpty)
+        for url in urls { XCTAssertTrue(FileManager.default.fileExists(atPath: url.path)) }
+        s.addToQueue([urls[1]])
+        XCTAssertEqual(s.sidecar.adjustments.contrast, 22)
+    }
+
     func testTheSetFollowsTheLibrary() throws {
         let (session, urls) = try openedSession()
         session.click(urls[0])
@@ -282,7 +311,7 @@ final class SelectionModelTests: XCTestCase {
         let (s, urls) = try openedSession()
         defer { urls.forEach { Sidecar.remove(for: $0) } }
         s.click(urls[1])
-        s.clipboardGroups = [.exposure]
+        s.syncItems = [.printLight]
         s.sidecar.params.printBrightnessStops = 0.5
         s.copySettings()
         let clipboard = s.clipboard
@@ -323,6 +352,53 @@ final class SelectionModelTests: XCTestCase {
         XCTAssertEqual(s.status, L(.clipSyncNothing))
     }
 
+    func testPickSourceAfterMultiSelectionAndSyncEffects() throws {
+        let (s, urls) = try openedSession()
+        defer { urls.forEach { Sidecar.remove(for: $0) } }
+        s.click(urls[0])
+        s.click(urls[1], command: true)
+        s.click(urls[2], command: true)
+        s.click(urls[1])
+        XCTAssertEqual(s.selection, urls[1])
+        XCTAssertEqual(s.syncTargets, [urls[0], urls[2]])
+        s.showInspector(.presets)
+        XCTAssertFalse(s.showsSelectionSync)
+        s.showInspector(.film)
+        XCTAssertTrue(s.showsSelectionSync)
+        s.sidecar.params.lightLeaks.active = true
+        s.sidecar.paperBorder = .insW
+        s.sidecar.adjustments.contrast = 12
+        s.sidecar.geometry.quarterTurns = 1
+        s.syncSettings()
+        for url in [urls[0], urls[2]] {
+            let result = try XCTUnwrap(Sidecar.load(for: url))
+            XCTAssertTrue(result.params.lightLeaks.active)
+            XCTAssertEqual(result.paperBorder, .insW)
+            XCTAssertEqual(result.adjustments.contrast, 12)
+            XCTAssertEqual(result.geometry.quarterTurns, 0)
+        }
+        XCTAssertNil(Sidecar.load(for: urls[3]))
+        s.endMultiSelection()
+        XCTAssertEqual(s.selectedFrames, [urls[1]])
+        XCTAssertFalse(s.showsSelectionSync)
+        XCTAssertFalse(s.canSyncSettings)
+    }
+
+    func testSyncScopeIsIndependentFromNewPresetAndRemembersSelection() throws {
+        let name = "sync-items-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(["postDev"], forKey: Session.clipboardGroupsKey)
+        let s = Session(clipboardDefaults: defaults)
+        XCTAssertTrue(s.syncItems.isSuperset(of: ParametersTab.postDev.presetItems))
+        XCTAssertTrue(s.syncItems.contains(.paperBorder))
+        XCTAssertFalse(s.syncItems.contains(.second))
+        XCTAssertFalse(s.syncItems.contains(.perspective))
+        s.syncItems = [.contrast, .paperBorder]
+        XCTAssertEqual(Session(clipboardDefaults: defaults).syncItems, [.contrast, .paperBorder])
+        XCTAssertEqual(DevelopPreset(name: "", source: Sidecar()).selectedItems, PresetItem.style)
+    }
+
     func testSyncRequiresASourceTargetsAndGroupsAndRefusesExport() throws {
         let (s, urls) = try openedSession()
         defer { urls.forEach { Sidecar.remove(for: $0) } }
@@ -330,11 +406,11 @@ final class SelectionModelTests: XCTestCase {
         s.click(urls[0])
         XCTAssertFalse(s.canSyncSettings)
         s.selectAllFrames()
-        s.clipboardGroups = []
+        s.syncItems = []
         XCTAssertFalse(s.canSyncSettings)
         s.syncSettings()
         XCTAssertNil(Sidecar.load(for: urls[1]))
-        s.clipboardGroups = [.exposure]
+        s.syncItems = [.printLight]
         s.sidecar.params.printBrightnessStops = 2
         s.batchExporting = true
         XCTAssertFalse(s.canSyncSettings)
@@ -347,7 +423,7 @@ final class SelectionModelTests: XCTestCase {
         defer { urls.forEach { Sidecar.remove(for: $0) } }
         s.click(urls[0])
         s.selectAllFrames()
-        s.clipboardGroups = [.exposure]
+        s.syncItems = [.printLight]
         s.sidecar.params.printBrightnessStops = 2
         // A directory cannot be replaced by Data.write(.atomic). No machine
         // permissions or global store override are needed to force failure.

@@ -970,6 +970,12 @@ crop overlay, a meter or a per-gate print cut on the picture and off the
 rebate. The quad is the gate's nominal rectangle; the gate's own corners, ears
 and penumbra are inside a few tenths of a millimetre of it.
 
+**`spk_overscan_picture_mask(session, out, width, height)`** writes one
+byte of picture coverage per pixel across the last rendered film canvas.
+The caller owns the buffer and supplies dimensions from 1 to 1024. The
+coverage follows the exposure gate and its optical penumbra. This is a
+display mask for adjusting the picture separately from the film rebate.
+
 **Proposed, not implemented** (for the frontend contract):
 
 1. A per-gate Scene Placement for a pair (the half-frame pair's E3).
@@ -1839,6 +1845,26 @@ are non-neutral. Masks keep the existing tone block and gain no new controls.
 Nonfinite/out-of-range persisted colour values are bounded at uniform packing;
 CLI/MCP validates and rejects illegal patches before applying any leaf.
 
+
+#### Host white balance and wheel strength
+
+The CLI/MCP edit document and sidecars expose the following host fields.
+None adds a C ABI field or changes baked profiles.
+
+| Path | Units and default | Application |
+|---|---|---|
+| `decode.inputBalance.warmth`, `decode.inputBalance.tint` | −100…100, 0 | Relative linear P3 input gains after RAW or flat decode, before film. |
+| `adjustments.shadowBalance.warmth`, `adjustments.shadowBalance.tint` | −100…100, 0 | Encoded scan below working mid-grey. |
+| `adjustments.highlightBalance.warmth`, `adjustments.highlightBalance.tint` | −100…100, 0 | Encoded scan above working mid-grey. |
+| `adjustments.colorBalanceAmount` | 0…100%, 100 | Joint multiplier on master and zone colour offsets and luminance. |
+
+Missing fields decode at their defaults. Neutral input corrections leave
+existing display and print cache keys unchanged. White Balance copies input
+gains including the measured result of Auto. Post-Dev copies the two zones
+and wheel strength. The scan's zones fade smoothly to zero at mid-grey,
+preserve shader luma and run before the existing global tone pass.
+The HSL uniform block now has a float4 for those two pairs and a 208-byte stride.
+Masks retain their original layout. The clipping indicator is view-only.
 
 ### 22.2 Host-only metadata acknowledgement
 

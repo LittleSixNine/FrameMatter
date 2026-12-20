@@ -79,7 +79,7 @@ final class UpstreamToolsTests: XCTestCase {
         XCTAssertTrue(a.colorUniforms.mixR.x.isFinite)
         XCTAssertEqual(a.colorUniforms.mixB.y,1)
         XCTAssertEqual(MemoryLayout<Layer2Uniforms>.stride,224)
-        XCTAssertEqual(MemoryLayout<HSLUniforms>.stride,192)
+        XCTAssertEqual(MemoryLayout<HSLUniforms>.stride,272)
     }
     func testOffscreenExplicitGradeDoesNotInheritLiveColourAndRestoresIt() throws {
         let gpu=try XCTUnwrap(MTLCreateSystemDefaultDevice()),r=try XCTUnwrap(Renderer(device:gpu))

@@ -144,11 +144,12 @@ enum ImageDecoder {
     static var openable: Set<String> { rawExtensions.union(flatExtensions) }
 
     enum Failure: Error, LocalizedError {
-        case unsupported(URL), rawFilterUnavailable(URL), noColorSpace, emptyFrame, noFrameBuffer(Int)
+        case unsupported(URL), rawFilterUnavailable(URL), noColorSpace, emptyFrame, inputTone, noFrameBuffer(Int)
         var errorDescription: String? {
             switch self {
             case .unsupported(let u): "cannot decode \(u.lastPathComponent)"
             case .rawFilterUnavailable(let u): "no RAW decoder for \(u.lastPathComponent)"
+            case .inputTone: "could not apply manual input tone"
             case .noColorSpace: "could not construct the working colour space"
             case .emptyFrame: "the decoded frame has no pixels"
             case .noFrameBuffer(let bytes): "could not allocate \(bytes / 1_000_000) MB for the frame"
@@ -206,14 +207,29 @@ enum ImageDecoder {
 
     // MARK: decode
 
-    static func decode(_ url: URL, settings: DecodeSettings,
+    static func decode(_ url: URL, settings: DecodeSettings, directPair: Bool = false,
                        checkpoint: () throws -> Void = {}) throws -> DecodedImage {
         // A half-frame pair decodes as its two frames on one piece of film.
-        if HalfFramePair.isPair(url) { return try PairComposer.decode(url, checkpoint: checkpoint) }
+        if HalfFramePair.isPair(url) {
+            return try PairComposer.decode(url, directInput: directPair ? settings.manualInput : nil, checkpoint: checkpoint)
+        }
         let sourceEXIF = sourceEXIF(from: url)
-        return rawExtensions.contains(url.pathExtension.lowercased())
-            ? try decodeRAW(url, settings: settings, sourceEXIF: sourceEXIF, checkpoint: checkpoint)
-            : try decodeFlat(url, sourceEXIF: sourceEXIF, checkpoint: checkpoint)
+        let source: DecodedImage
+        if rawExtensions.contains(url.pathExtension.lowercased()) {
+            do {
+                source = try decodeRAW(url, settings: settings, sourceEXIF: sourceEXIF, checkpoint: checkpoint)
+            } catch Failure.rawFilterUnavailable, Failure.unsupported {
+                try checkpoint()
+                source = try LibRawFallback.decode(url, settings: settings, sourceEXIF: sourceEXIF)
+                try checkpoint()
+            }
+        } else {
+            source = try decodeFlat(url, sourceEXIF: sourceEXIF, checkpoint: checkpoint)
+        }
+        if !settings.manualInput.isNeutral {
+            return try source.adjustingInput(settings.manualInput)
+        }
+        return source.balanced(settings.inputBalance)
     }
 
     /// Read metadata once at the door. A side channel, with one exception:
@@ -464,14 +480,137 @@ enum ImageDecoder {
         var px = [Float](repeating: 0, count: 4)
         context.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
                        format: .RGBAf, colorSpace: linearP3)
+        guard px[3] > 0.98 else { return nil }
         return SIMD3(Double(px[0]), Double(px[1]), Double(px[2]))
     }
 
-    /// The RAW filter's own estimate of temperature/tint that makes `p` neutral.
-    static func neutral(at p: CGPoint, in url: URL) -> (temperature: Double, tint: Double)? {
-        guard let f = CIRAWFilter(imageURL: url) else { return nil }
-        let e = f.outputImage?.extent ?? .zero
-        f.neutralLocation = CGPoint(x: e.origin.x + p.x * e.width, y: e.origin.y + (1 - p.y) * e.height)
-        return (Double(f.neutralTemperature), Double(f.neutralTint))
+    // Sample the ungraded linear image. Undo the current correction for a
+    // repeatable estimate, even when Auto is pressed a second time.
+    static func estimateBalance(_ decoded: DecodedImage, current: BalanceShift,
+                                point: CGPoint? = nil) -> BalanceShift? {
+        let gains = current.linearGains
+        if let point {
+            guard let rgb = sampleLinear(decoded, at: point) else { return nil }
+            return BalanceShift.neutralizing(rgb / gains)
+        }
+        let bounds = decoded.linear.extent
+        guard !bounds.isEmpty, !bounds.isInfinite else { return nil }
+        let scale = min(1, 160 / max(bounds.width, bounds.height))
+        let w = max(1, Int(bounds.width * scale)), h = max(1, Int(bounds.height * scale))
+        let preview = decoded.linear.transformed(by: .init(translationX: -bounds.minX, y: -bounds.minY))
+            .transformed(by: .init(scaleX: scale, y: scale))
+        var pixels = [SIMD4<Float>](repeating: .zero, count: w * h)
+        pixels.withUnsafeMutableBytes { bytes in
+            context.render(preview, toBitmap: bytes.baseAddress!, rowBytes: w * 16,
+                           bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                           format: .RGBAf, colorSpace: linearP3)
+        }
+        // Median log ratios reject isolated coloured objects and specular
+        // highlights. Skip deep shadows, clipped channels and vivid colours.
+        var warmth = [Double](), tint = [Double]()
+        for pixel in pixels where pixel.w > 0.98 {
+            let rgb = SIMD3<Double>(Double(pixel.x), Double(pixel.y), Double(pixel.z)) / gains
+            let low = min(rgb.x, rgb.y, rgb.z), high = max(rgb.x, rgb.y, rgb.z)
+            guard low > 0.008, high < 0.94, low > 0.52 * high,
+                  let shift = BalanceShift.neutralizing(rgb) else { continue }
+            warmth.append(shift.warmth)
+            tint.append(shift.tint)
+        }
+        guard warmth.count >= max(1, pixels.count / 100) else { return nil }
+        let middle = warmth.count / 2
+        return BalanceShift(warmth: warmth.sorted()[middle], tint: tint.sorted()[middle])
+    }
+}
+
+extension BalanceShift {
+    // Log-channel gains in the decoder's extended linear Display P3 space.
+    // Preserve the Y of a neutral input. No clipping before film exposure.
+    var linearGains: SIMD3<Double> {
+        let t = warmth.clamped(to: -100...100) / 100
+        let g = tint.clamped(to: -100...100) / 100
+        let v = SIMD3<Double>(exp2(t), exp2(-g), exp2(-t))
+        return v / (0.228975 * v.x + 0.691739 * v.y + 0.079286 * v.z)
+    }
+
+    static func neutralizing(_ rgb: SIMD3<Double>) -> BalanceShift? {
+        guard rgb.x.isFinite, rgb.y.isFinite, rgb.z.isFinite,
+              min(rgb.x, rgb.y, rgb.z) > 0.001, max(rgb.x, rgb.y, rgb.z) < 0.999 else { return nil }
+        let t = 50 * log2(rgb.z / rgb.x)
+        let g = 100 * log2(rgb.y / sqrt(rgb.x * rgb.z))
+        guard abs(t) <= 100, abs(g) <= 100 else { return nil }
+        return BalanceShift(warmth: t, tint: g)
+    }
+}
+
+extension DecodedImage {
+    // Compile once for Core Image's extended linear Display P3 working space.
+    private static let inputKernel = Result<CIColorKernel, Error> {
+        let kernels = try CIKernel.kernels(withMetalString: """
+        #include <CoreImage/CoreImage.h>
+        using namespace metal;
+        [[stitchable]] float4 directInput(coreimage::sample_t pixel, float4 tone, float saturation) {
+            float3 rgb = pixel.rgb / max(pixel.a, 1e-6f);
+            const float y = dot(rgb, float3(0.228975f, 0.691739f, 0.079286f));
+            // Adjust log luminance around 18% grey. Each mapping has positive slope
+            // even at the slider limits. Preserve headroom and ratios across channels.
+            if (y > 1e-8f && any(tone != 0.0f)) {
+                float x = log2(y / 0.18f);
+                float contrast = tone.x * 5.0f * tanh(x / 5.0f);
+                x += contrast;
+                float middle = tone.y / (1.0f + x*x/9.0f);
+                x += middle;
+                float zones = tone.z * smoothstep(0.0f, 4.0f, x)
+                            + tone.w * smoothstep(0.0f, 4.0f, -x);
+                rgb *= exp2(contrast + middle + zones);
+            }
+            if (saturation != 0.0f) {
+                float light = dot(rgb, float3(0.228975f, 0.691739f, 0.079286f));
+                float low = min(rgb.r, min(rgb.g, rgb.b));
+                float room = clamp(low / max(light, 1e-8f), 0.0f, 1.0f);
+                rgb += (rgb - light) * (saturation > 0.0f ? saturation * room : saturation);
+            }
+            return float4(rgb * pixel.a, pixel.a);
+        }
+        """)
+        guard let kernel = kernels.first as? CIColorKernel else { throw ImageDecoder.Failure.inputTone }
+        return kernel
+    }
+
+    func adjustingInput(_ input: ManualInput) throws -> DecodedImage {
+        let base = balanced(input.balance, exposure: input.exposure)
+        guard input.hasToneOrSaturation else { return base }
+        let kernel = try Self.inputKernel.get()
+        let tone = CIVector(x: input.contrast.clamped(to: -50...50) / 100,
+                            y: input.brightness.clamped(to: -50...50) / 50,
+                            z: input.highlights.clamped(to: -100...100) / 50,
+                            w: input.shadows.clamped(to: -100...100) / 50)
+        let saturation = input.saturation.clamped(to: -100...100) / 100
+        return try base.mappingInput { image in
+            guard let adjusted = kernel.apply(extent: image.extent, arguments: [image, tone, saturation])
+            else { throw ImageDecoder.Failure.inputTone }
+            return adjusted
+        }
+    }
+
+    func balanced(_ shift: BalanceShift, exposure: Double = 0) -> DecodedImage {
+        guard !shift.isNeutral || exposure != 0 else { return self }
+        let gain = shift.linearGains * exp2(exposure.clamped(to: -5...5))
+        func corrected(_ image: CIImage) -> CIImage {
+            image.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: gain.x, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: gain.y, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: gain.z, w: 0)
+            ])
+        }
+        return mappingInput(corrected)
+    }
+
+    private func mappingInput(_ corrected: (CIImage) throws -> CIImage) rethrows -> DecodedImage {
+        try DecodedImage(linear: corrected(linear), display: corrected(display),
+                            pixelSize: pixelSize, isRAW: isRAW,
+                            lensCorrectionSupported: lensCorrectionSupported,
+                            sourceURL: sourceURL, sourceEXIF: sourceEXIF,
+                            asShotTemperature: asShotTemperature, asShotTint: asShotTint,
+                            lifetime: lifetime, faceDisplay: corrected(faceDisplay))
     }
 }

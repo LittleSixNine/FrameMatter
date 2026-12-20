@@ -31,6 +31,36 @@ import XCTest
 @MainActor
 final class SurfaceAgreementTests: XCTestCase {
 
+    func testClippingPreviewFlagsOnlyEndpointsAndNeverOriginalOrExport() throws {
+        let r = try XCTUnwrap(Renderer())
+        let size = CGSize(width: 64, height: 32)
+        r.viewport.backingScale = 1
+        for value: UInt16 in [0, 12000, 65535] {
+            let card = try solid(r, red: value, green: value, blue: value, width: 64, height: 32)
+            r.setLive(card)
+            r.original = card
+            r.viewport.resize(viewport: size, image: size)
+            r.viewport.fit()
+            func centre() throws -> (Double, Double, Double) {
+                let image = try XCTUnwrap(r.renderOffscreen(size: size, backingScale: 1)?.makeCGImage())
+                return try rgb(image, x: 32, y: 16)
+            }
+            r.showClipping = false
+            let before = try centre()
+            r.showClipping = true
+            let marked = try centre()
+            if value == 0 { XCTAssertGreaterThan(marked.2, marked.0 + 0.5) }
+            else if value == 65535 { XCTAssertGreaterThan(marked.0, marked.2 + 0.5) }
+            else { XCTAssertEqual(marked.0, before.0) }
+            r.showOriginal = true
+            let original = try centre()
+            XCTAssertEqual(original.0, before.0)
+            XCTAssertEqual(original.2, before.2)
+            r.showOriginal = false
+            XCTAssertEqual(try XCTUnwrap(r.applyAdjustments(Adjustments(), to: card)).rgba16Bytes(), card.rgba16Bytes())
+        }
+    }
+
     // MARK: - the histogram (GPU, no fixture)
 
     /// The canvas histogram describes the picture the canvas shows: after a

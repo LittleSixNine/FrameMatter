@@ -14,10 +14,10 @@ they stay put; new material goes in new subsections.
 ## 0. The product, end to end
 
 ```
-  ┌─ FrameMatter.app ── one arm64 binary, 32 MB, macOS 15+ ────────────────┐
+  ┌─ FrameMatter.app ── Apple silicon, macOS 15+ ──────────────────────────┐
   │  SwiftUI + AppKit + Metal · English / 简体中文                         │
   │                                                                       │
-  │  Import/      RAW + TIFF decode (Core Image) → linear ProPhoto float  │
+  │  Import/      Core Image or LibRaw helper → linear ProPhoto float     │
   │  Session      all state · @Observable · @MainActor                    │
   │  Renderer     the canvas: Layer 2, geometry, histogram                │
   │  Export/      recipes · soft proof · batch · ImageIO writers          │
@@ -34,11 +34,11 @@ they stay put; new material goes in new subsections.
   │  │  pipeline/  the node sequence, the session, the C ABI           │   │
   │  └─────────────────────────────────────────────────────────────────┘   │
   │  Resources/engine/    baked constants, 28 profiles, 8 print LUTs      │
-  │  Resources/Licenses/  four licence texts, shown in About              │
+  │  Resources/Licenses/  bundled licences and source notices             │
   └───────────────────────────────────────────────────────────────────────┘
 ```
 
-- **One process.** No pipe, no subprocess, no Python at run time. The engine
+- **In-process render engine.** RAW import can launch a bundled LibRaw decoder if Core Image cannot open the file. The engine
   takes pixels and returns an `MTLTexture` the canvas draws, zero-copy
   (RFC-014). The Python implementation it was ported from lives upstream and
   is only the oracle for the parity harnesses (§8.6).
@@ -276,10 +276,10 @@ Each visited page retains its scroll position and its sections use their existin
 
 | tab | controls |
 |---|---|
-| Presets | Searchable thumbnail presets, categories and favorites, selectable save scope, updates and batch application |
-| Pre-Dev | Latitude, input / camera, perspective, film format, scene placement, scene curve, tone mask when enabled |
+| Presets | Searchable thumbnail presets, categories and favorites, selectable save scope, updates, batch application |
+| Pre-Dev | Simulate Capture switch, input balance, RAW controls, perspective, film format and optional tone mask. Simulation adds latitude, metering, film exposure, scene placement and scene curve. |
 | Film | Film and paper stocks, grain, enlarger |
-| Post-Dev | White balance, exposure, HSL, channel mixer, curves, colour balance, local masks when enabled |
+| Post-Dev | Global, shadow and highlight white balance, exposure (clipping warning, clarity, texture and single-frame vignette), HSL with point color, channel mixer, curves, colour wheels and strength, local masks when enabled |
 | Effects | Film edge, light leaks, date back, scratches, dust and aging textures |
 | Crop | Crop, straighten, rotate and flip for a single frame, or placement and pair controls on a half-frame pair |
 
@@ -299,12 +299,27 @@ Costs, precisely:
   — the frame's long edge in mm — and the engine divides its µm quantities by
   it. Call the same photograph 35 mm and its grain is coarser, correctly.
   Cropping does not change it unless `recalculateEffectsAfterCrop` is on.
-- **Three white balances, three stages.** Camera's is the decode's (kelvin);
-  Post-Dev's is Layer 2's, on the scan; the enlarger's filter pack is what
-  **Solve** solves. Two stages never share a name.
+- **White balance.** RAW temperature and tint are native decode settings.
+  Input & Latitude adds relative corrections to flat and RAW inputs alike.
+  Auto estimates a one-shot correction from linear P3 midtones. The picker
+  maps from the cropped output to the decoded image. Both store the same
+  two numbers and leave RAW temperature, film profiles and filter packs alone.
+  The enlarger controls paper filtration. Post-Dev adjusts the scan globally
+  or by tonal range. See API-SPEC §22.1 for ranges and defaults.
+- **Clipping warning.** The canvas fragment shader flags zero RGB and
+  any channel at the upper limit after preview gain and before paper.
+  It skips original/before pixels and the crop editor. The export geometry
+  pass shares that shader and leaves the flag zero. The view setting is
+  independent of soft proof statistics, the sidecar and the edit history.
 - **Latitude** reads the scene histogram *after* Scene Placement's curve
   (`spk_scene_latitude`'s `placed_fractions`) and says why when it cannot
-  measure, rather than going blank.
+  measure, rather than going blank. On a single photo, dragging between its
+  dashed boundaries moves both together and adjusts Film Exposure. Input & Latitude
+  shows a highlight or shadow protection hint without changing the selected
+  automatic meter. The first developed print opens this control at the lower
+  left once latitude has been measured. An untouched overlay folds after six
+  seconds into the exposure icon next to zoom. Hover, focus and adjustment
+  keep it open. Subsequent prints update the readout without reopening it.
 - **The interface scales** (`ui2.interfaceScale`); label columns scale with
   the type.
 
@@ -325,6 +340,14 @@ between a slider that tracks the mouse and one that does not.
 `parity_schema.py` pin them: **a rename fails a test instead of silently
 rejecting every delta.**
 
+Clarity and texture operate on encoded print luminance before the global tone
+pass. The two edge-aware neighbourhoods scale with the image's long edge.
+Point Color samples a 3×3 region after vibrance, immediately before HSL.
+The eight bands and the sampled color use the same input. The range mask is
+canvas-only. The optional output sharpening pass runs on resampled pixels
+in `Exporter.filePixels` for both proof and file, before profile conversion.
+Film edges, dates and paper borders disable sharpening for that frame.
+
 Post-Dev also offers eight cyclic hue ranges (red, orange, yellow, green,
 aqua, blue, purple, magenta), with hue, saturation and lightness in encoded
 ProPhoto RGB. The global HSL pass follows tone/colour balance and precedes
@@ -336,8 +359,13 @@ and keep the existing CB/HSL order. A separate pre-film Scene Curve follows
 Scene Placement on a ±8-stop log exposure axis, before spectral upsampling;
 it is not Layer 2. See API-SPEC §22 for the wire, pair scope and defaults. Large local-mask
 arrays bind a Metal buffer instead of exceeding `setBytes`' 4 KiB limit.
-Older sidecars load neutral HSL. An explicit Post-Dev clipboard group copies
-the complete grade and is off for a fresh clipboard selection. Shared CLI/MCP
+Saturation scales the existing saturation with a smooth roll-off near the
+gamut boundary. Lightness scales with the original RGB channel spread, fading
+out for near-neutrals. Tone masks clamp their weights before squaring them,
+leaving RGB headroom intact for later stages. Stored HSL values retain their
+ranges. Non-neutral edits use the corrected response on the next draw.
+Older sidecars without HSL load neutral. The Post-Dev clipboard group copies
+the complete grade and is included in a fresh selection. Shared CLI/MCP
 schema exposes all 24 values; undo/redo restores the grade without a film render.
 
 Single RAW perspective belongs to the decode (`decode.perspective`, vertical and
@@ -354,13 +382,22 @@ single RAW before applying any part of the patch.
 
 ### 7.3 Resolution: two states, not a ladder
 
-- **Preview:** every interactive edit renders at the preview long edge — 3840,
+- **Preview:** interactive renders use the preview long edge — 3840,
   2560 (default), 1920 or 1080 — the engine's `live` tier.
 - **Original:** a render at the frame's own pixels, started 400 ms after the
   edit stops and shown when it lands. One alive at a time.
 - **Zoom selects neither** (2026-09-12). The canvas is soft above the preview
   edge until the original lands — the `preview` badge — and `full` means the
   frame is on the canvas at its own size, at any zoom.
+
+With Simulate Capture enabled, the open Input & Latitude card automatically prepares the selected frame
+after a short browsing pause. Hidden cards do not initiate development.
+The latitude plot and film exposure sliders share a live-tier exposure draft.
+One synchronous EngineClient actor call renders and restores the original EV.
+Only the canvas grades the draft texture. The print store, history and export
+keep the committed image. Release uses a native render when the draft matches,
+or a live print followed by normal resolution escalation when the slider moved
+ahead. Input re-decodes hold the prior print through the new develop.
 
 45 MP, grain and glare off: a live reprint is 6.2 ms at 1600, 13.7 ms at 2560,
 121.7 ms at 8192.
@@ -380,7 +417,7 @@ RFC-018. One working space, exactly one conversion per destination.
 
 | # | stage | space |
 |---|---|---|
-| 1 | RAW decode (Core Image) | linear ProPhoto float32 |
+| 1 | RAW decode (Core Image first, bundled LibRaw on unsupported RAW) | linear ProPhoto float32 |
 | 2 | engine ingest | `io.input_color_space = "ProPhoto RGB"`, no decode |
 | 3 | engine interior | **no RGB space** — spectra → log exposure → density → print density → scan |
 | 4 | gamut compression | CAM16-UCS into ProPhoto RGB |
@@ -405,13 +442,26 @@ RFC-018. One working space, exactly one conversion per destination.
   grade further.
 
 **Versioned input and adaptive metering (2.0 branch).** A photograph without an
-existing sidecar starts with `adaptive` metering and
-`decode.rawInterpretation = shadowNeutralV1`. The latter sets only CIRAWFilter's
+existing sidecar starts with `params.simulateCapture = false`, a dormant
+`adaptive` meter and `decode.rawInterpretation = shadowNeutralV1`.
+In direct mode, `Sidecar.renderDecode` uses as-shot white balance and
+bypasses capture-mode color correction. Eight zero-default sliders apply
+a uniform linear gain of 2^EV and normalized warmth/tint gains to both
+the linear and display decodes, followed by a Core Image Metal kernel
+for log-luminance contrast, midtone brightness, highlights, shadows and
+saturation. The pivot is linear 18% grey. Neutral edits bypass both passes.
+Old disabled manual settings decode to zero. A pair uses the same manual values on each
+source. Capture mode retains its own white balance. The effective settings
+feed preview, print cache, preset previews and export.
+Direct exposure sends zero film compensation, disables metering and both scene
+placements, and sends an identity scene curve through the existing wire.
+The saved values stay intact. Pair gain is bypassed before upload.
+A missing mode field in an older sidecar or preset means simulation enabled. The RAW setting changes only CIRAWFilter's
 shadow bias to zero, in both linear and display decodes; baseline, exposure and
 white balance keep their existing meanings. These are independent edits: switching
 meter does not change decode. Old sidecars and recipes missing the new decode
 field retain `legacy`; the low-level `FilmParams.default` stays unchanged for
-compatibility. Reset Film Settings selects the current product meter while
+compatibility. Reset Film Settings selects direct exposure while
 preserving decode, as before.
 
 Adaptive uses the frozen relative highlight/primary-face equation and a maximum
@@ -686,13 +736,40 @@ alpha. FrameMatter has no recorded redistribution grant for these four images.
   `Sidecars/Order` (`FrameOrder`), laid over the listing on open. Frames it
   does not name stay after their neighbour. Filename sorting leaves that
   order intact until a thumbnail is dragged into a new custom position.
-- **One door for dropped files** (`Session.dropped(files:)`): files from
-  outside are opened (one file is "edit this"); the strip's own thumbnail is
-  ignored; a file of the open folder goes on the canvas with the folder still
-  around it.
-- **Select all and Sync** (⌘A, Presets ▸ Copy and Sync Adjustments ▸ Sync to N) write the ticked
-  groups from the current frame to the picked set through the clipboard's own
-  rules; there is no batch undo.
+- **Queue import** (`Session.addToQueue`) appends external drops, Import
+  selections and Finder requests in the current display order. Duplicate
+  paths are skipped. A single file becomes current unless a multi-selection
+  is active. Internal thumbnail drags retain reorder and pair placement.
+  File → Open starts a new queue. Removal uses the clicked photo or its
+  selected batch, keeps edits and originals, and never invokes pair deletion.
+  The filmstrip occupies the canvas column and the inspector reaches the bottom.
+- **Selection sync** appears below the editing inspector when multiple frames
+  are picked. Clicking a picked thumbnail switches the source without changing
+  the set. Clicking outside the set starts a new selection. The sync scope
+  uses its own saved item IDs. New presets independently select stock,
+  film traits, printing and grade by default. Presets with no item list still
+  use the original group and effect flags until their scope is edited.
+  The inspector and preset sheet share the card order in PresetSection.
+  PresetItem identifiers remain independent of the display hierarchy.
+  The sheet shows both input modes and leaves the crop with the target.
+  The footer can create a new preset from the sync selection. Thumbnail
+  rendering starts with a clean input and keys its fallback by saved scope.
+  Applying a preset still merges checked fields into the target.
+  Sync writes the current frame to the other selected frames. There is no batch undo.
+  Film & Paper enables simulation and requests a first print even for equal
+  settings. Offline targets persist that request as stale. A decode change
+  defers development until the new pixels arrive.
+- **Canvas processing** shows a non-interactive capsule after 500 ms of
+  continuous work on one photo and expands after 3 s to show stage, elapsed
+  time and an indeterminate activity line. Switching stages preserves the
+  clock. Film exposure previews and direct input exposure edits show the
+  capsule immediately while work is outstanding, including the final render.
+  Other slider, curve, wheel and latitude drags suppress the overlay through
+  their deferred renders until 600 ms of idle time. Exports have their own UI.
+- **ScrubSlider** uses a reversible response for colour, exposure, grain and
+  scene placement. On either side of the reset point half the distance covers
+  one quarter of the available values. Option scales drag distance by 0.25.
+  Text input, saved settings and the engine continue to use parameter units.
 
 ---
 

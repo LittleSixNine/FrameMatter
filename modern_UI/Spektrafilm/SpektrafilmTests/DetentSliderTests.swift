@@ -10,6 +10,27 @@
 import XCTest
 
 final class DetentSliderTests: XCTestCase {
+    func testFineScrubScalePreservesRangeAndReset() {
+        for (range, zero) in [(-100.0...100.0, 0.0), (0...50, 0), (2000...12000, 4700), (-4...4, 0)] {
+            let scale = ScrubScale(range: range, zero: zero, fine: true)
+            XCTAssertEqual(scale.value(-1), range.lowerBound)
+            XCTAssertEqual(scale.value(2), range.upperBound)
+            XCTAssertEqual(scale.value(scale.fraction(zero)), zero, accuracy: 1e-9)
+            var previous = range.lowerBound
+            for i in 1...200 {
+                let x = Double(i) / 200
+                let value = scale.value(x)
+                XCTAssertGreaterThan(value, previous)
+                XCTAssertEqual(scale.fraction(value), x, accuracy: 1e-9)
+                previous = value
+            }
+        }
+        let fine = ScrubScale(range: -100...100, zero: 0, fine: true)
+        XCTAssertEqual(fine.value(0.75), 25, accuracy: 1e-9)
+        XCTAssertEqual(fine.value(0.25), -25, accuracy: 1e-9)
+        XCTAssertEqual(ScrubScale(range: -100...100, zero: 0, fine: false).value(0.75), 50)
+    }
+
 
     private let width: CGFloat = 174.9
     private let range = 2...10

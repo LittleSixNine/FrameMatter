@@ -65,11 +65,15 @@ struct CacheKey: Codable, Hashable, Sendable {
             let tint: Double
             let lensCorrection: Bool
             let perspective: RawPerspective?
+            let inputBalance: BalanceShift?
+            let manualInput: ManualInput?
             let rawInterpretation: DecodeSettings.RAWInterpretation?
         }
         return encodedConfiguration(Identity(whiteBalance: settings.whiteBalance,
             temperature: settings.temperature, tint: settings.tint, lensCorrection: settings.lensCorrection,
             perspective: settings.perspective.isNeutral ? nil : settings.perspective,
+            inputBalance: settings.inputBalance.isNeutral ? nil : settings.inputBalance,
+            manualInput: settings.manualInput.isNeutral ? nil : settings.manualInput,
             rawInterpretation: settings.rawInterpretation == .legacy ? nil : settings.rawInterpretation))
     }
 

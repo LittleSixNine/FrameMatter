@@ -11,6 +11,16 @@
 
 import SwiftUI
 
+/// Report the existing gestures to the editor without adding another
+/// recognizer. A cancelled gesture or a removed control releases the flag.
+struct AdjustmentDragKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let next = nextValue()
+        value = value || next
+    }
+}
+
 /// The numbers a slider is drawn with. A default-constructed one is the
 /// editor's rails, which is what every caller but the export page wants; the
 /// export page's drawing has a narrower label column, a thinner track and a
@@ -55,7 +65,38 @@ struct SliderMetrics {
     var valueInPill: Bool = true
 }
 
+/// Both directions use the same response around the reset value. Each side
+/// keeps its original share of the track, even for a camera-specific neutral.
+struct ScrubScale {
+    let range: ClosedRange<Double>
+    let zero: Double
+    let fine: Bool
+
+    private var span: Double { range.upperBound - range.lowerBound }
+    private var pivot: Double { ((zero - range.lowerBound) / span).clamped(to: 0...1) }
+
+    private func map(_ unit: Double, inverse: Bool) -> Double {
+        let x = unit.clamped(to: 0...1)
+        guard fine, x != pivot, x > 0, x < 1 else { return x }
+        let side = x < pivot ? -pivot : 1 - pivot
+        let t = (x - pivot) / side
+        let mapped = inverse ? 3 * t / (1 + 2 * t) : t / (3 - 2 * t)
+        return pivot + side * mapped
+    }
+
+    func fraction(_ value: Double) -> Double {
+        guard span > 0 else { return 0 }
+        return map((value - range.lowerBound) / span, inverse: true)
+    }
+
+    func value(_ fraction: Double) -> Double {
+        guard span > 0 else { return range.lowerBound }
+        return range.lowerBound + span * map(fraction, inverse: false)
+    }
+}
+
 struct ScrubSlider: View {
+    @GestureState private var adjusting = false
     let label: String
     var sublabel: String? = nil
     /// A second label line that is a *view* rather than text — the white
@@ -65,9 +106,10 @@ struct ScrubSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     var zero: Double = 0
+    var fine = false
     var snap: Double = 0.5
     var format: (Double) -> String = { String(format: "%.1f", $0) }
-    var parse: (String) -> Double? = { Double($0.replacingOccurrences(of: ",", with: ".")) }
+    var parse: (String) -> Double? = { Double($0.trimmingCharacters(in: CharacterSet(charactersIn: "°%")).replacingOccurrences(of: ",", with: ".")) }
     var trackGradient: [Color]? = nil
     /// The part of the range the value can rest on, when that is not all of
     /// it (Scene Placement's pull-backs the Fit takes). Drawn as a band around
@@ -80,6 +122,8 @@ struct ScrubSlider: View {
     /// is how every slider on the Parameters rail lands on one grid without
     /// each call site having to say so.
     var metrics: SliderMetrics? = nil
+    var onDragBegin: (() -> Void)? = nil
+    var onDragCancel: (() -> Void)? = nil
     var onCommit: () -> Void = {}
     @Environment(\.railSliderMetrics) private var railMetrics
     private var m: SliderMetrics { metrics ?? railMetrics }
@@ -128,14 +172,19 @@ struct ScrubSlider: View {
             }
         }
         .rowEnabled(!disabled)
+        .onChange(of: adjusting) { _, active in if !active { cancelIncompleteDrag() } }
+        .onDisappear { cancelIncompleteDrag() }
     }
 
-    private var fraction: CGFloat {
-        CGFloat((value - range.lowerBound) / (range.upperBound - range.lowerBound)).clamped(to: 0...1)
+    private func cancelIncompleteDrag() {
+        guard dragStart != nil else { return }
+        dragStart = nil
+        onDragCancel?()
     }
-    private var zeroFraction: CGFloat {
-        CGFloat((zero - range.lowerBound) / (range.upperBound - range.lowerBound)).clamped(to: 0...1)
-    }
+
+    private var scale: ScrubScale { ScrubScale(range: range, zero: zero, fine: fine) }
+    private var fraction: CGFloat { scale.fraction(value) }
+    private var zeroFraction: CGFloat { scale.fraction(zero) }
 
     private var track: some View {
         GeometryReader { geo in
@@ -168,9 +217,8 @@ struct ScrubSlider: View {
                 .frame(height: m.trackHeight)
                 .padding(.horizontal, knobW / 2)
                 ForEach(Array(usable.enumerated()), id: \.offset) { _, usable in
-                    let span = range.upperBound - range.lowerBound
-                    let lo = CGFloat((max(usable.lowerBound, range.lowerBound) - range.lowerBound) / span)
-                    let hi = CGFloat((min(usable.upperBound, range.upperBound) - range.lowerBound) / span)
+                    let lo = scale.fraction(usable.lowerBound)
+                    let hi = scale.fraction(usable.upperBound)
                     Capsule().fill(Theme.Ink.tertiary.opacity(0.35))
                         .frame(width: max((hi - lo) * (w - knobW), 3), height: 5)
                         .offset(x: lo * (w - knobW) + knobW / 2)
@@ -193,23 +241,23 @@ struct ScrubSlider: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($adjusting) { _, active, _ in active = true }
                     .onChanged { g in
                         let mods = NSEvent.modifierFlags
-                        let span = range.upperBound - range.lowerBound
                         if dragStart == nil {
-                            dragStart = value
-                            // Jump to the click point on a fresh press.
-                            let f = ((g.startLocation.x - knobW / 2) / max(w - knobW, 1)).clamped(to: 0...1)
-                            let target = range.lowerBound + Double(f) * span
-                            if abs(target - value) > span * 0.03 { dragStart = target }
+                            onDragBegin?()
+                            let press = ((g.startLocation.x - knobW / 2) / max(w - knobW, 1)).clamped(to: 0...1)
+                            dragStart = abs(press - fraction) > 0.03 ? press : fraction
                         }
-                        let sens: Double = mods.contains(.option) ? 0.25 : 1
-                        var v = (dragStart ?? value) + Double(g.translation.width / max(w - knobW, 1)) * span * sens
+                        let sensitivity = mods.contains(.option) ? 0.25 : 1.0
+                        let delta = g.translation.width / max(w - knobW, 1)
+                        var v = scale.value((dragStart ?? fraction) + delta * sensitivity)
                         if mods.contains(.shift) { v = (v / snap).rounded() * snap }
                         value = v.clamped(to: range)
                     }
                     .onEnded { _ in dragStart = nil; onCommit() }
             )
+            .preference(key: AdjustmentDragKey.self, value: adjusting)
             .simultaneousGesture(TapGesture(count: 2).onEnded { value = zero; onCommit() })
         }
         .frame(height: m.rowHeight)
@@ -246,7 +294,12 @@ struct ScrubSlider: View {
     }
 
     private func commitText() {
-        if let v = parse(text) { value = v.clamped(to: range); onCommit() }
+        guard editing else { return }
+        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if input != format(value), let v = parse(input), v.isFinite {
+            value = v.clamped(to: range)
+            onCommit()
+        }
         editing = false
     }
 }

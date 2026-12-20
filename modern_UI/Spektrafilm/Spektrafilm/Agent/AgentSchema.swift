@@ -50,6 +50,7 @@ struct AgentField: Sendable {
         case film, paper
         /// A curve: `[[x, y], …]`, x ascending from 0 to 1, y in 0…1.
         case points
+        case pointColor
         /// `[width, height]`, normalised.
         case size
     }
@@ -81,6 +82,7 @@ struct AgentField: Sendable {
         case .paper:
             o["type"] = "string"
             o["enum"] = .array(StockCatalog.shared.papers.map { .string($0.id) })
+        case .pointColor: o["type"] = "pointColor"
         case .points: o["type"] = "points"
         case .size: o["type"] = "size"
         }
@@ -102,6 +104,7 @@ enum AgentSchema {
             .init("params.exposureCompensationEV", .number(-4...4), "Film Exposure, stops, added to the meter."),
             .init("params.autoExposureMethod", .choice(ExposureMethod.allCases.map(\.rawValue)),
                   "The meter's intent while autoExposure is on."),
+            .init("params.simulateCapture", .bool, "Enable pre-film metering, exposure compensation, scene placement and scene curve. Off passes the decoded exposure through."),
             .init("params.autoExposure", .bool, "Metering. Off is the Custom method: Film Exposure alone, from the linearized frame."),
             .init("params.filmFormatMM", .number(4...200), "The frame's long edge on the wire.",
                   readOnly: "Derived from filmFrame, filmSide, sideLengthMM and the photograph's aspect."),
@@ -284,6 +287,22 @@ enum AgentSchema {
             .init("adjustments.vignette.amount", .number(-100...100), "Vignetting; negative darkens the corners."),
             .init("adjustments.vignette.midpoint", .number(0...100), "Where the vignette starts."),
         ]
+        f.append(.init("decode.manualInput.exposure", .number(-5...5), "Linear input exposure in stops before film."))
+        for name in ["contrast", "brightness"] {
+            f.append(.init("decode.manualInput." + name, .number(-50...50), "Pre-film " + name + " in direct mode."))
+        }
+        for name in ["highlights", "shadows", "saturation"] {
+            f.append(.init("decode.manualInput." + name, .number(-100...100), "Pre-film " + name + " in direct mode."))
+        }
+        for path in ["decode.manualInput.balance", "decode.inputBalance", "adjustments.shadowBalance", "adjustments.highlightBalance"] {
+            f.append(.init(path + ".warmth", .number(-100...100), "Relative warmth, blue to amber."))
+            f.append(.init(path + ".tint", .number(-100...100), "Relative tint, green to magenta."))
+        }
+        f.append(.init("adjustments.colorBalanceAmount", .number(0...100), "Combined strength of all colour wheels, percent."))
+        f.append(.init("adjustments.clarity", .number(-100...100), "Midtone local contrast."))
+        f.append(.init("adjustments.texture", .number(-100...100), "Fine local detail."))
+        f.append(.init("adjustments.pointColor", .pointColor,
+                       "Full object or null to clear. sample [R,G,B] in encoded working RGB 0…1, hueWidth 5…180°, saturationWidth and lightnessWidth 5…100, shift {hue ±30°, saturation and lightness ±100}."))
         f.append(.init("adjustments.vibrance", .number(-100...100), "Post-print vibrance; protects already saturated colours."))
         for output in ["red", "green", "blue"] {
             for input in ["red", "green", "blue"] {
@@ -398,7 +417,16 @@ struct AgentDocument: Equatable {
         get throws {
             [
                 "params": try .from(params),
-                "adjustments": try JSONValue.from(adjustments).merged(with: ["vibrance": .number(adjustments.vibrance), "channelMixer": .from(adjustments.channelMixer)]),
+                "adjustments": try JSONValue.from(adjustments).merged(with: [
+                    "shadowBalance": .from(adjustments.shadowBalance),
+                    "highlightBalance": .from(adjustments.highlightBalance),
+                    "colorBalanceAmount": .number(adjustments.colorBalanceAmount),
+                    "clarity": .number(adjustments.clarity),
+                    "texture": .number(adjustments.texture),
+                    "pointColor": .from(adjustments.pointColor),
+                    "vibrance": .number(adjustments.vibrance),
+                    "channelMixer": .from(adjustments.channelMixer)
+                ]),
                 "geometry": try .from(geometry),
                 "decode": try .from(decode),
             ]
@@ -457,6 +485,16 @@ struct AgentDocument: Equatable {
             guard let s = v.string, StockCatalog.shared.stock(s)?.isPaper == true else {
                 throw no("a paper id (`stocks` lists them)")
             }
+        case .pointColor:
+            if case .null = v { return }
+            guard let point = try? v.decode(PointColor.self),
+                  v.object?.count == 5, v["shift"]?.object?.count == 3,
+                  point.sample.min() >= 0, point.sample.max() <= 1,
+                  (5...180).contains(point.hueWidth),
+                  (5...100).contains(point.saturationWidth),
+                  (5...100).contains(point.lightnessWidth),
+                  abs(point.shift.hue) <= 30, abs(point.shift.saturation) <= 100,
+                  abs(point.shift.lightness) <= 100 else { throw no("a complete point color in range or null") }
         case .points:
             guard case .array(let a) = v, a.count >= 2 else { throw no("at least two [x, y] points") }
             var xs: [Double] = []

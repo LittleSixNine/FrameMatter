@@ -450,6 +450,17 @@ enum Exporter {
                 currentScratch = resizedScratch
             }
         }
+        if recipe.sharpening > 0, session.canSharpenOutput {
+            let (sharpened, scratch) = try destination(width: current.width, height: current.height)
+            var output = HSLUniforms()
+            output.mode = 3
+            output.detail.z = Float(min(recipe.sharpening, 100) / 100)
+            guard session.renderer.applyLayer2(to: current, hsl: output, into: sharpened) != nil
+            else { throw ExportError.noPixels }
+            currentScratch?.giveBack()
+            current = sharpened
+            currentScratch = scratch
+        }
         // The one conversion, at the end, out of the working space and into
         // the destination — the same kernel the canvas and the soft proof run.
         clock.lap("layer2-geometry-resize")

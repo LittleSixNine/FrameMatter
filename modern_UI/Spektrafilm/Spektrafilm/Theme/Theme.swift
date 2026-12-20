@@ -45,10 +45,6 @@
 //  - **The stock lists sit on the rail.** No lighter well plate, no outer
 //    clipping radius; the *selection* is what is rounded and inset, and it is
 //    white with near-black text.
-//  - **Two type sizes, not one.** The left rail's section titles are 12 and
-//    the right rail's are 10.5, so `sectionTitle` split into
-//    `leftSectionTitle` / `rightSectionTitle`. Control labels split the same
-//    way: Camera's are 9, Film's are 10.5.
 //
 //  The palette values below marked "v3 sample" are sampled from
 //  `layout_screenshot.png`, not recovered Illustrator swatches — §4 of the
@@ -1011,17 +1007,6 @@ enum Theme {
     // The honest metric across the two is the **spread**, where that bias
     // cancels. Measured by `Tools/compare-design.swift`.
 
-    // ## What v3 changed about the ramp above
-    //
-    // The three-size argument survives; the sizes do not. v3 measures the
-    // two rails at **different** section-title sizes — 12 on the left, 10.5
-    // on the right — and their control labels at different sizes too, 9 in
-    // Camera against 10.5 in Film. That is not noise in the drawing: the
-    // right rail is 288 pt wide and carries the longer names, and setting it
-    // a step smaller is how the drawing fits `Color Balance` and
-    // `White Balance` on one line without truncating. So `sectionTitle`
-    // splits by rail, and so does `label`.
-    //
     // The weight does not move. All SF Pro Bold, on the user's explicit
     // instruction (handoff §5) — the PDF's embedded `SFPro-Regular` name and
     // its weight-400 metadata are artefacts of the export and do not
@@ -1050,18 +1035,10 @@ enum Theme {
         }
 
         /// A rail's own name — Develop, Edit.
-        static var railTitle: SwiftUI.Font { scaled(12) }
-        /// A section title on the **left** rail: Input / Camera, Film, Print,
-        /// Crop.
-        static var leftSectionTitle: SwiftUI.Font { scaled(12) }
-        /// A section title on the **right** rail: Histogram, White Balance,
-        /// Exposure, Curve, Color Balance. A step smaller, and that is the
-        /// drawing rather than a compromise — see the note above.
-        static var rightSectionTitle: SwiftUI.Font { scaled(10.5) }
-        /// The old single title role, kept pointing at the left rail's size
-        /// so that anything not yet migrated — the Settings page, the export
-        /// page's own `Export.sectionTitle` — keeps a title-sized title.
-        static var sectionTitle: SwiftUI.Font { leftSectionTitle }
+        static var railTitle: SwiftUI.Font { sectionTitle }
+        static var captureNote: SwiftUI.Font { scaled(12, weight: .regular) }
+        /// All editor card headings share one size, evaluated at the current scale.
+        static var sectionTitle: SwiftUI.Font { scaled(12) }
 
         /// **The workhorse**, and v3 halves it into two.
         ///
@@ -1071,7 +1048,8 @@ enum Theme {
         /// a stock row is not subordinate to a Film label — they are two
         /// densities, and which one a row takes is a property of the block
         /// it is in.
-        static var body: SwiftUI.Font { scaled(10.5) }
+        static var bodySize: CGFloat { 10.5 * InterfaceScaleStore.shared.scale.factor }
+        static var body: SwiftUI.Font { .system(size: bodySize, weight: .bold) }
         static var small: SwiftUI.Font { scaled(9) }
 
         static var filmLabel: SwiftUI.Font { body }

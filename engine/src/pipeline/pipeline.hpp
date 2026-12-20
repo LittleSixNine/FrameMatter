@@ -344,6 +344,7 @@ public:
     // `set_source_long_edge`.
     void overscan_frame(uint32_t& frame_w, uint32_t& frame_h) const;
     std::string overscan_geometry_json() const;
+    bool overscan_picture_mask(uint8_t* out, uint32_t width, uint32_t height, std::string& error);
     bool set_overscan_frame(uint32_t frame_w, uint32_t frame_h, std::string& error);
     // The film's pixel pitch, from the frame this pipeline is about to render.
     //

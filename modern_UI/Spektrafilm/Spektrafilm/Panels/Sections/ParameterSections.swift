@@ -266,7 +266,7 @@ struct ScenePlacementSection: View {
             ?? (window.flatMap { $0.span == nil ? session.latitude.message(for: $0.below, side: side.rawValue) : nil })
         return ScrubSlider(label: label, sublabel: message,
                            value: Binding(get: { committed }, set: set),
-                           range: Self.range, zero: 0, snap: 0.25,
+                           range: Self.range, zero: 0, fine: true, snap: 0.25,
                            format: { String(format: "%.2f", $0) },
                            usable: window?.span.map { [$0] } ?? [])
     }

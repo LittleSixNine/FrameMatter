@@ -8,6 +8,46 @@
 import CryptoKit
 import Foundation
 
+/// Relative warmth and green–magenta correction in slider units, never Kelvin.
+struct BalanceShift: Codable, Equatable, Hashable, Sendable {
+    var warmth: Double = 0
+    var tint: Double = 0
+    var isNeutral: Bool { warmth == 0 && tint == 0 }
+}
+
+struct ManualInput: Codable, Equatable, Hashable, Sendable {
+    var exposure = 0.0
+    var contrast = 0.0
+    var brightness = 0.0
+    var highlights = 0.0
+    var shadows = 0.0
+    var balance = BalanceShift()
+    var saturation = 0.0
+    var isNeutral: Bool { self == ManualInput() }
+    var hasToneOrSaturation: Bool {
+        contrast != 0 || brightness != 0 || highlights != 0 || shadows != 0 || saturation != 0
+    }
+}
+
+extension ManualInput {
+    private enum LegacyKey: String, CodingKey { case enabled }
+
+    init(from decoder: Decoder) throws {
+        self.init()
+        // A disabled adjustment in the previous build must not change the photo on upgrade.
+        let legacy = try decoder.container(keyedBy: LegacyKey.self)
+        if try legacy.decodeIfPresent(Bool.self, forKey: .enabled) == false { return }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0
+        contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 0
+        brightness = try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 0
+        highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
+        shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        balance = try c.decodeIfPresent(BalanceShift.self, forKey: .balance) ?? BalanceShift()
+        saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
+    }
+}
+
 struct DecodeSettings: Codable, Equatable, Hashable, Sendable {
     enum RAWInterpretation: String, Codable, CaseIterable, Sendable {
         case legacy, shadowNeutralV1
@@ -50,12 +90,27 @@ struct DecodeSettings: Codable, Equatable, Hashable, Sendable {
     /// same rectangle.
     var lensCorrection: Bool = false
     var perspective = RawPerspective()
+    var inputBalance = BalanceShift()
+    var manualInput = ManualInput()
+
+    /// Project the saved controls without destroying the settings of the other mode.
+    func forCapture(_ simulated: Bool) -> DecodeSettings {
+        var d = self
+        if !simulated {
+            d.whiteBalance = .asShot
+            d.inputBalance = BalanceShift()
+        }
+        if simulated { d.manualInput = ManualInput() }
+        return d
+    }
 
     init() {}
-    private enum CodingKeys: String, CodingKey { case whiteBalance, temperature, tint, lensCorrection, perspective, rawInterpretation }
+    private enum CodingKeys: String, CodingKey { case whiteBalance, temperature, tint, lensCorrection, perspective, rawInterpretation, inputBalance, manualInput }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         rawInterpretation = try c.decodeIfPresent(RAWInterpretation.self, forKey: .rawInterpretation) ?? .legacy
+        manualInput = try c.decodeIfPresent(ManualInput.self, forKey: .manualInput) ?? ManualInput()
+        inputBalance = try c.decodeIfPresent(BalanceShift.self, forKey: .inputBalance) ?? BalanceShift()
         whiteBalance = try c.decode(WhiteBalance.self, forKey: .whiteBalance)
         temperature = try c.decode(Double.self, forKey: .temperature)
         tint = try c.decode(Double.self, forKey: .tint)
@@ -145,6 +200,12 @@ struct Sidecar: Codable, Equatable, Sendable {
     var schemaVersion = 3
     var decoder = "coreimage"
     var decode = DecodeSettings()
+    var renderDecode: DecodeSettings { decode.forCapture(params.simulateCapture) }
+
+    func requiresInputReopen(for next: FilmParams, pair: Bool) -> Bool {
+        params.simulateCapture != next.simulateCapture &&
+            (pair || renderDecode != decode.forCapture(next.simulateCapture))
+    }
     var params = FilmParams.default
     var adjustments = Adjustments.default
     /// Crop, straighten, quarter turns and flips (`Model/Geometry.swift`).

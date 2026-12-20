@@ -17,6 +17,32 @@ enum ParametersTab: String, CaseIterable, Identifiable {
     }
 }
 
+private struct CaptureOffBadge: View {
+    let ink: Color
+
+    var body: some View {
+        Canvas { context, size in
+            // The 28-unit drawing corresponds to a 14 pt badge on a Retina display.
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.scaleBy(x: size.width / 28, y: size.height / 28)
+            var camera = Path(roundedRect: CGRect(x: -11, y: -4.8, width: 22, height: 13.1),
+                              cornerRadius: 2)
+            camera.addLines([CGPoint(x: -5, y: -4.8), CGPoint(x: -3.3, y: -7.4),
+                             CGPoint(x: 3.3, y: -7.4), CGPoint(x: 5, y: -4.8)])
+            camera.closeSubpath()
+            context.fill(camera, with: .color(ink))
+            context.stroke(camera, with: .color(ink), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+            context.fill(Path(ellipseIn: CGRect(x: -4.5, y: -3.2, width: 9, height: 9)),
+                         with: .color(Theme.card))
+            var slash = Path()
+            slash.move(to: CGPoint(x: -9.3, y: -9.3))
+            slash.addLine(to: CGPoint(x: 9.3, y: 9.3))
+            context.stroke(slash, with: .color(Theme.card), style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            context.stroke(slash, with: .color(ink), style: StrokeStyle(lineWidth: 2.55, lineCap: .round))
+        }
+    }
+}
+
 struct InspectorTabs: View {
     @Bindable var session: Session
     static let width: CGFloat = 66
@@ -29,6 +55,14 @@ struct InspectorTabs: View {
                     VStack(spacing: 4) {
                         InspectorGlyph(tab: tab).stroke(style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
                             .frame(width: 22, height: 22)
+                            .overlay(alignment: .bottomTrailing) {
+                                if tab == .preDev && !session.simulatesCapture {
+                                    CaptureOffBadge(ink: selected ? Theme.accent : Theme.secondaryText)
+                                        .frame(width: 14, height: 14)
+                                        .background(Theme.card, in: Circle())
+                                        .offset(x: 5, y: 3)
+                                }
+                            }
                             .accessibilityHidden(true)
                         Text(tab.title).font(Theme.Font.caption)
                     }
@@ -47,7 +81,8 @@ struct InspectorTabs: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(tab.title)
+                .accessibilityLabel(tab == .preDev && !session.simulatesCapture
+                    ? L("Pre-Dev, capture simulation off", zh: "显影前，模拟拍摄已关闭") : tab.title)
                 .accessibilityIdentifier("inspector." + tab.rawValue)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -64,41 +99,111 @@ struct RightPanel: View {
     @Bindable var session: Session
     @State private var offsets: [ParametersTab: CGFloat] = [:]
 
+    private var captureModeTitle: String {
+        if session.simulatesCapture { return L("Simulated re-exposure", zh: "模拟二次曝光") }
+        return L("Direct exposure", zh: "原始曝光直通")
+    }
+
+    private var captureExplanation: String {
+        if session.noFilm {
+            return L("Enable film simulation to choose how to expose the image.",
+                     zh: "先启用胶片模拟，再选择如何处理原片。")
+        }
+        if session.simulatesCapture {
+            return L("Simulate photographing the scene again with a film camera. The film’s exposure latitude shapes the highlights and shadows for a closer match to its look.",
+                     zh: "像用胶片相机再拍一次，并模拟胶片的宽容度范围，更贴近胶片的风格。")
+        }
+        return L("Apply the film to the photo as shot, keeping its exposure and white balance. Film and paper can still change the final brightness and color. Skipping re-exposure helps keep results consistent when editing a batch.",
+                 zh: "沿用原片的曝光和白平衡，直接套用胶片效果。胶片和相纸仍会改变成片的亮度和颜色。由于不需要二次曝光，在批量编辑过程中效果更稳定。")
+    }
+
+    private var captureMode: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Toggle(isOn: $session.simulatesCapture) {
+                Text(L("Simulate capture", zh: "模拟拍摄"))
+                    .font(Theme.Font.sectionTitle).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(Theme.accent)
+            .disabled(session.selection == nil || session.batchExporting || session.noFilm)
+            .accessibilityIdentifier("preDev.simulateCapture")
+            if !session.noFilm {
+                Text(captureModeTitle)
+                    .font(Theme.Font.railTitle).foregroundStyle(Theme.accent)
+            }
+            Text(captureExplanation)
+                .font(Theme.Font.captureNote)
+                .foregroundStyle(Theme.text.opacity(0.82))
+                .lineSpacing(8)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, Theme.Metric.rowInset)
+        .padding(.vertical, 22)
+    }
+
     private func sections(for tab: ParametersTab) -> [(String, AnyView)] {
         var s: [(String, AnyView)] = []
-        switch tab {
-        case .presets:
-            break
-        case .preDev:
-            s.append(("latitude", AnyView(LatitudeSection(session: session))))
-            s.append(("camera", AnyView(CameraSection(session: session))))
-            s.append(("perspective", AnyView(PerspectiveSection(session: session))))
-            s.append(("filmFormat", AnyView(FilmFormatSection(session: session))))
-            s.append(("scenePlacement", AnyView(ScenePlacementSection(session: session))))
-            s.append(("sceneCurve", AnyView(SceneCurveSection(session: session))))
-            if FeatureFlags.toneMask { s.append(("toneMask", AnyView(ToneMaskSection(session: session)))) }
-        case .film:
-            s.append(("film", AnyView(FilmSection(session: session))))
-            s.append(("print", AnyView(PrintProfileSection(session: session))))
-            s.append((GrainSection.key, AnyView(GrainSection(session: session))))
-            s.append(("enlarger", AnyView(EnlargerSection(session: session))))
-        case .postDev:
-            s.append(("wb2", AnyView(WhiteBalanceSection(session: session))))
-            s.append(("exposure2", AnyView(ExposureSection(session: session))))
-            s.append(("hsl", AnyView(HSLSection(session: session))))
-            s.append(("channelMixer", AnyView(ChannelMixerSection(session: session))))
-            s.append(("curve", AnyView(CurveSection(session: session))))
-            s.append(("colorbalance", AnyView(ColorBalanceSection(session: session))))
-            if FeatureFlags.masks { s.append(("masks", AnyView(MasksSection(session: session)))) }
-        case .effects:
-            s.append(("diffusion", AnyView(DiffusionSection(session: session))))
-            s.append(("doubleExposure", AnyView(DoubleExposureSection(session: session))))
-            s.append((FilmEdgeSection.key, AnyView(FilmEdgeSection(session: session))))
-            s.append((PaperBorderSection.key, AnyView(PaperBorderSection(session: session))))
-            s.append((LightLeakSection.key, AnyView(LightLeakSection(session: session))))
-            s.append((DateBackSection.key, AnyView(DateBackSection(session: session))))
-            s.append((ScratchSection.key, AnyView(ScratchSection(session: session))))
-        case .crop:
+        for section in tab.presetSections {
+            let view: AnyView
+            switch section {
+            case .mode: continue // Pinned above the scrolling cards.
+            case .manualInput:
+                guard !session.simulatesCapture else { continue }
+                view = AnyView(ManualInputSection(session: session))
+            case .inputLatitude:
+                guard session.simulatesCapture else { continue }
+                view = AnyView(CameraSection(session: session))
+            case .perspective:
+                view = AnyView(PerspectiveSection(session: session))
+            case .filmFormat:
+                view = AnyView(FilmFormatSection(session: session))
+            case .scenePlacement:
+                guard session.simulatesCapture else { continue }
+                view = AnyView(ScenePlacementSection(session: session))
+            case .sceneCurve:
+                guard session.simulatesCapture else { continue }
+                view = AnyView(SceneCurveSection(session: session))
+            case .film:
+                view = AnyView(FilmSection(session: session))
+            case .print:
+                view = AnyView(PrintProfileSection(session: session))
+            case .grain:
+                view = AnyView(GrainSection(session: session))
+            case .enlarger:
+                view = AnyView(EnlargerSection(session: session))
+            case .wb2:
+                view = AnyView(WhiteBalanceSection(session: session))
+            case .exposure2:
+                view = AnyView(ExposureSection(session: session))
+            case .hsl:
+                view = AnyView(HSLSection(session: session))
+            case .channelMixer:
+                view = AnyView(ChannelMixerSection(session: session))
+            case .curve:
+                view = AnyView(CurveSection(session: session))
+            case .colorbalance:
+                view = AnyView(ColorBalanceSection(session: session))
+            case .diffusion:
+                view = AnyView(DiffusionSection(session: session))
+            case .doubleExposure:
+                view = AnyView(DoubleExposureSection(session: session))
+            case .filmEdge:
+                view = AnyView(FilmEdgeSection(session: session))
+            case .paperBorder:
+                view = AnyView(PaperBorderSection(session: session))
+            case .lightLeaks:
+                view = AnyView(LightLeakSection(session: session))
+            case .dateBack:
+                view = AnyView(DateBackSection(session: session))
+            case .scratches:
+                view = AnyView(ScratchSection(session: session))
+            }
+            s.append((section == .lightLeaks ? LightLeakSection.key : section.rawValue, view))
+        }
+        if tab == .preDev && FeatureFlags.toneMask { s.append(("toneMask", AnyView(ToneMaskSection(session: session)))) }
+        if tab == .postDev && FeatureFlags.masks { s.append(("masks", AnyView(MasksSection(session: session)))) }
+        if tab == .crop {
             if session.pair != nil {
                 s.append((PairSection.key, AnyView(PairSection(session: session))))
             } else {
@@ -128,11 +233,19 @@ struct RightPanel: View {
                 .background(WindowDragHandle())
                 Hairline()
                 let tab = session.inspectorTab
+                if tab == .preDev {
+                    captureMode
+                    Hairline()
+                }
                 InspectorPage(items: sections(for: tab), offset: Binding(
                     get: { offsets[tab, default: 0] },
                     set: { offsets[tab] = $0 }
                 ))
                 .id(tab)
+                if session.showsSelectionSync {
+                    Hairline()
+                    SelectionSyncBar(session: session)
+                }
             }
         }
         .disabled(session.rightCollapsed)

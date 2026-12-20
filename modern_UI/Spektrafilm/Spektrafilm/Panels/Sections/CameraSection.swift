@@ -3,7 +3,7 @@
 // Applies only to FrameMatter contributions; upstream notices are retained. See COPYRIGHT.txt.
 
 //  CameraSection.swift — how the photograph enters the film: Metering, Film
-//  Exposure, Temperature, Tint, Vignetting, Lens Correction.
+//  Exposure, Temperature, Tint, Lens Correction.
 //
 //  **v3 (2026-09-18) renamed three things and added one.** The section is
 //  **Input / Camera**; `AE Method` is **Metering**. Both are visual renames
@@ -45,63 +45,124 @@
 //  and Tint is wired remain unchanged") — decode-side white balance, with the
 //  "As Shot" box each axis has always had (`WhiteBalanceRows`).
 //
-//  **Vignetting** is client-side (Layer 2's lens fall-off). The engine has no
-//  vignette parameter; it sits here because that is where a photographer
-//  looks for it.
-//
 //  **Lens Correction** is decode-side too, and the one row in this section
 //  that can be non-selectable — see `Session.lensCorrectionEnabled`.
 
 import SwiftUI
 
+struct ManualInputSection: View {
+    @Bindable var session: Session
+
+    private func inputSlider(_ label: String, _ value: Binding<Double>, limit: Double = 100) -> some View {
+        ScrubSlider(label: label, value: value, range: -limit...limit, fine: true, snap: 1,
+                    format: { String(format: "%+.0f", $0) })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L("Adjust input manually", zh: "手动调整输入"))
+                    .font(Theme.Font.railTitle)
+                Spacer()
+                Button { session.manualInput = ManualInput() } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .buttonStyle(.plain)
+                .help(L("Reset manual adjustments", zh: "重置手动调整"))
+                .accessibilityLabel(L(.helpReset))
+                .disabled(session.manualInput.isNeutral)
+            }
+            .padding(.horizontal, Theme.Metric.rowInset)
+            RailRows {
+                ScrubSlider(label: L("Exposure (EV)", zh: "曝光 (EV)"), value: $session.manualInput.exposure,
+                            range: -5...5, fine: true, snap: 0.1, format: { String(format: "%+.2f", $0) })
+                inputSlider(L(.exposureContrast), $session.manualInput.contrast, limit: 50)
+                inputSlider(L(.exposureBrightness), $session.manualInput.brightness, limit: 50)
+                Hairline().padding(.vertical, 2)
+                inputSlider(L(.exposureHighlights), $session.manualInput.highlights)
+                inputSlider(L(.exposureShadows), $session.manualInput.shadows)
+                Hairline().padding(.vertical, 2)
+                ScrubSlider(label: L("Warmth", zh: "冷暖"), value: $session.manualInput.balance.warmth,
+                            range: -100...100, fine: true, snap: 1, format: { String(format: "%+.1f", $0) },
+                            trackGradient: [.blue, .gray, .orange])
+                ScrubSlider(label: L("Tint", zh: "色调"), value: $session.manualInput.balance.tint,
+                            range: -100...100, fine: true, snap: 1, format: { String(format: "%+.1f", $0) },
+                            trackGradient: [.green, .gray, .pink])
+                inputSlider(L(.exposureSaturation), $session.manualInput.saturation)
+                if session.pair != nil {
+                    Text(L("Applies to both frames.", zh: "同时调整两格照片。")).font(Theme.Font.caption)
+                }
+            }
+            if session.shotIsRAW {
+                RailRows {
+                    ToggleRow(label: L(.cameraLensCorrection),
+                              isOn: Binding(get: { session.decode.lensCorrection },
+                                            set: { session.setLensCorrection($0) }),
+                              enabled: session.lensCorrectionEnabled,
+                              reason: session.lensCorrectionReason)
+                }
+            }
+        }
+        .padding(.vertical, 12)
+        .disabled(session.selection == nil || session.batchExporting || session.noFilm)
+    }
+}
+
 struct CameraSection: View {
     @Bindable var session: Session
 
     var body: some View {
-        PanelSection(L(.sectionCamera), key: "camera",
-                     action: SectionAction(help: L(.helpResetFilmExposure)) { session.filmExposure = 0 },
+        PanelSection(session.simulatesCapture ? L("Input & Latitude", zh: "输入与宽容度") : L("Input", zh: "输入"),
+                     key: "inputLatitude",
+                     action: session.simulatesCapture ? SectionAction(help: L(.helpResetFilmExposure)) { session.filmExposure = 0 } : nil,
                      menu: { AnyView(menu) }, note: pairNote) {
             RailRows {
-                PillMenu(label: L(.cameraMetering),
-                         options: AEMethod.offered + (session.aeMethod == .legacy ? [.legacy] : []),
-                         title: { L($0.key) },
-                         selection: Binding(get: { session.aeMethod },
-                                            set: { session.aeMethod = $0 }),
-                         labelWidth: Theme.Metric.parameterLabelWidth)
-                ScrubSlider(label: L(.cameraFilmExposure),
-                            sublabelView: asShotLine,
-                            value: Binding(get: { session.filmExposure }, set: { session.filmExposure = $0 }),
-                            range: -4...4, snap: 1 / 3, format: { String(format: "%+.1f", $0) })
-                // A frame of a pair: whether the film around it follows its
-                // exposure (answers B1–B3).
-                if session.focusSide != nil {
-                    PillSwitchRow(label: L("Applies to", zh: "作用于"), options: HalfFramePair.Scope.allCases,
-                                  selection: Binding(get: { session.exposureScope }, set: { session.exposureScope = $0 }),
-                                  title: { $0 == .frame ? L("Frame", zh: "仅画面") : L("+ Film", zh: "含片基") })
+                if session.simulatesCapture {
+                    exposureRows
+                    Hairline().padding(.vertical, 3)
                 }
+                InputBalanceRows(session: session)
                 if session.shotIsRAW {
+                    Hairline().padding(.vertical, 3)
                     PillMenu(label: L("RAW Input", zh: "RAW 输入"),
                              options: DecodeSettings.RAWInterpretation.allCases,
                              title: { $0 == .legacy ? L("Legacy", zh: "旧版") : L("Neutral Shadows", zh: "中性阴影") },
                              selection: Binding(get: { session.decode.rawInterpretation },
                                                 set: { var d = session.decode; d.rawInterpretation = $0; session.decode = d }),
                              labelWidth: Theme.Metric.parameterLabelWidth)
+                    WhiteBalanceRows(session: session)
+                    ToggleRow(label: L(.cameraLensCorrection),
+                              isOn: Binding(get: { session.decode.lensCorrection },
+                                            set: { session.setLensCorrection($0) }),
+                              enabled: session.lensCorrectionEnabled,
+                              reason: session.lensCorrectionReason)
                 }
-                WhiteBalanceRows(session: session)
-                // Lens fall-off is drawn about the picture's middle, which on
-                // a pair is the gap between two pictures: not offered there.
-                if session.pair == nil {
-                    ScrubSlider(label: L(.cameraVignetting),
-                                value: Binding(get: { session.adjustments.vignette.amount },
-                                               set: { var a = session.adjustments; a.vignette.amount = $0; session.adjustments = a }),
-                                range: -100...100, snap: 5, format: { String(format: "%+.0f", $0) })
-                }
-                ToggleRow(label: L(.cameraLensCorrection),
-                          isOn: Binding(get: { session.decode.lensCorrection },
-                                        set: { session.setLensCorrection($0) }),
-                          enabled: session.lensCorrectionEnabled,
-                          reason: session.lensCorrectionReason)
             }
+        }
+    }
+
+    @ViewBuilder private var exposureRows: some View {
+        LatitudeSection(session: session)
+        PillMenu(label: L(.cameraMetering),
+                 options: AEMethod.offered + (session.aeMethod == .legacy ? [.legacy] : []),
+                 title: { L($0.key) },
+                 selection: Binding(get: { session.aeMethod },
+                                    set: { session.aeMethod = $0 }),
+                 labelWidth: Theme.Metric.parameterLabelWidth,
+                 selectionTitle: session.latitudeExposureHint.map { L(AEMethod.metered($0).key) })
+        ScrubSlider(label: L(.cameraFilmExposure),
+                    sublabelView: asShotLine,
+                    value: Binding(get: { session.latitudeExposureValue }, set: { session.editFilmExposure($0) }),
+                    range: Session.filmExposureRange, fine: true, snap: 1 / 3, format: { String(format: "%+.1f", $0) },
+                    onDragBegin: { _ = session.beginLatitudeExposureDrag() },
+                    onDragCancel: { session.endLatitudeExposureDrag(commit: false) },
+                    onCommit: { session.endLatitudeExposureDrag(commit: true) })
+        // A frame of a pair: whether the film around it follows its
+        // exposure (answers B1–B3).
+        if session.focusSide != nil {
+            PillSwitchRow(label: L("Applies to", zh: "作用于"), options: HalfFramePair.Scope.allCases,
+                          selection: Binding(get: { session.exposureScope }, set: { session.exposureScope = $0 }),
+                          title: { $0 == .frame ? L("Frame", zh: "仅画面") : L("+ Film", zh: "含片基") })
         }
     }
 
@@ -123,17 +184,21 @@ struct CameraSection: View {
                            enabled: true))
     }
 
-    /// What the drawing has no room for and the section still needs: the
-    /// white-balance presets and the neutral picker, which were a pill and an
-    /// eyedropper on a row of their own. The drawing's Camera section is five
-    /// rows and none of them is that row — so they are here, in the "•••" the
-    /// drawing *does* give every section.
     private var menu: some View {
         Group {
-            Button(L(.helpResetFilmExposure)) { session.filmExposure = 0 }
-            Divider()
-            Button(L(.helpPickNeutral)) { session.wbPickerActive.toggle() }
-                .disabled(session.selection == nil)
+            if session.simulatesCapture {
+                Button(L(.helpResetFilmExposure)) { session.filmExposure = 0 }
+                Divider()
+            }
+            Button(L("Reset input white balance", zh: "重置输入白平衡")) {
+                session.cancelBalanceMeasurement()
+                var d = session.decode
+                d.inputBalance = BalanceShift()
+                d.whiteBalance = .asShot
+                d.temperature = session.asShotWhiteBalance?.temperature ?? 5500
+                d.tint = session.asShotWhiteBalance?.tint ?? 0
+                session.decode = d
+            }
             // The presets are not in the spec's tables, and their names are
             // closest to profile names — which stay as they are. They are the
             // only rows in this section left in English.
@@ -146,7 +211,7 @@ struct CameraSection: View {
                         else { Text(wb.rawValue) }
                     }
                 }
-            }
+            }.disabled(!session.shotIsRAW)
         }
     }
 }

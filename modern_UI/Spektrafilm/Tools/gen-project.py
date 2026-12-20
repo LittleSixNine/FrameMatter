@@ -213,8 +213,16 @@ def build() -> str:
     p.add(test_product, f"{{isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = {TESTS}.xctest; sourceTree = BUILT_PRODUCTS_DIR; }}", f"{TESTS}.xctest")
     products = uid("group:products")
     p.add(products, f"{{\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n\t\t\t\t{app_product},\n\t\t\t\t{test_product}\n\t\t\t);\n\t\t\tname = Products;\n\t\t\tsourceTree = \"<group>\";\n\t\t}}", "Products")
+    raw_host = uid("file:spkraw-host")
+    raw_build = uid("build:spkraw-host")
+    raw_phase = uid("phase:app:raw-helper")
+    p.add(raw_host, '{isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; '
+          'name = "spkraw-host"; path = "../../vendor/libraw/macos/spkraw-host"; sourceTree = SOURCE_ROOT; }', "spkraw-host")
+    p.add(raw_build, f"{{isa = PBXBuildFile; fileRef = {raw_host}; settings = {{ATTRIBUTES = (CodeSignOnCopy, ); }}; }}")
+    p.add(raw_phase, f'{{isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = Contents/Helpers; '
+          f'dstSubfolderSpec = 1; files = ({raw_build}, ); name = "Embed RAW helper"; runOnlyForDeploymentPostprocessing = 0; }}')
     main_group = uid("group:main")
-    p.add(main_group, f"{{\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n\t\t\t\t{app_group},\n\t\t\t\t{engine_group},\n\t\t\t\t{test_group},\n\t\t\t\t{tools_group},\n\t\t\t\t{products}\n\t\t\t);\n\t\t\tsourceTree = \"<group>\";\n\t\t}}")
+    p.add(main_group, f"{{\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n\t\t\t\t{app_group},\n\t\t\t\t{engine_group},\n\t\t\t\t{raw_host},\n\t\t\t\t{test_group},\n\t\t\t\t{tools_group},\n\t\t\t\t{products}\n\t\t\t);\n\t\t\tsourceTree = \"<group>\";\n\t\t}}")
 
     def phase(kind: str, files: list[tuple[str, Path]], pred, tag: str) -> str:
         ids = []
@@ -356,7 +364,7 @@ def build() -> str:
     p.add(proxy, f"{{\n\t\t\tisa = PBXContainerItemProxy;\n\t\t\tcontainerPortal = {project};\n\t\t\tproxyType = 1;\n\t\t\tremoteGlobalIDString = {app_target};\n\t\t\tremoteInfo = {APP};\n\t\t}}")
     p.add(dep, f"{{\n\t\t\tisa = PBXTargetDependency;\n\t\t\ttarget = {app_target};\n\t\t\ttargetProxy = {proxy};\n\t\t}}")
 
-    p.add(app_target, f"{{\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildConfigurationList = {cfg_list('app', app_cfg)};\n\t\t\tbuildPhases = (\n\t\t\t\t{check_script},\n\t\t\t\t{app_sources},\n\t\t\t\t{app_frameworks},\n\t\t\t\t{app_resources}\n\t\t\t);\n\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n\t\t\tname = {APP};\n\t\t\tproductName = {APP};\n\t\t\tproductReference = {app_product};\n\t\t\tproductType = \"com.apple.product-type.application\";\n\t\t}}", APP)
+    p.add(app_target, f"{{\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildConfigurationList = {cfg_list('app', app_cfg)};\n\t\t\tbuildPhases = (\n\t\t\t\t{check_script},\n\t\t\t\t{app_sources},\n\t\t\t\t{app_frameworks},\n\t\t\t\t{app_resources},\n\t\t\t\t{raw_phase}\n\t\t\t);\n\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n\t\t\tname = {APP};\n\t\t\tproductName = {APP};\n\t\t\tproductReference = {app_product};\n\t\t\tproductType = \"com.apple.product-type.application\";\n\t\t}}", APP)
     p.add(test_target, f"{{\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildConfigurationList = {cfg_list('tests', test_cfg)};\n\t\t\tbuildPhases = (\n\t\t\t\t{test_sources},\n\t\t\t\t{test_frameworks},\n\t\t\t\t{test_resources}\n\t\t\t);\n\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n\t\t\tname = {TESTS};\n\t\t\tproductName = {TESTS};\n\t\t\tproductReference = {test_product};\n\t\t\tproductType = \"com.apple.product-type.bundle.unit-test\";\n\t\t}}", TESTS)
 
     proj_cfg = cfg_list("project", {"SWIFT_VERSION": "6.0", "MACOSX_DEPLOYMENT_TARGET": MACOS,

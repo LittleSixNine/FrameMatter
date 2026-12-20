@@ -191,6 +191,8 @@ struct RenderRequest: Encodable, Sendable {
     var layer: String?
     var targetPx: Int?
     var output = "rgba16"
+    /// Native canvas-only metadata. It is not part of the JSON request.
+    var includePictureMask = false
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id", paramsDelta = "params_delta", tier, layer, output
         case targetPx = "target_px"

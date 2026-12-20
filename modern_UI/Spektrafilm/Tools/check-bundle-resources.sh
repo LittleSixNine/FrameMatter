@@ -51,8 +51,10 @@ if [ -d "$res/engine/cam16" ]; then
   }
 fi
 
+(cd "$root/../../vendor/libraw/macos" && shasum -a 256 -c spkraw-host.sha256) || exit 1
+
 licences=""
-for f in README.txt Effect-Textures-NOTICE.txt PhotoTrail-Metadata-NOTICE.txt FrameMatter-COPYRIGHT.txt DSEG-OFL-1.1.txt FrameMatter-GPL-3.0.txt Profiles-and-LUTs-CC-BY-SA-4.0.txt \
+for f in LibRaw-LGPL-2.1.txt LibRaw-COPYRIGHT.txt LibRaw-SOURCE.txt README.txt Effect-Textures-NOTICE.txt PhotoTrail-Metadata-NOTICE.txt FrameMatter-COPYRIGHT.txt DSEG-OFL-1.1.txt FrameMatter-GPL-3.0.txt Profiles-and-LUTs-CC-BY-SA-4.0.txt \
          Profiles-and-LUTs-CHANGELOG.txt metal-cpp-Apache-2.0.txt \
          FilmDamageSimulator-Data-CC-BY-4.0.txt FilmDamageSimulator-Dust-Attribution.txt; do
   [ -f "$res/Licenses/$f" ] || licences="$licences $f"

@@ -5,11 +5,11 @@
 //  shader (`Shaders.metal`, `layer2`) and cost < 1 ms; nothing here reaches
 //  the service. Order of operations is fixed and matches the shader:
 //
-//      white balance → exposure/contrast/brightness → highlights/shadows
+//      local detail → white balance → exposure/contrast/brightness → highlights/shadows
 //      → black/white point → saturation → colour balance → vibrance → HSL
 //      → channel mixer → curves → local masks → vignette
 //
-//  Zero is "nothing applied" for every field, so a fresh image reads as the
+//  Wheel strength defaults to 100% of neutral wheels. A fresh image reads as the
 //  pure simulation, and `enabled = false` bypasses the whole layer.
 
 import Foundation
@@ -57,6 +57,14 @@ struct HSLBand: Codable, Equatable, Sendable {
         return SIMD4(finite(hue, -30...30) / 360, finite(saturation, -100...100) / 100,
                      finite(lightness, -100...100) / 100, 0)
     }
+}
+
+struct PointColor: Codable, Equatable, Sendable {
+    var sample: SIMD3<Float>
+    var hueWidth = 40.0
+    var saturationWidth = 50.0
+    var lightnessWidth = 30.0
+    var shift = HSLBand()
 }
 
 struct HSLAdjustments: Codable, Equatable, Sendable {
@@ -194,14 +202,20 @@ struct Adjustments: Codable, Equatable, Sendable {
     var blackPoint: Double = 0     // 0…50  (percent of range lifted to black)
     var whitePoint: Double = 0     // 0…50
     var curves = CurveSet()
+    var shadowBalance = BalanceShift()
+    var highlightBalance = BalanceShift()
+    var colorBalanceAmount: Double = 100
     var colorBalance = ColorBalance()
     var vignette = Vignette()
     var hsl = HSLAdjustments()
+    var pointColor: PointColor?
+    var clarity: Double = 0
+    var texture: Double = 0
     var vibrance: Double = 0 // −100…100
     var channelMixer = ChannelMixer()
 
     init(enabled: Bool = true) { self.enabled = enabled }
-    private enum CodingKeys: String, CodingKey { case enabled, temperature, tint, exposure, contrast, brightness, saturation, highlights, shadows, blackPoint, whitePoint, curves, colorBalance, vignette, hsl, vibrance, channelMixer }
+    private enum CodingKeys: String, CodingKey { case enabled, temperature, tint, shadowBalance, highlightBalance, colorBalanceAmount, exposure, contrast, brightness, saturation, highlights, shadows, blackPoint, whitePoint, curves, colorBalance, vignette, hsl, pointColor, clarity, texture, vibrance, channelMixer }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decode(Bool.self, forKey: .enabled)
@@ -216,9 +230,15 @@ struct Adjustments: Codable, Equatable, Sendable {
         blackPoint = try c.decode(Double.self, forKey: .blackPoint)
         whitePoint = try c.decode(Double.self, forKey: .whitePoint)
         curves = try c.decode(CurveSet.self, forKey: .curves)
+        shadowBalance = try c.decodeIfPresent(BalanceShift.self, forKey: .shadowBalance) ?? BalanceShift()
+        highlightBalance = try c.decodeIfPresent(BalanceShift.self, forKey: .highlightBalance) ?? BalanceShift()
+        colorBalanceAmount = try c.decodeIfPresent(Double.self, forKey: .colorBalanceAmount) ?? 100
         colorBalance = try c.decode(ColorBalance.self, forKey: .colorBalance)
         vignette = try c.decode(Vignette.self, forKey: .vignette)
         hsl = try c.decodeIfPresent(HSLAdjustments.self, forKey: .hsl) ?? HSLAdjustments()
+        pointColor = try c.decodeIfPresent(PointColor.self, forKey: .pointColor)
+        clarity = try c.decodeIfPresent(Double.self, forKey: .clarity) ?? 0
+        texture = try c.decodeIfPresent(Double.self, forKey: .texture) ?? 0
         vibrance = try c.decodeIfPresent(Double.self, forKey: .vibrance) ?? 0
         channelMixer = try c.decodeIfPresent(ChannelMixer.self, forKey: .channelMixer) ?? ChannelMixer()
     }
@@ -237,9 +257,15 @@ struct Adjustments: Codable, Equatable, Sendable {
         try c.encode(blackPoint, forKey: .blackPoint)
         try c.encode(whitePoint, forKey: .whitePoint)
         try c.encode(curves, forKey: .curves)
+        if !shadowBalance.isNeutral { try c.encode(shadowBalance, forKey: .shadowBalance) }
+        if !highlightBalance.isNeutral { try c.encode(highlightBalance, forKey: .highlightBalance) }
+        if colorBalanceAmount != 100 { try c.encode(colorBalanceAmount, forKey: .colorBalanceAmount) }
         try c.encode(colorBalance, forKey: .colorBalance)
         try c.encode(vignette, forKey: .vignette)
         try c.encode(hsl, forKey: .hsl)
+        try c.encodeIfPresent(pointColor, forKey: .pointColor)
+        if clarity != 0 { try c.encode(clarity, forKey: .clarity) }
+        if texture != 0 { try c.encode(texture, forKey: .texture) }
         if vibrance != 0 { try c.encode(vibrance, forKey: .vibrance) }
         if !channelMixer.isNeutral { try c.encode(channelMixer, forKey: .channelMixer) }
     }
@@ -248,6 +274,18 @@ struct Adjustments: Codable, Equatable, Sendable {
     var isNeutral: Bool { self == Adjustments(enabled: enabled) }
     var colorUniforms: HSLUniforms {
         var u = hsl.uniforms
+        func amount(_ n: Double) -> Float { n.isFinite ? Float(n.clamped(to: -100...100)) / 100 : 0 }
+        u.detail = SIMD4(amount(clarity), amount(texture), 0, 0)
+        if let p = pointColor {
+            u.sampleRGB = SIMD4(p.sample, 1)
+            u.widths = SIMD4(Float(p.hueWidth.clamped(to: 5...180) / 360),
+                             Float(p.saturationWidth.clamped(to: 5...100) / 100),
+                             Float(p.lightnessWidth.clamped(to: 5...100) / 100), 0)
+            u.shift = p.shift.uniform
+        }
+        u.splitBalance = SIMD4(Float(shadowBalance.warmth), Float(shadowBalance.tint),
+                               Float(highlightBalance.warmth), Float(highlightBalance.tint))
+            .clamped(lowerBound: SIMD4(repeating: -100), upperBound: SIMD4(repeating: 100))
         u.vibrance = Float(vibrance.isFinite ? min(max(vibrance, -100), 100) : 0) / 100
         u.mixerActive = channelMixer.isNeutral ? 0 : 1
         u.mixR = SIMD4(channelMixer.row(.red), 0)
@@ -270,12 +308,13 @@ struct Adjustments: Codable, Equatable, Sendable {
                                     highlights: highlights, shadows: shadows,
                                     blackPoint: blackPoint, whitePoint: whitePoint)
         u.enabled = enabled ? 1 : 0
-        u.cbMaster = colorBalance.master.rgbOffset
-        u.cbShadows = colorBalance.shadows.rgbOffset
-        u.cbMidtones = colorBalance.midtones.rgbOffset
-        u.cbHighlights = colorBalance.highlights.rgbOffset
+        let strength = Float(colorBalanceAmount.clamped(to: 0...100) / 100)
+        u.cbMaster = colorBalance.master.rgbOffset * strength
+        u.cbShadows = colorBalance.shadows.rgbOffset * strength
+        u.cbMidtones = colorBalance.midtones.rgbOffset * strength
+        u.cbHighlights = colorBalance.highlights.rgbOffset * strength
         u.cbLum = SIMD4<Float>(Float(colorBalance.master.luminance), Float(colorBalance.shadows.luminance),
-                               Float(colorBalance.midtones.luminance), Float(colorBalance.highlights.luminance)) * 0.25
+                               Float(colorBalance.midtones.luminance), Float(colorBalance.highlights.luminance)) * (0.25 * strength)
         u.vignetteAmount = Float(vignette.amount) / 100
         u.vignetteMidpoint = Float(vignette.midpoint) / 100
         u.curvesActive = curves.isIdentity ? 0 : 1
@@ -335,6 +374,11 @@ struct HSLUniforms: Sendable {
     var active: UInt32 = 0
     var vibrance: Float = 0
     var mixerActive: UInt32 = 0
-    var padding: UInt32 = 0
+    var mode: UInt32 = 0 // 0 grade, 1 range overlay, 2 eyedropper, 3 output sharpening
+    var sampleRGB = SIMD4<Float>.zero
+    var widths = SIMD4<Float>.zero
+    var shift = SIMD4<Float>.zero
+    var detail = SIMD4<Float>.zero // clarity, texture, sample x/y or output amount
+    var splitBalance = SIMD4<Float>.zero
     var mixR = SIMD4<Float>(1, 0, 0, 0), mixG = SIMD4<Float>(0, 1, 0, 0), mixB = SIMD4<Float>(0, 0, 1, 0)
 }

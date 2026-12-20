@@ -1,4 +1,4 @@
-//  The filmstrip and toolbar span the editor. Only the inspector changes width.
+//  The filmstrip shares the canvas width. The inspector fills the right edge.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -20,6 +20,7 @@ struct EditorWindow: View {
         // set to (`Session.batchExporting`): the editor is look-only until the
         // run finishes, so a slider or a click cannot land mid-file.
         .allowsHitTesting(!session.batchExporting)
+        .onPreferenceChange(AdjustmentDragKey.self) { adjusting = $0 }
         .background(Theme.ground)
         // Above the browse/print switch, so the buttons are re-placed in
         // either state and the observer outlives every card that can fold.
@@ -32,7 +33,9 @@ struct EditorWindow: View {
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .onExitCommand {
-            if session.tool == .crop { session.cancelCrop() }
+            if session.pointPickerActive || session.showPointRange { session.endPointPreview() }
+            else if session.tool == .crop { session.cancelCrop() }
+            else if CanvasArea.showsLatitude(for: session), session.latitude.collapseOverlay() { return }
             else if !session.endPlacement(), !session.rightCollapsed {
                 session.toggleInspector(session.inspectorTab)
             }
@@ -62,6 +65,7 @@ struct EditorWindow: View {
         }
     }
 
+    @State private var adjusting = false
     @State private var rightWidth = PanelWidthStore(name: "editor.right",
                                                     range: Theme.Metric.rightPanelRange)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -72,7 +76,13 @@ struct EditorWindow: View {
             TopBar(session: session)
             Hairline(tier: .region)
             HStack(spacing: 0) {
-                CanvasArea(session: session)
+                VStack(spacing: 0) {
+                    CanvasArea(session: session, adjusting: adjusting)
+                    Hairline(tier: .region)
+                    Filmstrip(session: session)
+                        .frame(height: session.filmstripCollapsed ? Theme.Metric.filmstripControlsHeight
+                                                                  : Theme.Metric.filmstripHeight)
+                }
                 RightPanel(session: session)
                     .environment(\.colorBalanceWidth, ColorBalanceLayout.interior(panelWidth: width))
                     .frame(width: width)
@@ -87,11 +97,131 @@ struct EditorWindow: View {
                 InspectorTabs(session: session)
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: session.rightCollapsed)
-            Hairline(tier: .region)
-            Filmstrip(session: session)
-                .frame(height: session.filmstripCollapsed ? Theme.Metric.filmstripControlsHeight
-                                                          : Theme.Metric.filmstripHeight)
+
         }
+    }
+}
+
+/// One interval covers the decode and subsequent renders of the same photo.
+/// After a drag, wait for an idle gap longer than the 350 ms input reopen
+/// and 400 ms full-render debounce before admitting a new interval.
+struct CanvasWorkTiming {
+    enum Display { case hidden, compact, detailed }
+    static let compactDelay: Duration = .milliseconds(500)
+    static let detailDelay: Duration = .seconds(3)
+    private(set) var started: ContinuousClock.Instant?
+    private var immediate = false
+    private var suppressDragWork = false
+    private var idleSince: ContinuousClock.Instant?
+
+    mutating func update(working: Bool, adjusting: Bool, exposure: Bool = false, now: ContinuousClock.Instant) {
+        immediate = working && exposure
+        if immediate {
+            suppressDragWork = false
+            idleSince = nil
+            if started == nil { started = now }
+        } else if adjusting {
+            suppressDragWork = true
+            idleSince = nil
+            started = nil
+        } else if !working {
+            started = nil
+            idleSince = now
+        } else {
+            if suppressDragWork, let idleSince, now - idleSince >= .milliseconds(600) {
+                suppressDragWork = false
+            }
+            idleSince = nil
+            if !suppressDragWork, started == nil { started = now }
+        }
+    }
+
+    func display(at now: ContinuousClock.Instant) -> Display {
+        guard let started, immediate || now - started >= Self.compactDelay else { return .hidden }
+        return now - started >= Self.detailDelay ? .detailed : .compact
+    }
+}
+
+struct CanvasProcessingHUD: View {
+    let stage: Session.CanvasStage?
+    let adjusting: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var timing = CanvasWorkTiming()
+    @State private var display = CanvasWorkTiming.Display.hidden
+
+    private struct Input: Equatable {
+        let working: Bool
+        let adjusting: Bool
+        let exposure: Bool
+    }
+
+    var body: some View {
+        let input = Input(working: stage != nil, adjusting: adjusting && stage != .exposure,
+                          exposure: stage == .exposure)
+        ZStack {
+            if let stage, let start = timing.started, display != .hidden, !input.adjusting {
+                let expanded = display == .detailed
+                VStack(spacing: 12) {
+                    HStack(spacing: 9) {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text(expanded ? stage.title : L("Processing", zh: "正在处理"))
+                            .font(.system(size: 13, weight: .semibold))
+                        if expanded {
+                            Spacer(minLength: 6)
+                            TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                                let elapsed = start.duration(to: .now).components
+                                let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                                Text(String(format: L("%.1f s", zh: "%.1f 秒"), seconds))
+                                    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.85).fixedSize(horizontal: !expanded, vertical: true)
+                    if expanded && !reduceMotion { activityLine }
+                }
+                .padding(.horizontal, 18)
+                .frame(width: expanded ? 228 : 132, height: expanded && !reduceMotion ? 70 : 40)
+                .foregroundStyle(.white)
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: expanded ? 13 : 20, style: .continuous)
+                    shape.fill(Color.black.opacity(0.55)).background(.thinMaterial, in: shape)
+                        .overlay(shape.strokeBorder(.white.opacity(0.13)))
+                        .shadow(color: .black.opacity(0.24), radius: 9, y: 3)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("canvas.processing")
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion || adjusting || input.exposure ? nil : .easeInOut(duration: 0.18), value: display)
+        .animation(adjusting ? nil : .easeOut(duration: 0.14), value: input.working)
+        .task(id: input) {
+            timing.update(working: input.working, adjusting: input.adjusting, exposure: input.exposure, now: .now)
+            display = timing.display(at: .now)
+            guard let start = timing.started else { return }
+            do {
+                for delay in [CanvasWorkTiming.compactDelay, CanvasWorkTiming.detailDelay] {
+                    try await Task.sleep(until: start.advanced(by: delay), clock: .continuous)
+                    try Task.checkCancellation()
+                    display = timing.display(at: .now)
+                }
+            } catch { return }
+        }
+    }
+
+    private var activityLine: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+            GeometryReader { bounds in
+                let phase = context.date.timeIntervalSinceReferenceDate * Double.pi / 1.35
+                Capsule().fill(.white.opacity(0.18))
+                Capsule().fill(Theme.accent)
+                    .frame(width: bounds.size.width * 0.34)
+                    .offset(x: bounds.size.width * 0.33 * (1 - cos(phase)))
+            }
+        }
+        .frame(height: 3)
+        .accessibilityHidden(true)
     }
 }
 
@@ -99,11 +229,24 @@ struct EditorWindow: View {
 /// it) with the four collapse tabs on its edges.
 struct CanvasArea: View {
     @Bindable var session: Session
+    var adjusting = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var showsNavigator: Bool {
         session.selection != nil && !session.zoomLocked && session.viewportSnapshot.imageOverflowsCanvas
     }
     @Environment(\.snapshotMode) private var snapshotMode
+    @FocusState private var latitudeButtonFocused: Bool
+
+    static func showsLatitude(for session: Session) -> Bool {
+        session.selection != nil && session.latitudeExposureEnabled && session.tool != .crop
+            && !session.showingOriginal && session.sidecar.state == .processed
+    }
+
+    private var showsLatitude: Bool { Self.showsLatitude(for: session) }
+
+    private static let exposureIcon = Bundle.main
+        .url(forResource: "exposure", withExtension: "svg", subdirectory: "Resources/Icons")
+        .flatMap { NSImage(contentsOf: $0) }
 
     var body: some View {
         ZStack {
@@ -183,6 +326,13 @@ struct CanvasArea: View {
             .padding(CanvasBadges.inset)
             .allowsHitTesting(false)
         }
+        .overlay {
+            if !snapshotMode {
+                CanvasProcessingHUD(stage: session.canvasStage, adjusting: adjusting)
+                    .id(session.selection)
+                    .allowsHitTesting(false)
+            }
+        }
         // Contract §2's "a visible error rather than a blank canvas". Centred
         // and opaque, not a corner badge: the app is not going to render, and
         // a caption the user has to go looking for would leave them staring at
@@ -215,7 +365,18 @@ struct CanvasArea: View {
                         .padding(6).background(Theme.card.opacity(0.85), in: RoundedRectangle(cornerRadius: 6))
                         .frame(maxWidth: 360, alignment: .leading)
                 }
-                CanvasZoomControls(session: session)
+                if showsLatitude, session.latitude.overlay.isOpen {
+                    LatitudeSection(session: session, collapse: {
+                        if session.latitude.collapseOverlay() { latitudeButtonFocused = true }
+                    })
+                    .id(session.selection)
+                }
+                HStack(alignment: .bottom, spacing: 6) {
+                    CanvasZoomControls(session: session)
+                    if showsLatitude, session.latitude.overlay == .collapsed {
+                        latitudeButton
+                    }
+                }
             }
             .padding(CanvasBadges.inset)
         }
@@ -223,6 +384,31 @@ struct CanvasArea: View {
             OriginalPreviewButton(session: session)
                 .padding(CanvasBadges.inset)
         }
+    }
+
+    private var latitudeButton: some View {
+        let label = L("Adjust exposure", zh: "调整曝光")
+        return Button {
+            session.latitude.expandOverlay()
+            if session.latitude.reply == nil, session.latitude.failure == nil { session.requestPrint() }
+        } label: {
+            Group {
+                if let icon = Self.exposureIcon {
+                    Image(nsImage: icon).resizable().interpolation(.high)
+                } else {
+                    Image(systemName: "sun.max")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Theme.card, in: Circle())
+                }
+            }
+            .frame(width: CanvasZoomControls.height, height: CanvasZoomControls.height)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focused($latitudeButtonFocused)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("canvas.latitude.exposure")
     }
 
     /// Plain text, no capsule. The shadow is not a plate: it is what keeps a

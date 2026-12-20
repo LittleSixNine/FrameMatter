@@ -265,6 +265,7 @@ struct ExportPage: View {
         /// next field, and it comes from the recipe rather than the window.)
         var paperBorder: PaperBorder?
         var outputSize: OutputSize
+        var sharpening: Double
         /// Whether the centre has a pane to draw in — **not a render input but
         /// a cost input**, and the one thing here that does not change the
         /// file-sized render. In Grid mode there is no pane at all, and the
@@ -280,6 +281,7 @@ struct ExportPage: View {
                  takesColour: recipe.wrappedValue.format.takesColorSpace,
                  paperBorder: session.paperBorder,
                  outputSize: recipe.wrappedValue.outputSize,
+                 sharpening: recipe.wrappedValue.sharpening,
                  hasPane: paneSize.width > 1)
     }
 
@@ -959,6 +961,15 @@ struct ExportPage: View {
                     }
                     if recipe.wrappedValue.format.carriesPreviewPage { previewRow }
                     sizeRows
+                    if recipe.wrappedValue.format != .di {
+                        ScrubSlider(label: L("Sharpening", zh: "输出锐化"), sublabel: nil,
+                                    value: recipe.sharpening, range: 0...100, snap: 1,
+                                    format: { String(format: "%.0f", $0) },
+                                    metrics: Self.sliderMetrics, onCommit: { store.save() })
+                            .disabled(!session.canSharpenOutput)
+                            .help(L("After resizing. Skipped on frames with film edges, dates or paper borders.",
+                                    zh: "缩放后锐化。带片边、日期或相纸边框的照片会跳过。"))
+                    }
                     openWithRow
                 }
             }

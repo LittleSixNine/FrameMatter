@@ -17,6 +17,13 @@ import SwiftUI
 @MainActor
 final class SettingsClipboardSessionTests: XCTestCase {
 
+    private func isolatedClipboard() throws -> UserDefaults {
+        let suite = "fm-clipboard-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
     private static func fixture(_ relativePath: String) -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -70,6 +77,73 @@ final class SettingsClipboardSessionTests: XCTestCase {
         XCTAssertTrue(source.developPresets.isEmpty)
     }
 
+    func testPasteDevelopsFreshTargetWhenWhiteBalanceChanges() async throws {
+        let urls = try copies(of: "_smoke_1mp.tif", count: 2)
+        let s = Session(clipboardDefaults: try isolatedClipboard())
+        s.open(urls: urls)
+        s.click(urls[0])
+        try await waitUntil("source") { s.decoded != nil && s.serviceReady }
+        s.sidecar.params.filmStock = "kodak_gold_200"
+        s.sidecar.decode.whiteBalance = .custom
+        s.sidecar.decode.temperature = 4700
+        s.clipboardGroups = [.filmAndPaper, .whiteBalance]
+        s.copySettings()
+        s.click(urls[1])
+        try await waitUntil("target") { s.selection == urls[1] && s.decoded != nil }
+        s.pasteSettings()
+        try await waitUntil("print after re-decode", timeout: 12) {
+            s.frameStates[urls[1]] == .processed && s.renderer.store.print(for: urls[1]) != nil
+        }
+        XCTAssertEqual(s.scheduler.sent.filmStock, "kodak_gold_200")
+        XCTAssertEqual(s.decode.temperature, 4700)
+    }
+
+    func testDefaultFilmPresetDevelopsEvenWhenOnlyGradeChanges() async throws {
+        let url = try copies(of: "_smoke_1mp.tif")[0]
+        let s = Session(clipboardDefaults: try isolatedClipboard())
+        s.open(urls: [url])
+        try await waitUntil("decode") { s.decoded != nil && s.serviceReady }
+        var preset = DevelopPreset(name: "Grade plus film", source: s.sidecar)
+        preset.settings.adjustments.hsl.red.lightness = 10
+        s.applyDevelopPreset(preset)
+        try await waitUntil("film behind grade", timeout: 12) {
+            s.frameStates[url] == .processed && s.renderer.store.print(for: url) != nil
+        }
+        XCTAssertEqual(s.sidecar.adjustments.hsl.red.lightness, 10)
+    }
+
+    func testUnchangedFilmStillDevelopsLiveAndQueuesOffline() async throws {
+        let urls = try copies(of: "_smoke_1mp.tif", count: 2)
+        let defaults = try isolatedClipboard()
+        let s = Session(clipboardDefaults: defaults)
+        XCTAssertEqual(s.clipboardGroups, ClipboardGroup.copyDefaults)
+        s.open(urls: urls)
+        s.click(urls[0])
+        try await waitUntil("decode") { s.decoded != nil && s.serviceReady }
+        s.clipboardGroups = [.filmAndPaper]
+        s.copySettings()
+        s.click(urls[1], command: true)
+        s.pasteSettings()
+        XCTAssertEqual(Sidecar.load(for: urls[1])?.state, .stale)
+        try await waitUntil("same film develops") { s.frameStates[urls[0]] == .processed }
+        XCTAssertNotNil(s.renderer.store.print(for: urls[0]))
+        s.clipboardGroups = [.postDev]
+        XCTAssertEqual(Session(clipboardDefaults: defaults).clipboardGroups, [.postDev])
+    }
+
+    func testFilmGroupEnablesSimulationButGradeAloneRespectsBypass() {
+        var target = Sidecar.newPhoto
+        target.noFilm = true
+        let source = Sidecar.newPhoto
+        for group: ClipboardGroup in [.filmAndPaper, .postDev] {
+            let clip = SettingsClip(groups: [group], settings: source, sourceName: "source")
+            var preset = DevelopPreset(name: "test", source: source, items: nil)
+            preset.includedGroups = [group]
+            XCTAssertEqual(clip.applied(to: target).noFilm, group != .filmAndPaper)
+            XCTAssertEqual(preset.applied(to: target).noFilm, group != .filmAndPaper)
+        }
+    }
+
     // MARK: - §5.1 the develop race
 
     /// An edit made while the engine is being handed the frame reaches the
@@ -121,7 +195,12 @@ final class SettingsClipboardSessionTests: XCTestCase {
     func testAPasteOntoPickedFramesWritesThemAndOpeningOneDevelopsIt() async throws {
         let urls = try copies(of: "_smoke_1mp.tif", count: 3)
         let (a, b, c) = (urls[0], urls[1], urls[2])
-        let s = Session()
+        // This test needs a resident print to invalidate. Isolate it from
+        // the shared arena's variable cache budget and system reserve.
+        let defaults = try isolatedClipboard()
+        let diagnostics = Diagnostics(defaults: defaults)
+        diagnostics.memoryReserveMegabytes = 0
+        let s = Session(diagnostics: diagnostics, clipboardDefaults: defaults)
         s.open(urls: urls)
         try await waitUntil("the engine to warm up") { s.serviceReady }
 
@@ -129,6 +208,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
         s.click(b)
         try await waitUntil("b to decode") { s.decoded != nil }
         s.requestPrint()
+        try await waitUntil("b's first print to arrive") { s.renderer.store.print(for: b) != nil }
         try await settle(s)
         XCTAssertNotNil(s.renderer.store.print(for: b))
 
@@ -168,7 +248,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
     /// PRD R4: one ⌘Z undoes the whole paste on the frame on the canvas.
     func testOneUndoRestoresTheWholePaste() async throws {
         let url = try copies(of: "_smoke_1mp.tif")[0]
-        let s = Session()
+        let s = Session(clipboardDefaults: try isolatedClipboard())
         s.open(urls: [url])
         try await waitUntil("the frame to decode") { s.decoded != nil }
         let before = s.sidecar
@@ -195,7 +275,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
     /// PRD R6.
     func testPasteIsRefusedDuringABatchExport() async throws {
         let url = try copies(of: "_smoke_1mp.tif")[0]
-        let s = Session()
+        let s = Session(clipboardDefaults: try isolatedClipboard())
         s.open(urls: [url])
         try await waitUntil("the frame to decode") { s.decoded != nil }
         s.copySettings()
@@ -217,7 +297,11 @@ final class SettingsClipboardSessionTests: XCTestCase {
     func testAPastedPlacementIsFittedOnTheTarget() async throws {
         let smoke = try copies(of: "_smoke_1mp.tif")[0]
         let raw = try copies(of: "A7m3/DSC03710.ARW")[0]
-        let s = Session()
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: smoke)
+        try captured.save(for: raw)
+        let s = Session(clipboardDefaults: try isolatedClipboard())
         s.open(urls: [smoke, raw])
         try await waitUntil("the engine to warm up") { s.serviceReady }
 
@@ -331,6 +415,131 @@ final class SettingsClipboardSessionTests: XCTestCase {
         }
         XCTFail("timed out waiting for \(what)")
     }
+    func testFreshPresetPreservesInputsWhileClipboardCarriesThem() throws {
+        var target = Sidecar.newPhoto
+        target.decode.manualInput.exposure = 1.5
+        target.decode.manualInput.balance.tint = -15
+        target.params.diffusion.active = true
+        var source = Sidecar()
+        source.params.printBrightnessStops = 0.4
+        source.params.yFilterShift = 0.3
+        source.adjustments.hsl.red.hue = 12
+        let style = DevelopPreset(name: "Style", source: source).applied(to: target)
+        XCTAssertEqual(style.decode, target.decode)
+        XCTAssertFalse(style.params.simulateCapture)
+        XCTAssertEqual(style.params.diffusion, target.params.diffusion)
+        XCTAssertEqual(style.params.printBrightnessStops, 0.4)
+        XCTAssertEqual(style.params.yFilterShift, 0.3)
+        XCTAssertEqual(style.adjustments, source.adjustments)
+        let session = Session(clipboardDefaults: try isolatedClipboard())
+        let copy = SettingsClip(groups: session.clipboardGroups, settings: source, sourceName: "copy").applied(to: target)
+        XCTAssertTrue(copy.params.simulateCapture)
+        XCTAssertEqual(copy.decode.manualInput, source.decode.manualInput)
+    }
+
+    func testPresetNewCardsKeepTargetDateAndGuardRAW() throws {
+        var source = Sidecar()
+        source.decode.perspective.vertical = 5
+        source.decode.lensCorrection = true
+        source.paperBorder = .insW
+        source.params.dateBack.active = true
+        source.params.dateBack.text = "source"
+        var target = Sidecar()
+        target.params.dateBack.text = "destination"
+        let preset = DevelopPreset(name: "Frame", source: source,
+                                   items: [.paperBorder, .dateBack, .perspective, .lensCorrection])
+        let jpeg = preset.applied(to: target, perspectiveAllowed: false)
+        XCTAssertEqual(jpeg.decode, target.decode)
+        XCTAssertEqual(jpeg.paperBorder, .insW)
+        XCTAssertTrue(jpeg.params.dateBack.active)
+        XCTAssertEqual(jpeg.params.dateBack.text, "destination")
+        XCTAssertEqual(preset.applied(to: target).decode, source.decode)
+        XCTAssertEqual(DevelopPreset(name: "Style", source: source).applied(to: target).paperBorder, nil)
+        XCTAssertEqual(DevelopPreset(name: "Legacy", source: source, items: nil).applied(to: target).paperBorder, nil)
+        let url = URL(fileURLWithPath: "/sample.tif")
+        var plain = preset
+        plain.items?.remove(.paperBorder)
+        XCTAssertNotEqual(PresetPreviewCache.key(for: preset, target: target, url: url),
+                          PresetPreviewCache.key(for: plain, target: target, url: url))
+    }
+
+    func testPresetPanelsMatchInspectorOrder() {
+        XCTAssertEqual(ParametersTab.allCases.flatMap(\.presetSections), PresetSection.allCases)
+        XCTAssertEqual(PresetSection.exposure2.items.prefix(4), [.exposure, .contrast, .brightness, .saturation])
+        XCTAssertTrue(PresetItem.style.isSuperset(of: PresetSection.filmFormat.items))
+        XCTAssertFalse(PresetItem.full.contains(.second))
+        XCTAssertEqual(PresetSection.allCases.map(\.rawValue), [
+            "mode", "manualInput", "inputLatitude", "perspective", "filmFormat", "scenePlacement", "sceneCurve",
+            "film", "print", "grain", "enlarger",
+            "wb2", "exposure2", "hsl", "channelMixer", "curve", "colorbalance",
+            "diffusion", "doubleExposure", "filmEdge", "paperBorder", "lightLeaks", "dateBack", "scratches"
+        ])
+    }
+
+    func testPresetLeafScopeRoundTripsAndDoesNotOverwriteItsNeighbours() throws {
+        let declared = ParametersTab.allCases.flatMap(\.presetItems)
+        XCTAssertEqual(Set(declared), Set(PresetItem.allCases))
+        XCTAssertEqual(Set(declared).count, declared.count)
+        var target = Sidecar.newPhoto
+        target.params.effects.halation = 2
+        target.params.exposureCompensationEV = 1
+        target.decode.manualInput.exposure = 1.5
+        target.decode.manualInput.balance.tint = -21
+        target.adjustments.exposure = 0.5
+        target.adjustments.hsl.orange.hue = 2
+        target.params.doubleExposure.path = "/target/photo"
+        var source = Sidecar()
+        source.params.effects.grain = 0.25
+        source.params.printBrightnessStops = -1.5
+        source.params.yFilterShift = 0.1
+        source.decode.manualInput.balance.warmth = 12
+        source.adjustments.hsl.orange.hue = 9
+        source.params.doubleExposure.path = "/other/photo"
+        let preset = DevelopPreset(name: "Leaves", source: source, items: [.grain, .printLight, .warmth, .hsl])
+        let decoded = try JSONDecoder().decode(DevelopPreset.self, from: JSONEncoder().encode(preset))
+        XCTAssertEqual(decoded.items, preset.items)
+        var expected = target
+        expected.params.effects.grain = 0.25
+        expected.params.printBrightnessStops = -1.5
+        expected.decode.manualInput.balance.warmth = 12
+        expected.adjustments.hsl.orange.hue = 9
+        XCTAssertEqual(decoded.applied(to: target), expected)
+        let full = DevelopPreset(name: "Full", source: source, items: PresetItem.full).applied(to: target)
+        XCTAssertEqual(full.params.simulateCapture, source.params.simulateCapture)
+        XCTAssertEqual(full.params.doubleExposure, target.params.doubleExposure)
+        XCTAssertEqual(full.decode.manualInput, source.decode.manualInput)
+        XCTAssertEqual(full.params.yFilterShift, 0.1)
+        XCTAssertEqual(full.adjustments, source.adjustments)
+    }
+
+    func testOldPresetsKeepImplicitAndExplicitEffectsAfterRename() throws {
+        var source = Sidecar()
+        source.params.diffusion.active = true
+        source.params.doubleExposure.path = "/original/double"
+        source.params.filmEdge.active = true
+        source.decode.manualInput.exposure = 2
+        var target = Sidecar.newPhoto
+        target.params.doubleExposure.path = "/target/double"
+        for flag in [nil, false, true] as [Bool?] {
+            var old = DevelopPreset(name: "Old", source: source, items: nil)
+            old.includesEffects = flag
+            old.includesSecondPhoto = flag
+            let data = try JSONEncoder().encode(old)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertNil(object["items"])
+            var renamed = try JSONDecoder().decode(DevelopPreset.self, from: data)
+            renamed.name = "Renamed"
+            XCTAssertNil(renamed.items)
+            let applied = renamed.applied(to: target)
+            XCTAssertTrue(applied.params.simulateCapture)
+            XCTAssertEqual(applied.decode.manualInput.exposure, 2)
+            XCTAssertEqual(applied.params.diffusion.active, flag ?? true)
+            XCTAssertEqual(applied.params.filmEdge.active, flag ?? false)
+            XCTAssertEqual(applied.params.doubleExposure.path, (flag ?? true) ? "/original/double" : "/target/double")
+            XCTAssertEqual(applied, DevelopPreset(name: "Converted", source: source, items: renamed.selectedItems).applied(to: target))
+        }
+    }
+
     func testPresetScopesAndLegacyMigration() throws {
         var target = Sidecar()
         target.params.exposureCompensationEV = 2
@@ -340,7 +549,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
         source.adjustments.exposure = 0.75
         source.params.exposureCompensationEV = -3
         source.params.doubleExposure.path = "/source/private.tif"
-        var preset = DevelopPreset(name: "Grade", source: source)
+        var preset = DevelopPreset(name: "Grade", source: source, items: nil)
         preset.includedGroups = [.postDev]
         preset.includesEffects = false
         preset.includesSecondPhoto = false
@@ -349,7 +558,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
         XCTAssertEqual(result.params.exposureCompensationEV, 2)
         XCTAssertEqual(result.params.doubleExposure.path, "/target/photo.tif")
         XCTAssertEqual(result.geometry, target.geometry)
-        let old = DevelopPreset(name: "Old", source: source)
+        let old = DevelopPreset(name: "Old", source: source, items: nil)
         let decoded = try JSONDecoder().decode(DevelopPreset.self, from: JSONEncoder().encode(old))
         XCTAssertEqual(decoded.clip.groups, DevelopPreset.groups)
         XCTAssertEqual(decoded.applied(to: target).adjustments.exposure, 0.75)
@@ -382,18 +591,25 @@ final class SettingsClipboardSessionTests: XCTestCase {
 
     func testPresetBatchWritesTheSelectedPhotosOnly() throws {
         let urls = try copies(of: "_smoke_1mp.tif", count: 3)
+        var target = Sidecar()
+        target.decode.manualInput.exposure = 1.25
+        target.decode.manualInput.balance.tint = -15
+        try target.save(for: urls[1])
         let session = Session()
         session.open(urls: urls)
         session.click(urls[0])
         session.togglePick(urls[1])
         var source = Sidecar()
+        source.decode.manualInput.exposure = -1
         source.adjustments.exposure = 0.8
         var preset = DevelopPreset(name: "Batch", source: source)
-        preset.includedGroups = [.postDev]
-        preset.includesSecondPhoto = false
+        preset.items = [.exposure]
         session.applyDevelopPreset(preset, toSelected: true)
         XCTAssertEqual(session.sidecar.adjustments.exposure, 0.8)
-        XCTAssertEqual(Sidecar.load(for: urls[1])?.adjustments.exposure, 0.8)
+        let saved = try XCTUnwrap(Sidecar.load(for: urls[1]))
+        XCTAssertEqual(saved.adjustments.exposure, 0.8)
+        XCTAssertEqual(saved.decode.manualInput, target.decode.manualInput)
+        XCTAssertEqual(session.sidecar.decode.manualInput.exposure, 0)
         XCTAssertNil(Sidecar.load(for: urls[2]))
         session.undo()
         XCTAssertNotEqual(session.sidecar.adjustments.exposure, 0.8)
@@ -419,6 +635,9 @@ final class SettingsClipboardSessionTests: XCTestCase {
 
     func testAdaptivePresetCardsRenderARealRAWWithAndWithoutAFrameCut() async throws {
         let url = try XCTUnwrap(copies(of: "A7m3/DSC03710.ARW").first)
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
         let suite = "adaptive-preset-preview-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -427,16 +646,18 @@ final class SettingsClipboardSessionTests: XCTestCase {
         try await waitUntil("the RAW to decode") { session.decoded != nil }
         XCTAssertTrue(session.params.needsFaceEvidence)
 
-        let plain = DevelopPreset(name: "Plain", source: session.sidecar)
+        let plain = DevelopPreset(name: "Plain", source: session.sidecar, items: PresetItem.style.union([.mode, .meter]))
         var bordered = DevelopPreset(name: "Square film", source: session.sidecar)
         bordered.settings.params.filmEdge.active = true
         bordered.settings.params.filmEdge.format = .f6x6
-        bordered.includedGroups = [.filmAndPaper, .filmEffects]
-        bordered.includesEffects = true
+        bordered.items = [.film, .paper, .edge]
+        var direct = DevelopPreset(name: "Direct", source: session.sidecar, items: PresetItem.full)
+        direct.settings.params.simulateCapture = false
         try session.storeDevelopPreset(plain)
         try session.storeDevelopPreset(bordered)
+        try session.storeDevelopPreset(direct)
 
-        let keys = [plain, bordered].map { preset in
+        let keys = [plain, bordered, direct].map { preset in
             PresetPreviewCache.key(for: preset, target: session.sidecar, url: url)
         }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 640),
@@ -444,7 +665,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
         window.contentView = NSHostingView(rootView: DevelopPresetsSection(session: session))
         window.orderFront(nil)
         defer { window.orderOut(nil) }
-        try await waitUntil("both adaptive preset card images", timeout: 15) {
+        try await waitUntil("adaptive and direct preset card images", timeout: 30) {
             keys.allSatisfy { PresetPreviewCache.shared.image(for: $0) != nil }
         }
         XCTAssertTrue(session.params.needsFaceEvidence)
@@ -458,7 +679,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
         source.params.filmEdge.format = .f6x6
         var preset = DevelopPreset(name: "Square", source: source)
         preset.settings = source
-        preset.includesEffects = true
+        preset.items = PresetItem.style.union([.edge])
         var shooting = ShootingData()
         shooting.captureDay = .init(year: 2024, month: 6, day: 9)
         let size = CGSize(width: 1200, height: 800)
@@ -517,7 +738,7 @@ final class SettingsClipboardSessionTests: XCTestCase {
         var target = Sidecar()
         var preset = DevelopPreset(name: "Original", source: target)
         preset.settings = target
-        preset.includesEffects = true
+        preset.items = PresetItem.style.union([.edge])
         let original = PresetPreviewCache.key(for: preset, target: target, url: url)
         preset.name = "Renamed"
         preset.category = "Favorites"
@@ -530,10 +751,31 @@ final class SettingsClipboardSessionTests: XCTestCase {
         XCTAssertNotEqual(original, PresetPreviewCache.key(for: preset, target: target, url: url))
         preset.settings.params.filmEdge.active.toggle()
         target.params.dateBack.active = true
-        XCTAssertNotEqual(original, PresetPreviewCache.key(for: preset, target: target, url: url))
+        XCTAssertEqual(original, PresetPreviewCache.key(for: preset, target: target, url: url))
         target.params.dateBack.active = false
         try Data([0, 1]).write(to: url)
         XCTAssertNotEqual(original, PresetPreviewCache.key(for: preset, target: target, url: url))
+    }
+
+    func testUncheckedFilmEdgeNeverLeaksIntoThePreviewOrPlaceholder() {
+        let url = URL(fileURLWithPath: "/tmp/preview-scope.tif")
+        var photo = Sidecar.newPhoto
+        photo.params.filmEdge.active = true
+        photo.params.lightLeaks.active = true
+        photo.paperBorder = .insW
+        var preset = DevelopPreset(name: "Stock", source: photo, items: [.film, .edge])
+        let bordered = PresetPreviewCache.key(for: preset, target: photo, url: url)
+        let previous = PresetPreviewCache.previousKey(for: preset, url: url)
+        preset.items = [.film]
+        XCTAssertNotEqual(bordered, PresetPreviewCache.key(for: preset, target: photo, url: url))
+        XCTAssertNotEqual(previous, PresetPreviewCache.previousKey(for: preset, url: url))
+        XCTAssertTrue(preset.applied(to: photo).params.filmEdge.active)
+        let clean = preset.previewInput(for: photo)
+        XCTAssertFalse(clean.params.filmEdge.active)
+        XCTAssertFalse(clean.params.lightLeaks.active)
+        XCTAssertNil(clean.paperBorder)
+        preset.items?.insert(.edge)
+        XCTAssertTrue(preset.previewInput(for: photo).params.filmEdge.active)
     }
 
     func testPresetPreviewCacheKeepsPreviousImageWhileNewEffectIsMissing() {

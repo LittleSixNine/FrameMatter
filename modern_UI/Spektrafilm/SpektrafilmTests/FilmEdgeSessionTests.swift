@@ -9,6 +9,7 @@
 //  within a pixel, rather than that something changed.
 
 import Metal
+import SwiftUI
 import XCTest
 
 @MainActor
@@ -142,6 +143,246 @@ final class FilmEdgeSessionTests: XCTestCase {
         let edged = await session.measureLatitude()
         XCTAssertEqual(edged?.medium.latitudeStops ?? -1, bare.medium.latitudeStops, accuracy: 0.01,
                        session.latitude.failure ?? "")
+    }
+
+    func testInputCardMeasuresCurrentPhotoWithoutAProcessClick() async throws {
+        let a = try copied("tests/Test_image/_smoke_1mp.tif")
+        let b = try copied("tests/Test_image/_smoke_1mp.tif")
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: a)
+        try captured.save(for: b)
+        let s = Session()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 660),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: RightPanel(session: s))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        s.open(urls: [a])
+        try await waitUntil("bare decode") { s.decoded != nil && s.serviceReady }
+        XCTAssertNil(s.serviceSessionIDForExport)
+        s.showInspector(.preDev)
+        try await waitUntil("auto measurement on opening the card", timeout: 8) {
+            s.latitude.frame == a && s.latitude.reply != nil
+        }
+        s.toggleInspector(.preDev)
+        s.open(urls: [a, b])
+        XCTAssertNil(s.selection)
+        s.click(b)
+        try await waitUntil("second decode") { s.decoded?.sourceURL == b }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(s.serviceSessionIDForExport, "hidden rail must not develop photos")
+        s.showInspector(.preDev)
+        s.click(a)
+        try await waitUntil("restored photo measured") { s.latitude.frame == a && s.latitude.reply != nil }
+        XCTAssertEqual(s.frameStates[b], .unprocessed)
+        s.click(b)
+        try await waitUntil("measurement follows selection") { s.latitude.frame == b && s.latitude.reply != nil }
+        XCTAssertEqual(s.frameStates[b], .processed)
+    }
+
+    func testFirstFilmSelectionOffersLatitudeOnceTheReadoutIsReady() async throws {
+        let url = try copied("tests/Test_image/_smoke_1mp.tif")
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
+        let session = Session()
+        session.open(urls: [url])
+        try await waitUntil("the frame to decode") { session.decoded != nil }
+        XCTAssertFalse(CanvasArea.showsLatitude(for: session))
+
+        // Picking the already highlighted default still applies it to a fresh photo.
+        session.selectFilmStock(session.params.filmStock)
+        try await waitUntil("the measured exposure overlay") { session.latitude.overlay == .automatic }
+        XCTAssertNotNil(session.latitude.reply)
+        XCTAssertTrue(CanvasArea.showsLatitude(for: session))
+        session.latitude.keepOverlayOpen()
+        session.latitude.collapseIdleOverlay()
+        XCTAssertEqual(session.latitude.overlay, .expanded)
+        XCTAssertTrue(session.latitude.collapseOverlay())
+        XCTAssertEqual(session.latitude.overlay, .collapsed)
+
+        let previous = session.renderer.live
+        session.selectFilmStock("kodak_gold_200")
+        try await waitForPrint(session, after: previous) { session.params.filmStock == "kodak_gold_200" }
+        let refreshed = await session.measureLatitude()
+        XCTAssertNotNil(refreshed)
+        XCTAssertEqual(session.latitude.overlay, .collapsed)
+        XCTAssertTrue(CanvasArea.showsLatitude(for: session))
+    }
+
+    func testExposureSliderCoalescesAndCancelsWithoutChangingThePrint() async throws {
+        let url = try copied("tests/Test_image/_smoke_1mp.tif")
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        captured.params.glareActive = false
+        captured.params.grainActive = false
+        try captured.save(for: url)
+        let session = try await developedSession(url)
+        let committed = session.renderer.base
+        let initial = session.filmExposure
+        XCTAssertTrue(session.beginLatitudeExposureDrag())
+        session.editFilmExposure(initial + 1.25)
+        XCTAssertEqual(session.canvasStage, .exposure)
+        try await waitUntil("positive exposure draft") { session.previewedExposure == initial + 1.25 }
+        XCTAssertTrue(session.renderer.base === committed)
+        XCTAssertEqual(session.filmExposure, initial)
+        session.editFilmExposure(initial - 2)
+        session.endLatitudeExposureDrag(commit: false)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(session.renderer.exposureDraftTexture)
+        XCTAssertTrue(session.renderer.base === committed)
+        XCTAssertEqual(session.filmExposure, initial)
+        XCTAssertTrue(session.beginLatitudeExposureDrag())
+        session.editFilmExposure(initial + 0.5)
+        session.endLatitudeExposureDrag(commit: true)
+        XCTAssertEqual(session.canvasStage, .exposure)
+        try await waitUntil("quick release") {
+            session.latitude.pendingExposure == nil && session.renderer.base !== committed
+        }
+        XCTAssertNotEqual(session.canvasStage, .exposure)
+        XCTAssertEqual(session.filmExposure, initial + 0.5)
+        XCTAssertNil(session.renderer.exposureDraftTexture)
+        session.undo()
+        XCTAssertEqual(session.filmExposure, initial)
+    }
+
+    func testLatitudeExposurePreviewKeepsTheFilmEdgeOnAHighContrastRAW() async throws {
+        let url = try copied("tests/Test_image/A7m3/DSC03710.ARW")
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        // Gate variation must not change with the temporary file name.
+        captured.params.filmEdge.seeded = true
+        captured.params.filmEdge.frameSeed = 12
+        captured.params.filmEdge.cameraSeed = 12
+        try captured.save(for: url)
+        let session = try await developedSession(url)
+        let live = session.renderer.live
+        edit(session) { $0.filmEdge.active = true }
+        try await waitForPrint(session, after: live) { session.engineFraming != nil }
+        try await waitUntil("the finished print and latitude") {
+            session.renderer.showsFullRender && session.latitude.reply != nil && !session.working
+        }
+        let renderer = session.renderer
+        let mask = try XCTUnwrap(renderer.exposurePreviewMask)
+        var coverage = [UInt8](repeating: 0, count: mask.width * mask.height)
+        mask.getBytes(&coverage, bytesPerRow: mask.width,
+                      from: MTLRegionMake2D(0, 0, mask.width, mask.height), mipmapLevel: 0)
+        // Inspect the gate independently of the preview mask: testing only
+        // fully covered texels misses an unadjusted strip inside the photo.
+        let gates = try await session.client.overscanGates()
+        let gate = try XCTUnwrap(gates.first)
+        func coverageAt(_ x: Double, _ y: Double) -> Int {
+            let col = Int(x * Double(mask.width)).clamped(to: 0...(mask.width - 1))
+            let row = Int(y * Double(mask.height)).clamped(to: 0...(mask.height - 1))
+            return Int(coverage[row * mask.width + col])
+        }
+        let dx = 3.0 / Double(mask.width), dy = 3.0 / Double(mask.height)
+        for sign in [1.0, -1.0] {
+            var sides = [[Int]](repeating: [], count: 4)
+            for i in 1...9 {
+                let x = gate.minX + gate.width * Double(i) / 10
+                let y = gate.minY + gate.height * Double(i) / 10
+                sides[0].append(coverageAt(x, gate.minY + sign * dy))
+                sides[1].append(coverageAt(x, gate.maxY - sign * dy))
+                sides[2].append(coverageAt(gate.minX + sign * dx, y))
+                sides[3].append(coverageAt(gate.maxX - sign * dx, y))
+            }
+            for side in sides {
+                let median = side.sorted()[4]
+                if sign > 0 { XCTAssertGreaterThanOrEqual(median, 240, "unadjusted inner rim: \(side)") }
+                else { XCTAssertLessThanOrEqual(median, 15, "rebate affected: \(side)") }
+            }
+        }
+        let width = 680, height = 500
+        let size = CGSize(width: width, height: height)
+        renderer.viewport.resize(viewport: size)
+        renderer.viewport.fit()
+        let frame = renderer.viewport.imageFrame
+        func draw() throws -> [UInt16] {
+            let texture = try XCTUnwrap(renderer.renderOffscreen(size: size, backingScale: 1))
+            var pixels = [UInt16](repeating: 0, count: width * height * 4)
+            texture.getBytes(&pixels, bytesPerRow: width * 8,
+                             from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            return pixels
+        }
+        // Compare the film rebate at the same pixel resolution and grain scale.
+        renderer.exposureDraftTexture = try await session.client.exposurePreview(
+            sessionID: XCTUnwrap(session.serviceSessionIDForExport), ev: session.filmExposure).texture
+        let before = try draw()
+        renderer.exposureDraftTexture = nil
+        let previous = renderer.base
+        let count = session.rendersLanded
+        let start = session.filmExposure
+        XCTAssertTrue(session.beginLatitudeExposureDrag())
+        session.previewLatitudeExposure(start + 0.7)
+        session.previewLatitudeExposure(start - 1)
+        try await waitUntil("true draft exposure", timeout: 12) {
+            session.previewedExposure == start - 1
+        }
+        XCTAssertTrue(renderer.base === previous)
+        XCTAssertEqual(session.rendersLanded, count)
+        XCTAssertEqual(session.filmExposure, start)
+        let wire: [String: ParamValue] = try await session.client.call(.getParams)
+        XCTAssertEqual(wire["exposure_compensation_ev"]?.doubleValue, start)
+        let preview = try draw()
+        var outside: [Int] = []
+        var changedPicture = 0
+        var inside: [Int] = []
+        for y in 0..<height {
+            for x in 0..<width {
+                let u = (Double(x) + 0.5 - frame.minX) / frame.width
+                let v = (Double(y) + 0.5 - frame.minY) / frame.height
+                let mx = Int(u * Double(mask.width)), my = Int(v * Double(mask.height))
+                guard mx >= 1, mx + 1 < mask.width, my >= 1, my + 1 < mask.height else { continue }
+                let samples = (-1...1).flatMap { iy in (-1...1).map { ix in coverage[(my + iy) * mask.width + mx + ix] } }
+                let offset = (y * width + x) * 4
+                let channels = offset..<(offset + 3)
+                if samples.allSatisfy({ $0 == 0 }) {
+                    outside.append(offset)
+                } else if samples.allSatisfy({ $0 == 255 }) {
+                    inside.append(offset)
+                    if channels.contains(where: { before[$0] != preview[$0] }) { changedPicture += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(outside.count, 500)
+        XCTAssertGreaterThan(changedPicture, 500)
+        let draft = try XCTUnwrap(renderer.exposureDraftTexture)
+        let released = ProcessInfo.processInfo.systemUptime
+        session.endLatitudeExposureDrag(commit: true)
+        XCTAssertTrue(renderer.exposureDraftTexture === draft)
+        XCTAssertTrue(renderer.base === previous)
+        XCTAssertEqual(session.filmExposure, start - 1)
+        try await waitUntil("the true film exposure") {
+            session.latitude.pendingExposure == nil && renderer.base !== previous && !session.working
+        }
+        let landedMs = (ProcessInfo.processInfo.systemUptime - released) * 1000
+        XCTAssertNil(renderer.exposureDraftTexture)
+        XCTAssertEqual(renderer.exposurePreviewGain, 1)
+        XCTAssertEqual(session.rendersLanded, count + 1)
+        XCTAssertTrue(renderer.showsFullRender)
+        XCTAssertNil(session.canvasStage)
+        let exact = try draw()
+        guard !inside.isEmpty else {
+            XCTFail("The film gate did not cover any picture samples")
+            return
+        }
+        func luma(_ pixels: [UInt16], _ i: Int) -> Double {
+            (0.288 * Double(pixels[i]) + 0.712 * Double(pixels[i + 1])) / 65535
+        }
+        // The real preview also rerenders the grain. Compare border brightness
+        // against the actual final print instead of assuming identical noise.
+        let border = outside.map { abs(luma(preview, $0) - luma(exact, $0)) }.sorted()
+        let borderMean = border.reduce(0, +) / Double(max(1, border.count))
+        XCTAssertLessThan(borderMean, 0.02, "Film rebate changed at release")
+        let changes = inside.map { abs(luma(preview, $0) - luma(exact, $0)) }.sorted()
+        let mean = changes.reduce(0, +) / Double(changes.count)
+        let p95 = changes[Int(Double(changes.count - 1) * 0.95)]
+        XCTAssertLessThan(mean, 0.02, "Draft should follow the developed print")
+        XCTAssertLessThan(p95, 0.05, "Large brightness jumps at release")
+        print(String(format: "LATITUDE_PREVIEW_RAW: -1 EV, handoff %.0f ms, mean luma slip %.3f, p95 %.3f, border mean %.4f",
+                     landedMs, mean, p95, borderMean))
     }
 
     /// A film canvas reprints. The engine lays the film out when it develops,

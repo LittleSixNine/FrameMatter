@@ -487,7 +487,7 @@ struct EffectStrengths: Codable, Equatable, Sendable {
 
 struct FilmParams: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case filmStock, printStock, exposureCompensationEV, autoExposureMethod, autoExposure
+        case filmStock, printStock, exposureCompensationEV, autoExposureMethod, autoExposure, simulateCapture
         case filmFormatMM, filmFrame, filmSide, sideLengthMM, grainActive, halationActive
         case printBrightnessStops, yFilterShift, mFilterShift, glareActive, scanFilm
         case extendedDynamicRange, preflashExposure, contrastMask, sceneLatitude, effects, printEffects
@@ -512,14 +512,17 @@ struct FilmParams: Codable, Equatable, Sendable {
     /// `adaptive`, `balanced`, `center`, `protect_highlights`, `protect_shadows`.
     ///
     /// The low-level default preserves balanced for existing callers and legacy recipes.
-    /// Only the explicit newPhoto factory adopts the product's adaptive default.
+    /// New frames retain adaptive as their first simulated meter, dormant until enabled.
     var autoExposureMethod: String? = "balanced"
     static var newPhoto: FilmParams {
         var value = FilmParams.default
+        value.simulateCapture = false
         value.autoExposureMethod = "adaptive"
         return value
     }
-    var needsFaceEvidence: Bool { autoExposure && autoExposureMethod == "adaptive" }
+    // Sidecars without this field predate direct exposure and retain their old behaviour.
+    var simulateCapture = true
+    var needsFaceEvidence: Bool { simulateCapture && autoExposure && autoExposureMethod == "adaptive" }
 
     /// The engine's `camera.auto_exposure`, and the whole of what the AE
     /// Method pill's `Custom` means: with it false the meter contributes
@@ -741,6 +744,7 @@ struct FilmParams: Codable, Equatable, Sendable {
         printStock = try c.decode(String.self, forKey: .printStock)
         exposureCompensationEV = try c.decode(Double.self, forKey: .exposureCompensationEV)
         autoExposureMethod = try c.decodeIfPresent(String.self, forKey: .autoExposureMethod)
+        simulateCapture = try c.decodeIfPresent(Bool.self, forKey: .simulateCapture) ?? true
         autoExposure = try c.decode(Bool.self, forKey: .autoExposure)
         filmFormatMM = try c.decode(Double.self, forKey: .filmFormatMM)
         filmFrame = try c.decode(String.self, forKey: .filmFrame)
@@ -780,6 +784,21 @@ struct FilmParams: Codable, Equatable, Sendable {
 
     /// Wire representation of every field. Order is stable for tests.
     var wire: [(name: String, value: ParamValue, layer: ParamLayer)] {
+        // Project the saved controls onto the existing engine contract. Keep the
+        // originals intact so toggling back restores them, including both holes.
+        if !simulateCapture {
+            var direct = self
+            direct.autoExposure = false
+            direct.exposureCompensationEV = 0
+            direct.sceneLatitude = SceneLatitudeSettings()
+            direct.sceneLatitudeOther = SceneLatitudeSettings()
+            direct.sceneCurve = CurveSet()
+            return direct.renderFields
+        }
+        return renderFields
+    }
+
+    private var renderFields: [(name: String, value: ParamValue, layer: ParamLayer)] {
         var fields: [(name: String, value: ParamValue, layer: ParamLayer)] = [
             ("film_stock", .string(filmStock), .shoot),
             ("print_stock", .string(printStock), .print),

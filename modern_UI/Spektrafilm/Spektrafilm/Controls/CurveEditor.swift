@@ -13,6 +13,7 @@ import AppKit
 import SwiftUI
 
 struct CurveEditor: View {
+    @GestureState private var adjusting = false
     @Bindable var session: Session
     var scene: Bool = false
     @State private var channel: CurveChannel = .rgb
@@ -105,6 +106,7 @@ struct CurveEditor: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($adjusting) { _, active, _ in active = true }
                     .onChanged { g in
                         let u = unit(g.location, size)
                         if dragging == nil {
@@ -128,6 +130,7 @@ struct CurveEditor: View {
                     }
                     .onEnded { _ in dragging = nil }
             )
+            .preference(key: AdjustmentDragKey.self, value: adjusting)
             .simultaneousGesture(TapGesture(count: 2).onEnded { setCurve(.identity) })
             .onContinuousHover { phase in
                 switch phase {

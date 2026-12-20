@@ -18,8 +18,80 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Windows Filmstrip.tsx uses a 16-unit coordinate system in a 14-point box.
+private enum StripGlyph: Shape {
+    case importPhoto, filter, sort(FilmstripSort)
+
+    @MainActor var caption: String? {
+        switch self {
+        case .sort(.fileName), .sort(.fileNameDescending): L("File Name", zh: "文件名")
+        default: nil
+        }
+    }
+
+    var icon: some View {
+        stroke(style: StrokeStyle(lineWidth: 1.45 * 14 / 16, lineCap: .round, lineJoin: .round))
+            .frame(width: 14, height: 14)
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        func line(_ x: CGFloat, _ y: CGFloat, _ endX: CGFloat, _ endY: CGFloat) {
+            p.move(to: CGPoint(x: x, y: y))
+            p.addLine(to: CGPoint(x: endX, y: endY))
+        }
+        switch self {
+        case .importPhoto:
+            line(8, 1.5, 8, 9.5)
+            line(5, 6.5, 8, 9.5)
+            p.addLine(to: CGPoint(x: 11, y: 6.5))
+            line(2, 9, 2, 12)
+            p.addQuadCurve(to: CGPoint(x: 3.5, y: 13.5), control: CGPoint(x: 2, y: 13.5))
+            p.addLine(to: CGPoint(x: 12.5, y: 13.5))
+            p.addQuadCurve(to: CGPoint(x: 14, y: 12), control: CGPoint(x: 14, y: 13.5))
+            p.addLine(to: CGPoint(x: 14, y: 9))
+        case .filter:
+            line(1.5, 4, 14.5, 4)
+            line(4, 8, 12, 8)
+            line(6.5, 12, 9.5, 12)
+        case .sort(.manual):
+            for y: CGFloat in [4, 8, 12] { line(2, y, 14, y) }
+        case .sort(let order):
+            let ascending = order == .fileName
+            line(2, 4, ascending ? 5 : 9, 4)
+            line(2, 8, 7, 8)
+            line(2, 12, ascending ? 9 : 5, 12)
+            let tip: CGFloat = ascending ? 3 : 13
+            let shoulder: CGFloat = ascending ? 5.5 : 10.5
+            line(12, 16 - tip, 12, tip)
+            line(9.5, shoulder, 12, tip)
+            p.addLine(to: CGPoint(x: 14.5, y: shoulder))
+        }
+        return p.applying(CGAffineTransform(a: rect.width / 16, b: 0, c: 0, d: rect.height / 16,
+                                            tx: rect.minX, ty: rect.minY))
+    }
+}
+
 struct Filmstrip: View {
     @Bindable var session: Session
+    @AppStorage("ui2.skipQueueRemovalConfirmation") private var skipRemovalConfirmation = false
+
+    private func removePhotos(_ urls: [URL]) {
+        guard !session.batchExporting else { return }
+        if !skipRemovalConfirmation {
+            let alert = NSAlert()
+            alert.messageText = L("Remove \(urls.count) from the queue?", zh: "从队列移除 \(urls.count) 张照片？")
+            alert.informativeText = L("Original files and saved edits will be kept.",
+                                      zh: "只从当前队列移除，硬盘上的原片和已保存的编辑都会保留。")
+            alert.addButton(withTitle: L("Remove", zh: "移除"))
+            alert.addButton(withTitle: L("Cancel", zh: "取消")).keyEquivalent = "\u{1b}"
+            alert.showsSuppressionButton = true
+            alert.suppressionButton?.title = L("Don’t show again", zh: "不再显示")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            skipRemovalConfirmation = alert.suppressionButton?.state == .on
+        }
+        session.removeFromQueue(urls)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,11 +108,9 @@ struct Filmstrip: View {
         let collapse = session.filmstripCollapsed ? L("Show Thumbnails", zh: "展开缩略图")
                                                   : L("Hide Thumbnails", zh: "收起缩略图")
         return HStack(spacing: 7) {
-            Button { session.openPanel() } label: {
+            Button { session.importPanel() } label: {
                 controlLabel(importing) {
-                    PhotoTransferIcon(importing: true)
-                        .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                        .frame(width: 18, height: 18)
+                    StripGlyph.importPhoto.icon
                 }
             }
             .buttonStyle(.plain)
@@ -49,10 +119,10 @@ struct Filmstrip: View {
             .help(L(.helpOpen) + " (⌘O)")
             .disabled(session.batchExporting)
 
-            optionsMenu(filter, symbol: "line.3.horizontal.decrease", options: FilmstripFilter.allCases,
+            optionsMenu(filter, glyph: .filter, options: FilmstripFilter.allCases,
                         selection: $session.filmstripFilter, title: filterTitle)
                 .accessibilityIdentifier("filmstrip.filter")
-            optionsMenu(sort, symbol: "arrow.up.arrow.down", options: FilmstripSort.allCases,
+            optionsMenu(sort, glyph: .sort(session.filmstripSort), options: FilmstripSort.allCases,
                         selection: $session.filmstripSort, title: sortTitle)
                 .accessibilityIdentifier("filmstrip.sort")
             Text(L("\(session.picked.count) selected · \(session.frames.count) total",
@@ -78,7 +148,7 @@ struct Filmstrip: View {
         .frame(height: Theme.Metric.filmstripControlsHeight)
     }
 
-    private func optionsMenu<Option: Hashable>(_ label: String, symbol: String, options: [Option],
+    private func optionsMenu<Option: Hashable>(_ label: String, glyph: StripGlyph, options: [Option],
                                                 selection: Binding<Option>, title: @escaping (Option) -> String) -> some View {
         Menu {
             ForEach(options, id: \.self) { option in
@@ -91,8 +161,8 @@ struct Filmstrip: View {
                 }
             }
         } label: {
-            controlLabel(title(selection.wrappedValue), menu: true) {
-                Image(systemName: symbol).font(.system(size: 12))
+            controlLabel(glyph.caption ?? title(selection.wrappedValue), menu: true) {
+                glyph.icon
             }
         }
         .menuStyle(.button)
@@ -172,6 +242,14 @@ struct Filmstrip: View {
                                                   command: NSEvent.modifierFlags.contains(.command))
                                 }
                                 .contextMenu {
+                                    let targets = session.removalTargets(for: frame.id)
+                                    Button(targets.count > 1
+                                           ? L("Remove \(targets.count) selected photos from queue", zh: "从队列移除选中的 \(targets.count) 张照片")
+                                           : L("Remove from queue", zh: "从队列移除")) {
+                                        removePhotos(targets)
+                                    }
+                                    .disabled(session.batchExporting)
+                                    Divider()
                                     Button(L(.helpRevealInFinder)) { NSWorkspace.shared.activateFileViewerSelecting([frame.id]) }
                                     if HalfFramePair.isPair(frame.id) {
                                         Button(L("Delete Pair", zh: "删除半格拼接")) { session.deletePair(frame.id) }

@@ -49,7 +49,7 @@ are missing.
 
 ## 1. Editor layout
 
-The full-width toolbar and filmstrip surround the canvas and its right inspector.
+The toolbar spans the window. The filmstrip sits below the canvas beside the full-height inspector.
 The six tabs stay visible when the panel is collapsed. Click any tab to open
 it, click the active tab or press ⌘B to collapse it, and drag its inner edge
 to resize. Each tab retains its own scroll position and section disclosures.
@@ -66,8 +66,8 @@ Hold Original in the lower right to preview the decode. Release to return to the
 Windows/EditorWindow      toolbar, canvas, right inspector and filmstrip
 Windows/TopBar            import, export, select, process and status, plus the canvas zoom and split controls
 Panels/RightPanel         six tool tabs, collapsible sections and resizable inspector
-  Sections/Camera         "Input / Camera": Metering (auto_exposure) · Film Exposure ·
-                          Temperature · Tint · Vignetting (client) · Lens Correction (decode)
+  Sections/Camera         Input & Latitude · Metering · Film Exposure · Relative white balance
+                          RAW temperature · Tint · Lens Correction (decode)
   Sections/Film           film list grouped Positive/Negative · Film Format / Side /
                           Side Length (→ film_format_mm)
                           Grain · Halation (shoot layer) · Glare (print layer)
@@ -90,15 +90,15 @@ Model/Session             all state              Service/RenderScheduler   coale
   `service/schema.py` and knows each field's layer. A shoot-layer change
   re-runs the film side (`preview_render layer=shoot`, ~0.6 s at the live
   tier); a print-layer change reprints from the cached negative (~200 ms).
-- **Layer 2** (right panel, plus Vignetting) is `Model/Adjustments.swift`,
+- **Layer 2** (Post-Dev, including Vignetting under Exposure) is `Model/Adjustments.swift`,
   applied in the `layer2` compute kernel in `Shaders.metal` in under a
   millisecond. Nothing in it reaches the service. The bypass switch (dotted
   circle in the right header, `⇧⌘B`) shows the pure simulation.
 
-Three things on the left are *not* engine parameters and say so in their
-comments: **Vignetting** (the engine has none; it is the vignette stage of
-Layer 2, placed where a photographer looks for it), the **Temperature / Tint
-pair**, which is a decode setting (§4), and **Lens Correction**, which is
+Pre-Dev **Temperature / Tint** controls the RAW decode (§4).
+Post-Dev temperature and tint adjust the finished scan. Vignetting also
+acts on the finished scan and is available for single frames.
+Pre-Dev **Lens Correction** uses
 `CIRAWFilter.isLensCorrectionEnabled` — RAW only, and greyed on a RAW whose
 maker wrote no correction, because Core Image is already doing the standard
 EXIF thing and there is nothing to switch.
@@ -118,7 +118,7 @@ Settings toggle, off by default.
 | Enlarger: Cyan / Magenta | Brightness / Yellow / Magenta | a dichroic head has Y and M; the engine has `y_filter_shift`, `m_filter_shift` and no cyan. Brightness (print exposure, in stops, brighter positive) is the enlarger's main control and was missing. |
 | Curve tabs 亮度/红色/… | RGB · Luma · Red · Green · Blue | the rest of the UI is English |
 | checkboxes: hollow squares | hollow when off, accent-filled when on | a state, not a decoration |
-| Camera: five rows, no preset pill | the white-balance presets and the neutral picker moved into the section's "•••" | the drawing's Camera is five rows and neither of those is one of them; the menu is where they still are, not gone |
+| Input & Latitude | RAW presets under •••, Auto and picker on the rail | Metering, film exposure and latitude share one section. |
 | no Enlarger section | kept, collapsed, last | the only access to `print_exposure` and the two filter axes, and the PRD does not ask for it to go |
 
 ---
@@ -195,7 +195,7 @@ top-left origin. `RendererTests.testOffscreenRenderOrientation` and
 | Space (hold) | show the decode — labelled `original · decode` on the canvas |
 | ← → , `⌘[` `⌘]` | previous / next frame (the canvas claims first responder on window entry) |
 | `V` `H` `C` | select / hand / crop tool |
-| `⌘C` `⌘V` | copy / paste settings (film, print, Layer 2 — offsets only) |
+| `⌘A` | select all visible photos for sync or export |
 | `⌘Z` | undo |
 | `⌘\` | fold both side panels |
 | `⇧⌘B` | bypass Layer 2 |
@@ -206,12 +206,22 @@ top-left origin. `RendererTests.testOffscreenRenderOrientation` and
 
 ### 3.1 Versioned RAW input and adaptive defaults (2.0 branch)
 
-New photographs use **Adaptive** metering and **Neutral Shadows** RAW input.
+New photographs use **Direct exposure** and **Neutral Shadows** RAW input.
+With Simulate Capture off, eight input sliders are available immediately.
+Manual input includes ±5 EV, contrast, brightness, highlights, shadows and
+saturation. Reset returns all eight controls to zero. Capture mode keeps
+the manual values dormant until direct mode returns.
+Sync can include both sets of color corrections.
+The Simulate Capture switch at the top of Pre-Dev restores metering
+(Adaptive by default), compensation, scene placement and the scene curve.
+Direct mode uses decoded exposure and leaves film, paper and grading active.
+Sync includes this mode by default. Older files without the
+field keep simulation enabled.
 Existing sidecars retain their saved meter and missing RAW input versions decode
-as **Legacy**. Input / Camera exposes both choices independently; changing the
+as **Legacy**. Input & Latitude exposes both choices independently; changing the
 meter does not change the RAW interpretation. Neutral Shadows changes only
 `CIRAWFilter.shadowBias = 0`; it does not add exposure or change baseline/WB.
-Reset Film Settings selects Adaptive and preserves RAW input. To reproduce a
+Reset Film Settings selects direct exposure and preserves RAW input. To reproduce a
 previous photograph, retain its saved meter and Legacy interpretation.
 
 Vision revision 3 sees the actual display decode corresponding to the linear
@@ -229,28 +239,43 @@ before pair placement. Moving/scaling the frame reuses its EV; source WB, RAW
 interpretation and source geometry invalidate it. The legacy meters retain their
 previous composed-hole path. Canonical linear/display CI recipes reuse source
 filters, but their first render can still trigger demosaicing.
-The independent **RAW Interpretation** clipboard group starts unchecked; copying
-Exposure alone copies the meter while retaining the target's decode version.
-Agent clients use `params.autoExposureMethod = "adaptive"` and the separate
+The **RAW Input** sync option starts unchecked. Syncing metering alone retains the target’s decode version.
+Agent clients enable `params.simulateCapture` to use `params.autoExposureMethod = "adaptive"` and the separate
 `decode.rawInterpretation = "shadowNeutralV1" | "legacy"` field. Other meter
 methods and legacy cache identities retain their previous behavior.
 
-## 4. White balance at decode (the redesign)
+### Post-print detail and point color
 
-The drawing's two rows ("Color Temp. / As Shot ☐") became one block:
+Exposure includes Clarity for midtone contrast and Texture for finer detail.
+In HSL, choose Pick and click the image. The sampled swatch selects a ninth
+set of sliders. Adjust the three half-widths to narrow the selection. Show
+Range displays more strongly affected pixels in white on the canvas. Escape
+clears the preview. A second pick replaces the sample and keeps its sliders.
+Picking and range preview are available on single frames.
 
-```
-White Bal.   [ As Shot ⌃⌄ ]  ✎
-Color Temp.  ──────●──────  6210 K     blue → amber track
-Color Tint   ──────●──────  +17        green → magenta track
-```
+Output sharpening belongs to the export recipe and defaults to zero. It
+applies after sizing and is skipped for decorated frames (film edge, date
+or paper border). A digital intermediate bypasses the print grade.
 
-Presets (As Shot · Daylight · Cloudy · Shade · Tungsten · Fluorescent) set the
-sliders; dragging a slider flips the pill to Custom; the eyedropper arms a
-neutral pick on the canvas (`CIRAWFilter.neutralLocation`). The zero tick on
-each track is the camera's as-shot value. A change re-decodes and reopens
-(≈350 ms debounce, then the film side), because white balance is a lens filter,
-not a print control. Flat files dim the block with a one-line reason.
+## 4. Input & Latitude
+
+With Simulate Capture on, the panel combines the current film/paper measurement, metering, film exposure
+and input correction. The visible card automatically starts the first
+print and measurement for the selected frame after browsing pauses.
+The separate canvas overlay retains its exposure drag and collapse behaviour.
+
+RAW only: the Temperature and Tint rows use the camera readouts as their reset
+points. The section menu holds the RAW presets. Relative warmth and tint also
+work on rendered images. They apply linear Display P3 channel gains to the
+engine input and the display decode. Auto takes the median log ratios among
+midtones with moderate chroma. The eyedropper samples a small neighbourhood
+in the linear decode. The result is a pair of editable values, saved and
+copied as measured. Neither control re-estimates on export. Automatic and
+point sampling require a single frame. Hide the film edge for point sampling.
+
+Post-Dev has independent global, shadow and highlight adjustments. Exposure
+also controls the canvas clipping overlay and vignette. The amount slider
+in Color Balance scales all wheels together without changing their settings.
 
 ---
 
@@ -441,7 +466,7 @@ Two habits that made the last rework cheap and are worth keeping:
   exports need `grain_seed` in the shoot layer — a service change.
 - Crop is a one-shot drag; no handles, aspect lock or thirds overlay.
 - Masks (dodge and burn) are not built; the sidecar has no field for them yet.
-- The filmstrip is single-select, with no keyboard navigation or drag-reorder.
+- Drops and Import append to the filmstrip. File → Open replaces the queue.
   Intentional, recorded so it is not reported as a bug.
 - Sidecars are written next to the source files (`<name>.spektra.json`).
   Opening a folder litters it with them. Fine for a personal tool; worth a
@@ -539,12 +564,29 @@ pitch. These are typography controls, not universal camera calibrations.
 
 ### Preset library
 
-The Presets tab is a full-height library with one header, inset search and independent favorite/category filters, a compact current-preset row and a two-column candidate grid filling the remaining height. The candidate grid is the page's only scroll area. It uses the editor's existing dark palette. Thumbnails are rendered from the current photograph, including film borders and date imprints. Visible cards render first, followed by one row of preloading. A bounded in-memory cache survives panel switches; names, categories and favorites do not invalidate render results. Effect changes keep the previous image visible until its replacement is ready. Switching photographs never reuses the previous photograph as a placeholder.
+The Presets tab is a full-height library with one header, inset search and independent favorite/category filters, a compact current-preset row and a two-column candidate grid filling the remaining height. The candidate grid is the page's only scroll area. It uses the editor's existing dark palette. Thumbnails render the current photograph with the saved adjustments only. Borders and date imprints require their own checkboxes. Visible cards render first, followed by one row of preloading. A bounded in-memory cache survives panel switches; names, categories and favorites do not invalidate render results. A previous image can be reused while rendering only within the same saved scope. Switching photographs never reuses the previous photograph as a placeholder.
 Search and category/favorite filters select the library entries. The plus button saves
 an edit with a name, category and explicit parameter groups. Applying a preset replaces
 only its saved scope. Exposure, white balance and a double-exposure source photograph
 are optional. The active preset can be updated in place or saved as a new entry.
 Multi-selection enables applying the preset to the selected photographs through the
-existing sidecar write path, reporting any write failures. Copy/paste/sync settings
-controls were removed from the editor and menus. Previously saved presets retain their
-original parameter scope when read.
+existing sidecar write path, reporting any write failures.
+New presets directly expose the scope checklist with film format, film, paper, printing,
+grain and the grade selected. The second exposure source requires explicit selection.
+The four tabs follow the inspector order. Both input modes are listed, while
+crop stays with the destination. Cards with multiple controls start collapsed.
+The film format card includes optical effects and remains part of Film Style.
+RAW perspective, RAW interpretation and lens correction skip non-RAW targets.
+Paper borders and date back settings are selectable. Automatic dates resolve
+from each target photograph. Legacy presets retain their original
+groups and effect flags until the user changes their scope.
+
+
+### Selection sync
+
+Command-click to add or remove photos. Click a selected thumbnail to change
+the source while retaining the batch. The editing inspector footer shows the
+source and the number of other selected photos. Save New Preset opens a separate draft with the same scope. The scope popover uses the
+same checklist as presets and saves its own selection. The first sync excludes
+RAW interpretation, lens correction, perspective and the second exposure file.
+The source and target crops remain untouched. Click × to keep just the source.

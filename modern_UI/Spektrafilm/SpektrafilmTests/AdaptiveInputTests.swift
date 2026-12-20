@@ -3,7 +3,75 @@ import XCTest
 
 @MainActor
 final class AdaptiveInputTests: XCTestCase {
+    func testManualInputRampAndExtendedRange() throws {
+        let greys = (0...256).map { Float(0.18 * exp2(Double($0-128)/16)) }
+        var rgba = greys.flatMap { [$0,$0,$0,Float(1)] }
+        rgba += [0.54,0.21,0.08,1]
+        let n = greys.count + 1
+        let size = CGSize(width: n, height: 1)
+        let image = CIImage(bitmapData: rgba.withUnsafeBytes { Data($0) }, bytesPerRow: n*16,
+                            size: size, format: .RGBAf, colorSpace: ImageDecoder.linearP3)
+        let frame = DecodedImage(linear: image, display: image, pixelSize: size, isRAW: false,
+                                 sourceURL: URL(fileURLWithPath: "/unused"), asShotTemperature: nil, asShotTint: nil)
+        func sample(_ input: ManualInput) throws -> [Float] {
+            let result = try frame.adjustingInput(input)
+            var data = [Float](repeating: 0, count: n*4)
+            ImageDecoder.context.render(result.linear, toBitmap: &data, rowBytes: n*16, bounds: image.extent,
+                                        format: .RGBAf, colorSpace: ImageDecoder.linearP3)
+            return data
+        }
+        XCTAssertTrue(try frame.adjustingInput(ManualInput()).linear === image)
+        let base = try sample(ManualInput())
+        XCTAssertEqual(try sample(ManualInput(exposure: 5))[512], base[512]*32, accuracy: 0.01)
+        XCTAssertEqual(try sample(ManualInput(exposure: -5))[512], base[512]/32, accuracy: 0.0001)
+        for sign in [-1.0, 1.0] {
+            let p = try sample(ManualInput(contrast: sign*50, brightness: -sign*50,
+                                           highlights: sign*100, shadows: -sign*100))
+            for i in 1...256 {
+                XCTAssertTrue(p[4*i].isFinite)
+                XCTAssertGreaterThanOrEqual(p[4*i], p[4*i-4])
+                XCTAssertEqual(p[4*i], p[4*i+2], accuracy: 0.001)
+            }
+            XCTAssertGreaterThan(p[1024], 1)
+        }
+        let h = try sample(ManualInput(highlights: -75))
+        XCTAssertEqual(h[256], base[256])
+        XCTAssertLessThan(h[768], base[768])
+        let s = try sample(ManualInput(shadows: 75))
+        XCTAssertGreaterThan(s[256], base[256])
+        XCTAssertEqual(s[768], base[768])
+        XCTAssertGreaterThan(try sample(ManualInput(brightness: 50))[512], base[512])
+        XCTAssertEqual(try sample(ManualInput(contrast: 50))[512], base[512], accuracy: 0.001)
+        let mono = try sample(ManualInput(saturation: -100))
+        XCTAssertEqual(mono[1028], mono[1030], accuracy: 0.0002)
+        let color = try sample(ManualInput(saturation: 100))
+        XCTAssertGreaterThan(color[1028]-color[1030], base[1028]-base[1030])
+    }
+
+    func testOldManualInputsDoNotReactivateDisabledValues() throws {
+        let disabled = Data(#"{"enabled":false,"exposure":2.0}"#.utf8)
+        let enabled = Data(#"{"enabled":true,"exposure":2.0}"#.utf8)
+        XCTAssertTrue(try JSONDecoder().decode(ManualInput.self, from: disabled).isNeutral)
+        XCTAssertEqual(try JSONDecoder().decode(ManualInput.self, from: enabled), ManualInput(exposure: 2))
+        var source = Sidecar.newPhoto
+        source.decode.manualInput = ManualInput(exposure: -4, contrast: 20, brightness: 15,
+            highlights: -80, shadows: 55, balance: BalanceShift(warmth: 30, tint: -5), saturation: 20)
+        let copied = DevelopPreset(name: "Input", source: source, items: PresetItem.full).applied(to: Sidecar())
+        XCTAssertEqual(copied.renderDecode.manualInput, source.decode.manualInput)
+        XCTAssertTrue(copied.adjustments.isNeutral)
+        XCTAssertEqual(try JSONDecoder().decode(Sidecar.self, from: JSONEncoder().encode(source)), source)
+    }
+
+    func testManualInputSchemaAllowsFiveStopsAndTonalControls() throws {
+        let patch: JSONValue = ["decode": ["manualInput": ["exposure": 5, "contrast": -50,
+            "brightness": 50, "highlights": -100, "shadows": 100, "saturation": 100]]]
+        XCTAssertNoThrow(try AgentDocument.validate(patch))
+        XCTAssertThrowsError(try AgentDocument.validate(["decode": ["manualInput": ["exposure": 5.1]]]))
+    }
+
     func testNewPhotoDefaultsAndLegacyMissingFieldsRemainSeparate() throws {
+        XCTAssertEqual(Sidecar.newPhoto.params.fullDelta["auto_exposure"], .bool(false))
+        XCTAssertFalse(Sidecar.newPhoto.params.needsFaceEvidence)
         XCTAssertEqual(Sidecar.newPhoto.params.autoExposureMethod, "adaptive")
         XCTAssertEqual(Sidecar.newPhoto.decode.rawInterpretation, .shadowNeutralV1)
         let old = try JSONDecoder().decode(Sidecar.self, from: Data("{}".utf8))
@@ -16,6 +84,36 @@ final class AdaptiveInputTests: XCTestCase {
         let document = String(decoding: try JSONEncoder().encode(fresh), as: UTF8.self)
         XCTAssertFalse(document.contains("faces"))
         XCTAssertFalse(document.contains(FrameFaceDetector.identity))
+    }
+
+    func testDirectExposureKeepsDormantEditsAndLegacyCapture() throws {
+        var p = FilmParams.newPhoto
+        p.exposureCompensationEV = -2
+        p.sceneCurve.luma.points = [.zero, CGPoint(x: 0.5, y: 0.7), CGPoint(x: 1, y: 1)]
+        p.sceneLatitude.active = true
+        p.sceneLatitudeOther.active = true
+        p.pairSplit = 0.5
+        let off = p.fullDelta
+        XCTAssertEqual(off["auto_exposure"], .bool(false))
+        XCTAssertEqual(off["exposure_compensation_ev"], .double(0))
+        XCTAssertEqual(off["scene_curve"], .string(""))
+        XCTAssertEqual(off["scene_latitude_active"], .bool(false))
+        XCTAssertEqual(off["scene_latitude_b_active"], .bool(false))
+        var captured = p
+        captured.simulateCapture = true
+        XCTAssertTrue(captured.needsFaceEvidence)
+        XCTAssertEqual(captured.fullDelta["scene_latitude_b_active"], .bool(true))
+        XCTAssertEqual(captured.fullDelta["exposure_compensation_ev"], .double(-2))
+        XCTAssertNotEqual(captured.fullDelta["scene_curve"], .string(""))
+        XCTAssertTrue(p.delta(from: captured).layers.contains(.shoot))
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(p)) as? [String: Any])
+        old.removeValue(forKey: "simulateCapture")
+        XCTAssertEqual(try JSONDecoder().decode(FilmParams.self, from: JSONSerialization.data(withJSONObject: old)), captured)
+        var source = Sidecar.newPhoto
+        source.params = p
+        XCTAssertFalse(DevelopPreset(name: "direct", source: source, items: PresetItem.full).applied(to: Sidecar()).params.simulateCapture)
+        XCTAssertTrue(SettingsClip(groups: [.postDev], settings: source, sourceName: "grade")
+            .applied(to: Sidecar()).params.simulateCapture)
     }
 
     func testDecodeCacheKeepsLegacyBytesAndSeparatesNeutral() throws {
@@ -31,7 +129,13 @@ final class AdaptiveInputTests: XCTestCase {
         let b = Session.printCacheKey(url: url, params: .newPhoto, settings: neutral,
                                      tier: .live, previewLongEdge: 2560, engineVersion: "test")
         XCTAssertNotEqual(a, b)
-        XCTAssertTrue(b.configuration.contains(FrameFaceDetector.identity))
+        XCTAssertFalse(b.configuration.contains(FrameFaceDetector.identity))
+        var captured = FilmParams.newPhoto
+        captured.simulateCapture = true
+        let metered = Session.printCacheKey(url: url, params: captured, settings: neutral,
+                                           tier: .live, previewLongEdge: 2560, engineVersion: "test")
+        XCTAssertTrue(metered.configuration.contains(FrameFaceDetector.identity))
+        XCTAssertNotEqual(metered, b)
         XCTAssertFalse(a.configuration.contains(FrameFaceDetector.identity))
     }
 
