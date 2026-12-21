@@ -1,0 +1,64 @@
+#version 450
+// Windows Vulkan adaptation of nodes.metal · spk_grain_chroma
+layout(local_size_x=256) in;
+layout(std430,set=0,binding=0) readonly buffer Slot0 { float grained[]; };
+layout(std430,set=0,binding=1) readonly buffer Slot1 { float reference[]; };
+layout(std430,set=0,binding=2) readonly buffer Slot2 { uint meta[]; };
+layout(std430,set=0,binding=3) readonly buffer Slot3 { float p[]; };
+layout(std430,set=0,binding=4) buffer Slot4 { float dst[]; };
+#define log10(x) (log2(x)*0.301029995664)
+float spow(float v, float p) {
+    float s = v < 0.0f ? -1.0f : (v > 0.0f ? 1.0f : 0.0f);
+    return s * pow(abs(v), p);
+}
+float cctf_decode_mode(float v, uint mode) {
+    switch (mode) {
+        case 0u: return (0.040449936f >= v) ? v / 12.92f : spow((v + 0.055f) / 1.055f, 2.4f);
+        case 1u: return (v < 16.0f * (1.0f / 512.0f)) ? v / 16.0f : pow(v, 1.8f);
+        case 2u: return pow(v, 563.0f / 256.0f);
+        case 3u: {
+            const float alpha = 1.099f, beta = 0.018f;
+            const float bp = alpha * pow(beta, 0.45f) - (alpha - 1.0f);
+            return (bp > v) ? v / 4.5f : spow((v + (alpha - 1.0f)) / alpha, 1.0f / 0.45f);
+        }
+        default: return v;
+    }
+}
+float cctf_encode_mode(float v, uint mode) {
+    switch (mode) {
+        case 0u: return (v <= 0.0031308f) ? 12.92f * v : 1.055f * spow(v, 1.0f / 2.4f) - 0.055f;
+        case 1u: return (v < 1.0f / 512.0f) ? v * 16.0f : pow(v, 1.0f / 1.8f);
+        case 2u: return pow(v, 256.0f / 563.0f);
+        case 3u: {
+            const float alpha = 1.099f, beta = 0.018f;
+            return (beta > v) ? v * 4.5f : alpha * spow(v, 0.45f) - (alpha - 1.0f);
+        }
+        default: return v;
+    }
+}
+void main() {
+    uint i=(gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x);
+    if (i >= meta[0]) return;
+    vec3 grain = vec3(grained[i*3u],grained[i*3u+1u],grained[i*3u+2u]), clean = vec3(reference[i*3u],reference[i*3u+1u],reference[i*3u+2u]);
+    const uint encoding = meta[1];
+    if (encoding == 1u) {
+        for (uint c = 0; c < 3u; ++c) {
+            grain[c] = cctf_decode_mode(grain[c], 0u);
+            clean[c] = cctf_decode_mode(clean[c], 0u);
+        }
+    } else if (encoding == 2u) {
+        grain = max((exp2(3.32192809489f * (grain * p[3] - p[4]) / p[5]) - p[6]) / (1.0f - p[6]), 0.0f);
+        clean = max((exp2(3.32192809489f * (clean * p[3] - p[4]) / p[5]) - p[6]) / (1.0f - p[6]), 0.0f);
+    }
+    const vec3 luma = vec3(p[0], p[1], p[2]);
+    const float clean_y = dot(clean, luma);
+    if (clean_y <= 1e-8f) { for(uint j=0u;j<3u;++j) dst[i*3u+j]=grained[i*3u+j]; return; }
+    vec3 mixed = mix(clean * (dot(grain, luma) / clean_y), grain, 0.30f);
+    if (encoding == 1u) {
+        for (uint c = 0; c < 3u; ++c) mixed[c] = cctf_encode_mode(mixed[c], 0u);
+    } else if (encoding == 2u) {
+        mixed = clamp((p[4] + p[5] * log10(max(mixed, 0.0f) * (1.0f - p[6]) + p[6])) / p[3],
+                      0.0f, 1.0f);
+    }
+    for(uint j=0u;j<3u;++j) dst[i*3u+j]=mixed[j];
+}

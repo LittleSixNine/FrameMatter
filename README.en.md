@@ -49,11 +49,17 @@ Dust and fibers
 
 ## Download and install
 
-Download the DMG from the [releases page](https://github.com/LittleSixNine/FrameMatter/releases), open it, and drag FrameMatter into Applications. The installer requires an Apple silicon Mac running macOS 15 or later.
+### Windows x64
+
+Download [Windows 0.1.1](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1.1) for x64 PCs with Microsoft Edge WebView2 Runtime and a Vulkan-capable GPU and driver. Run the Setup executable or extract the whole ZIP and open `FrameMatter.exe`. Both builds are unsigned. Verify the download against `SHA256SUMS.txt`. See [Windows builds](platform/windows/README.md) and [half-frame transfers](platform/windows/PairTransfer.md).
+
+### macOS
+
+Download the DMG from the [releases page](https://github.com/LittleSixNine/FrameMatter/releases/tag/build-5), open it, and drag FrameMatter into Applications. The installer requires an Apple silicon Mac running macOS 15 or later.
 
 By default, the Mac app checks public GitHub releases once per launch. An orange dot on Settings indicates a new stable Mac build. In Settings → General → Updates, you can read the release notes, download the installer, defer a reminder for 24 hours, or skip that build. Manual checks remain available when automatic checks are off. Checks send no photos, projects or local version number. You choose when to download and install.
 
-Current releases use ad-hoc signing and are not notarized by Apple. macOS may block the first launch; only proceed through the system's Privacy & Security prompts after verifying that you trust the download and its source.
+Current Mac releases use ad-hoc signing and are not notarized by Apple. macOS may block the first launch; only proceed through the system's Privacy & Security prompts after verifying that you trust the download and its source.
 
 ## Build and test
 

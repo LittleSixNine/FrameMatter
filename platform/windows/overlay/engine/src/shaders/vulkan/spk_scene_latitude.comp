@@ -1,0 +1,51 @@
+#version 450
+// Windows Vulkan adaptation of scene_latitude.metal · spk_scene_latitude
+layout(local_size_x=256) in;
+layout(std430,set=0,binding=0) readonly buffer Slot0 { float rgb[]; };
+layout(std430,set=0,binding=1) readonly buffer Slot1 { float p[]; };
+layout(std430,set=0,binding=2) readonly buffer Slot2 { uint n[]; };
+layout(std430,set=0,binding=3) buffer Slot3 { float dst[]; };
+float slm_departure(float D, float H, float m) {
+    if (!(D > 0.0f)) return 0.0f;
+    if (m == 2.0f) {
+        float r = sqrt(H * H + D * D);
+        return -(D * D * D) / (r * (H + r));
+    }
+    if (m == 1.0f) return -(D * D) / (H + D);
+    return D * (H / pow(pow(H, m) + pow(D, m), 1.0f / m) - 1.0f);
+}
+void main() {
+    uint i = (gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x);
+    if (i >= n[0]) return;
+    float r = rgb[3u * i], g = rgb[3u * i + 1u], b = rgb[3u * i + 2u];
+    float cr = max(r, 0.0f), cg = max(g, 0.0f), cb = max(b, 0.0f);
+    float v;
+    uint norm = uint(p[6]);
+    if (norm == 1u) {
+        v = p[7] * cr + p[8] * cg + p[9] * cb;
+    } else if (norm == 2u) {
+        v = max(cr, max(cg, cb));
+    } else {
+        float s2 = cr * cr + cg * cg + cb * cb;
+        v = s2 > 0.0f ? (cr * cr * cr + cg * cg * cg + cb * cb * cb) / s2 : 0.0f;
+    }
+    float k = 1.0f;
+    if (v > 0.0f && (!isnan(v) && !isinf(v))) {
+        float n_ref = p[10];
+        float E = clamp(log2(max(v, n_ref * exp2(-24.0f)) / n_ref), -24.0f, 24.0f);
+        float d = 0.0f;
+        float Kh = p[0], Hh = p[1], Ks = p[2], Hs = p[3];
+        if (p[13] > 0.0f) {
+            uint w = uint(p[11]), h = uint(p[12]);
+            float along = w >= h ? (float(i % w) + 0.5f) / float(w) : (float(i / w) + p[18] + 0.5f) / float(h);
+            if (along >= p[13]) { Kh = p[14]; Hh = p[15]; Ks = p[16]; Hs = p[17]; }
+        }
+        if (Hh > 0.0f && E > Kh) d = slm_departure(E - Kh, Hh, p[4]);
+        else if (Hs > 0.0f && E < Ks) d = -slm_departure(Ks - E, Hs, p[4]);
+        if (d > 0.0f) { float L = p[5]; d = d * L / sqrt(L * L + d * d); }
+        k = clamp(exp2(d), exp2(-30.0f), exp2(30.0f));
+    }
+    dst[3u * i] = r * k;
+    dst[3u * i + 1u] = g * k;
+    dst[3u * i + 2u] = b * k;
+}

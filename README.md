@@ -62,7 +62,13 @@ FrameMatter 是基于 **Hanze Qiu** 的 [SpektraLab](https://github.com/JamesQiu
 
 ## 下载与安装
 
-从[发布页面](https://github.com/LittleSixNine/FrameMatter/releases)下载 DMG，打开后将 FrameMatter 拖入“应用程序”。安装包适用于 Apple silicon Mac，需 macOS 15 或以上。
+### Windows x64
+
+从 [Windows 0.1.1 发布页](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1.1) 下载安装程序，或完整解压便携版 ZIP 后运行 `FrameMatter.exe`。需要 Microsoft Edge WebView2 运行时和支持 Vulkan 的显卡及驱动。两种发行包均未签名，请核对 `SHA256SUMS.txt`。另见 [Windows 构建说明](platform/windows/README.md)和[半格文件互通](platform/windows/PairTransfer.md)。
+
+### macOS
+
+从[发布页面](https://github.com/LittleSixNine/FrameMatter/releases/tag/build-5)下载 DMG，打开后将 FrameMatter 拖入“应用程序”。安装包适用于 Apple silicon Mac，需 macOS 15 或以上。
 
 Mac 版默认在每次启动时检查一次 GitHub 的公开发布列表。设置图标上的橙点表示有新的 Mac 正式版。前往「设置 → 常规 → 软件更新」查看更新说明、下载安装包、推迟提醒 24 小时或跳过这一版。关闭自动检查后仍可手动检查。检查时不会上传照片、项目或本机版本号，下载和安装需自行确认。
 

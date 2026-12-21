@@ -1,0 +1,20 @@
+#version 450
+// Windows Vulkan adaptation of overscan.metal · spk_overscan_add_mask
+layout(local_size_x=256) in;
+layout(std430,set=0,binding=0) readonly buffer Slot0 { float mask[]; };
+layout(std430,set=0,binding=1) readonly buffer Slot1 { float M[]; };
+layout(std430,set=0,binding=2) readonly buffer Slot2 { uint n[]; };
+layout(std430,set=0,binding=3) buffer Slot3 { float canvas[]; };
+void main() {
+    uint i = (gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x);
+    if (i >= n[0]) return;
+    uint mw = uint(M[2]);
+    int x = int(M[0]) + int(i % mw), y = int(M[1]) + int(i / mw);
+    if (x < 0 || y < 0 || x >= int(M[4]) || y >= int(M[5])) return;
+    float c = mask[i];
+    if (c <= 0.0f) return;
+    uint o = 3u * (uint(y) * uint(M[4]) + uint(x));
+    canvas[o] += c * M[6];
+    canvas[o + 1u] += c * M[7];
+    canvas[o + 2u] += c * M[8];
+}

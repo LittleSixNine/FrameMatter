@@ -1,0 +1,38 @@
+#version 450
+// Windows Vulkan adaptation of scene_latitude.metal · spk_scene_curve
+layout(local_size_x=256) in;
+layout(std430,set=0,binding=0) readonly buffer Slot0 { float rgb[]; };
+layout(std430,set=0,binding=1) readonly buffer Slot1 { float p[]; };
+layout(std430,set=0,binding=2) readonly buffer Slot2 { float t[]; };
+layout(std430,set=0,binding=3) readonly buffer Slot3 { uint count[]; };
+layout(std430,set=0,binding=4) buffer Slot4 { float dst[]; };
+float scene_curve_gain(float v, uint row, uint n, float S, float n_ref, float c) {
+    if (!(v > 0.0f) || !(!isnan(v) && !isinf(v))) return 1.0f;
+    float E = log2(v / n_ref) + c;
+    float u = clamp((E + S) / (2.0f * S), 0.0f, 1.0f);
+    float x = u * float(n - 1u);
+    uint i = min(uint(x), n - 2u);
+    float f = x - float(i);
+    uint off = row*n;
+    float y = mix(t[off+i], t[off+i + 1u], f);
+    float d = 2.0f * S * (y - u);
+    return clamp(exp2(d), exp2(-30.0f), exp2(30.0f));
+}
+void main() {
+    uint i = (gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x);
+    if (i >= count[0]) return;
+    uint n = uint(p[0]);
+    float S = p[1], n_ref = p[2], ec = p[6];
+    vec3 c = vec3(rgb[3u * i], rgb[3u * i + 1u], rgb[3u * i + 2u]);
+    float y = p[3] * max(c.r, 0.0f) + p[4] * max(c.g, 0.0f) + p[5] * max(c.b, 0.0f);
+    c *= scene_curve_gain(y, 1u, n, S, n_ref, ec);
+    c = vec3(c.r * scene_curve_gain(c.r, 0u, n, S, n_ref, ec),
+               c.g * scene_curve_gain(c.g, 0u, n, S, n_ref, ec),
+               c.b * scene_curve_gain(c.b, 0u, n, S, n_ref, ec));
+    c = vec3(c.r * scene_curve_gain(c.r, 2u, n, S, n_ref, ec),
+               c.g * scene_curve_gain(c.g, 3u, n, S, n_ref, ec),
+               c.b * scene_curve_gain(c.b, 4u, n, S, n_ref, ec));
+    dst[3u * i] = c.r;
+    dst[3u * i + 1u] = c.g;
+    dst[3u * i + 2u] = c.b;
+}
