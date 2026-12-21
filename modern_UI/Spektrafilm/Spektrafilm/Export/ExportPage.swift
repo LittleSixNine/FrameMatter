@@ -2,31 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Applies only to FrameMatter contributions; upstream notices are retained. See COPYRIGHT.txt.
 
-//  ExportPage.swift — the export page: the recipe on the left, the picture it
-//  will write in the middle, the worklist down the right.
-//
-//  It replaces a 590 pt sheet whose own header argued that the image could be
-//  left out, "because the canvas behind this sheet is already showing the
-//  frame at the grade being exported". RFC-018 §2.5 retires that: the app now
-//  converts once, at the end, per destination, so the canvas is a proof of the
-//  *working* space and nothing more — and the recipes most likely to differ
-//  from it are exactly the ones a person cannot check by looking at the canvas. So the
-//  centre pane is the point of this page, and it is a soft proof
-//  (`Export/SoftProof.swift`) rather than a second copy of the canvas.
-//
-//  **The layout is `reference_layout/Export_Page/export_page.svg`** — read as
-//  a document: the numbers it is drawn with come from its markup rather than
-//  from a render of it, which is why they are halves of its own (its window is
-//  2981.27 units wide and its artboard is at 2×, the same scale the editor's
-//  tokens were measured at — three of them land on the drawing exactly). Its
-//  `notes.md` remains the authority on *behaviour*, and the two are cited
-//  where they disagree.
-//
-//  The style is the rest of the app's: `PanelSection` headers, `Well` grounds,
-//  `PillMenu` pills, `ScrubSlider` and `Theme` tokens. This page's drawing has
-//  tighter rows, a heavier face and its own orange, so it passes those three
-//  through `SectionMetrics`, `SliderMetrics` and its own accent token rather
-//  than restyling the shared controls.
+// Export settings are local to this window until explicitly saved.
 
 import AppKit
 import SwiftUI
@@ -44,19 +20,23 @@ struct ExportPage: View {
     /// Which of the two modes the centre is in (`notes.md`: "There are two
     /// modes").
     @State private var mode: Mode = .viewer
-    /// The settings card folds away to the left, which is what the tab on its
-    /// trailing edge in the drawing is for. Persisted like the editor's own
-    /// collapse flags (`Session.leftCollapsed` and friends), so a card someone
-    /// folded stays folded — and so a capture can reach the folded state
-    /// without a pointer.
     @AppStorage(Session.uiKey + "exportSettingsCollapsed") private var settingsCollapsed = false
-    /// Both cards' widths, and the user's. The page opens at the drawing's own
-    /// and the grips move the edges from there — which is what makes the
-    /// collapse tab non-fixed: it hangs off the canvas, so it follows the edge
-    /// wherever the edge goes (`Controls/PanelResize.swift` says why nothing
-    /// about the tab had to change).
-    @State private var leftWidth = PanelWidthStore(name: "export.left", range: M.leftRange)
-    @State private var rightWidth = PanelWidthStore(name: "export.right", range: M.rightRange)
+    @State private var railWidth = PanelWidthStore(name: "export.left", range: M.leftRange)
+    @State private var stripHidden = false
+    @State private var original: URL?
+    @State private var initial = Set<URL>()
+    @State private var excluded = Set<URL>()
+    @State private var scope = 0
+    @State private var drafts: [UUID: ExportRecipe] = [:]
+    @State private var options = WorkflowPreferences.shared.value.output
+    @State private var saveAs = false
+    @State private var deleting = false
+    @State private var editingPreview = false
+    @State private var compression = false
+    @State private var fit = true
+    @State private var recent = UserDefaults.standard.stringArray(forKey: "export.recentDirectories") ?? []
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dismiss) private var dismiss
     /// How many columns the Grid draws its thumbnails in — the value the bar's
     /// detented slider sets. Persisted like every other view setting, so the
     /// grid someone arranged is the grid they come back to.
@@ -97,20 +77,20 @@ struct ExportPage: View {
 
     private static let sectionMetrics = SectionMetrics(
         headerHeight: M.headerHeight, headerToWell: M.headerToWell,
-        wellToHeader: M.wellToHeader, titleFont: F.sectionTitle)
+        wellToHeader: M.wellToHeader, titleFont: F.sectionTitle, exportStyle: true)
 
     /// Every label in the page's label column, so the column can be measured
     /// off them (`Theme.Metric.Export.labelWidth(fitting:)`). A label added to
     /// a row goes here too; `LayoutTests` checks the column holds them all.
-    @MainActor static var columnLabels: [String] { [L("Folder", zh: "文件夹"), L("Subfolder", zh: "子文件夹"), L("Existing File", zh: "已有文件"), L("Format", zh: "格式"), L("File name", zh: "文件名"),
-                               L("Color Space", zh: "色彩空间"), L("Quality", zh: "质量"), L("Size", zh: "尺寸"), L("Open With", zh: "打开方式"), L("Preview", zh: "预览")] }
+    @MainActor static var columnLabels: [String] { [L("Folder", zh: "文件夹"), L("Subfolder", zh: "子文件夹"), L("Existing File", zh: "已有文件"), L("Format", zh: "文件格式"), L("File name", zh: "文件名"),
+                               L("Color Space", zh: "色彩空间"), L("Quality", zh: "图像质量"), L("Size", zh: "输出尺寸"), L("Open With", zh: "打开方式"), L("Preview", zh: "预览")] }
 
     /// The label column: wide enough for the widest label at the scale in use.
     @MainActor static var labelColumn: CGFloat { M.labelWidth(fitting: columnLabels) }
 
     private static var sliderMetrics: SliderMetrics { SliderMetrics(
-        labelWidth: labelColumn, valueWidth: 40, rowHeight: M.rowHeight,
-        trackHeight: M.trackHeight, labelFont: F.label, valueFont: F.value) }
+        labelWidth: labelColumn, valueWidth: 54, rowHeight: M.rowHeight,
+        trackHeight: M.trackHeight, labelFont: F.label, valueFont: F.value, exportStyle: true) }
 
     enum Mode: String, CaseIterable, Identifiable {
         case grid, viewer
@@ -126,67 +106,79 @@ struct ExportPage: View {
         var warning: Bool
     }
 
-    /// The selected recipe, written straight back through the store so every
-    /// edit is saved. There is no "apply" button on purpose — a recipe is a
-    /// saved preference, and a preference that needs confirming is one people
-    /// lose.
     private var recipe: Binding<ExportRecipe> {
-        Binding(get: { store.selected ?? ExportRecipe() },
-                set: { store.selected = $0 })
+        Binding(get: {
+            guard let saved = store.selected else { return ExportRecipe() }
+            return drafts[saved.id] ?? saved
+        }, set: { drafts[$0.id] = $0 })
     }
 
     var body: some View {
-        // Three flush columns, and the bar floats over the middle one.
-        //
-        // This page kept the **old** shape for two months after the editor
-        // stopped using it: four rounded cards, `M.gap` between them, on a
-        // visible ground. The 2026-09-17 drawing had already retired that
-        // language, and so had this page's own drawing —
-        // `export_page.svg` runs its settings rail and its worklist to the
-        // window's edges at full height and separates everything with 1 pt
-        // hairlines, exactly as the editor's does. A page on cards beside an
-        // editor on rails is two apps.
-        //
-        // The bar moved with it. It used to be a full-width row *above* the
-        // columns, which is why the rails began 31 pt down and the window had
-        // no square corner; it is now the editor's arrangement — a pill on
-        // the ground over the centre column only, with the rails running the
-        // full height either side of it.
         HStack(spacing: 0) {
-                if !settingsCollapsed {
-                    settingsPanel
-                        .frame(width: leftWidth.width)
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                    PanelResizeHandle(side: .trailingEdge, range: M.leftRange,
-                                      width: $leftWidth.width)
-                }
-                // Everything right of the settings card, as one thing — because
-                // the collapse tab hangs off *its* leading edge, and in Grid
-                // mode that edge belongs to a different card than in Viewer.
-                // The tab follows whichever is there, which is what makes it
-                // non-fixed in the sense the user meant.
-                rightOfSettings
-                    // `stroked` only in Grid: there the pill sits on the grid
-                    // card, which is the same colour as the pill. On the
-                    // ground in Viewer the original drawing draws it plain,
-                    // and its tab is deliberately unstroked — a border there
-                    // would be inventing one.
-                    .overlay(alignment: .leading) {
-                        HoverEdgeTab(edge: .leading, collapsed: $settingsCollapsed,
-                                     stroked: mode == .grid)
+            VStack(spacing: 0) {
+                topBar
+                if mode == .grid { gridCard } else {
+                    centre
+                    if worklist.count > 1 && !stripHidden {
+                        Hairline()
+                        stripPanel.frame(height: 186)
                     }
+                }
+            }
+            .overlay(alignment: .trailing) {
+                HoverEdgeTab(edge: .trailing, collapsed: $settingsCollapsed, stroked: mode == .grid)
+            }
+            if !settingsCollapsed {
+                settingsPanel.frame(width: railWidth.width)
+                    .overlay(alignment: .leading) {
+                        PanelResizeHandle(side: .leadingEdge, range: M.leftRange, width: $railWidth.width)
+                    }
+            }
         }
-        // `notes.md`: "write the transition between the modes in both
-        // ways" — both branches of `rightOfSettings` carry one and the
-        // animation is on the row that holds them.
-        .animation(.easeOut(duration: 0.18), value: mode)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .disabled(inspecting)
+        .onDisappear {
+            if inspecting { runTask?.cancel() }
+            if !running, let original, session.picked == initial, session.frames.contains(where: { $0.id == original }),
+               session.selection != original { session.select(original) }
+        }
         .onAppear {
+            original = session.selection
+            initial = session.picked
+            scope = initial.count > 1 ? 1 : 0
             mode = startIn
+            let last = UserDefaults.standard.string(forKey: "export.lastRecipe").flatMap(UUID.init(uuidString:))
+            if let id = WorkflowPreferences.shared.value.output.recipe ?? last,
+               store.recipes.contains(where: { $0.id == id }) { store.selectedID = id }
+        }
+        .onChange(of: session.picked) { _, picks in
+            guard !running, !inspecting else { return }
+            original = session.selection
+            initial = picks
+            scope = picks.count > 1 ? 1 : 0
+            excluded.removeAll()
+        }
+        .onChange(of: session.sidecar) {
+            if !running { revision &+= 1 }
+        }
+        .onChange(of: recipe.wrappedValue.format) { editingPreview = false; filePreview = nil }
+        .onChange(of: session.selection) { _, next in
+            if original == nil, let next { original = next; initial = session.picked }
+            if !running { fit = true }
+        }
+        .overlay {
+            if inspecting {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(L("Checking export…", zh: "正在检查导出条件…"))
+                    Button(L("Cancel", zh: "取消")) { runTask?.cancel(); inspecting = false }
+                }.padding().background(.regularMaterial, in: Capsule())
+            }
         }
         .allowsHitTesting(!running)
         .sheet(isPresented: $progressPresented) {
-            ExportProgressSheet(status: exportStatus, stop: { runTask?.cancel() }, done: { progressPresented = false })
+            ExportProgressSheet(status: exportStatus, stop: { runTask?.cancel() }, done: { progressPresented = false },
+                                failures: pending.failed.count, remaining: pending.unprocessed.count,
+                                retry: { perform(pending.failed) }, resume: { perform(pending.unprocessed) })
         }
         .task(id: proofKey) { await makeProof() }
         .task(id: recipe.wrappedValue.format) { OpenWithCatalog.refresh(for: recipe.wrappedValue.format) }
@@ -196,50 +188,28 @@ struct ExportPage: View {
 
     /// The picked set, in the strip's order, is the page's content.
     private var worklist: [Frame] {
-        session.frames.filter { session.isPicked($0.id) }
+        let ids = original == nil ? session.picked : initial
+        return session.filmstripSort.applied(to: session.frames.filter {
+            if original == nil { return ids.contains($0.id) }
+            return scope == 2 || (scope == 1 ? ids.contains($0.id) : $0.id == original)
+        })
     }
 
-    /// `notes.md`: "Multi-select is allowed, and the export setting is applied
-    /// to all the selected images." The export page's gesture keeps that set
-    /// as its content: a plain click opens one picked frame, while ⌘ toggles
-    /// one without moving the canvas, so the proof on screen does not jump
-    /// away from what the person was looking at while they pick the rest of
-    /// the batch.
-    ///
-    /// There is no ⇧-click, and the user's rule is the one that decides it —
-    /// "single click only selects one item, only cmd + click can be used to
-    /// select multiple one". It used to extend a range from an anchor here and
-    /// it was removed. A range would also be the one selection gesture that
-    /// changes its meaning when the sort order does, but that is a second
-    /// reason, not the reason.
-    ///
-    /// The modifier is read off `NSEvent` rather than declared as two
-    /// gestures: a plain `TapGesture` on macOS matches a ⌘-click too, so
-    /// stacked variants both fire and a ⌘-click becomes a plain one as well.
+    private var batch: [URL] { worklist.map(\.id).filter { !excluded.contains($0) } }
+
     private func tap(_ frame: Frame) {
-        if NSEvent.modifierFlags.contains(.command) {
-            session.togglePick(frame.id)
-        } else {
-            session.open(frame.id)
-        }
+        if session.selection != frame.id { session.select(frame.id) }
     }
 
-    /// The frames this export will write, in the strip's order so the run is
-    /// reproducible — `notes.md`: "the export setting is applied to all the
-    /// selected images".
-    ///
-    /// `session.selectedFrames`, and **not** `session.selection`: the two are
-    /// different questions — what gets exported, and what is on the canvas —
-    /// and `notes.md` is explicit that picking several must not move the
-    /// second one ("the viewed image stays as the one the user is previously
-    /// on"). The set lives on `Session` beside the open frame rather than here
-    /// because the filmstrip and the Browse grid mark the same frames; a batch
-    /// kept on this page is a batch that can disagree with what the person can
-    /// see. It was a local `Set<URL>` until multi-selection landed.
-    ///
-    /// RFC-017 §8 Q2 wants apply-to-all to take "the selection when there is
-    /// one, the folder otherwise". This property is that input.
-    private var batch: [URL] { session.selectedFrames }
+    private func check(_ frame: Frame) -> some View {
+        let off = excluded.contains(frame.id)
+        return Button {
+            if off { excluded.remove(frame.id) } else { excluded.insert(frame.id) }
+        } label: {
+            ExportMark(checked: !off, thumbnail: true)
+                .frame(width: 38, height: 38).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel((off ? L("Include ", zh: "加入导出 ") : L("Exclude ", zh: "取消导出 ")) + frame.name)
+    }
 
     // MARK: - the proof
 
@@ -257,6 +227,7 @@ struct ExportPage: View {
     /// exactly that.
     private struct ProofKey: Hashable {
         var frame: URL?
+        var stamp: Int
         var space: ExportColorSpace
         var takesColour: Bool
         /// The recipe's own output size, because it is a size the *file* will
@@ -273,16 +244,21 @@ struct ExportPage: View {
         /// for the reason above: a resize must not re-key this, and a resize
         /// cannot change whether a pane exists.
         var hasPane: Bool
+        var pixels: Bool
+        var compare: Bool
+        var quality: Double?
     }
 
     private var proofKey: ProofKey {
-        ProofKey(frame: session.selection,
+        ProofKey(frame: session.selection, stamp: revision,
                  space: recipe.wrappedValue.colorSpace,
                  takesColour: recipe.wrappedValue.format.takesColorSpace,
                  paperBorder: session.paperBorder,
                  outputSize: recipe.wrappedValue.outputSize,
                  sharpening: recipe.wrappedValue.sharpening,
-                 hasPane: paneSize.width > 1)
+                 hasPane: paneSize.width > 1 && mode == .viewer && !running,
+                 pixels: !fit, compare: editingPreview,
+                 quality: compression && recipe.wrappedValue.format == .jpeg ? recipe.wrappedValue.quality : nil)
     }
 
     /// **The render is still full size; only what the page holds and draws
@@ -308,9 +284,16 @@ struct ExportPage: View {
         guard !worklist.isEmpty, session.selection != nil else { proof = nil; return }
         // Nothing to show it in. In Grid mode there is no pane at all, and the
         // proof is wanted the moment the Viewer brings one back.
-        guard paneSize.width > 1 else { return }
+        guard proofKey.hasPane else { return }
+        let key = proofKey
+        if filePreview != nil, fit, previewKey == key { proving = false; return }
+        if renderedFrame != key.frame { proof = nil; filePreview = nil; compressed = nil }
+        var cached = previewKey
+        cached?.quality = key.quality
         proving = true
-        defer { proving = false }
+        if key.quality != nil { try? await Task.sleep(for: .milliseconds(180)) }
+        guard !Task.isCancelled else { return }
+        defer { if !Task.isCancelled { proving = false } }
         // The develop, if the frame has not been through one, is `softProof`'s
         // — it is the same request for the page and for the export, so it is
         // asked for on the side both of them share rather than here.
@@ -321,12 +304,26 @@ struct ExportPage: View {
         // render's result is dropped rather than shown — the pane is already
         // showing the previous proof, which is a truer thing to look at than a
         // picture of a recipe the person has moved on from.
-        let made = await session.softProofForDisplay(recipe: recipe.wrappedValue,
-                                                     paneSize: paneSize)
-        guard !Task.isCancelled else { return }
-        // An edit puts the render back: `filePreview` describes one file that
-        // exists, and this key changing means the next one will not be it.
+        let r = editingPreview ? ExportRecipe() : recipe.wrappedValue
+        let made: SoftProof?
+        if cached == key, let proof {
+            made = proof
+        } else if !fit {
+            made = await session.softProof(recipe: r)
+        } else {
+            made = await session.softProofForDisplay(recipe: r, paneSize: paneSize)
+        }
+        guard !Task.isCancelled, key == proofKey else { return }
         filePreview = nil
+        compressed = nil
+        if !editingPreview, let quality = key.quality, let image = made?.displayImage {
+            let result = await Task.detached(priority: .userInitiated) { Self.jpegPreview(image, quality: quality) }.value
+            guard !Task.isCancelled, key == proofKey else { return }
+            compressed = result
+        }
+        guard !Task.isCancelled, key == proofKey else { return }
+        previewKey = key
+        renderedFrame = key.frame
         proof = made
     }
 
@@ -355,54 +352,59 @@ struct ExportPage: View {
     /// is the window's first row and spans it, like the editor's, so the three
     /// window buttons land on its centreline (`Windows/TrafficLights.swift`).
     ///
-    /// The count pill is centred **over the filmstrip card** rather than inset
-    /// from the window's edge — measured, its centre is 0.65 pt from the
-    /// card's — because it labels the strip below it.
     private var topBar: some View {
-        HStack(spacing: 0) {
-            // `M.modeToggleLeading` is **not** used any more, and leaving it
-            // in was a layout bug rather than a cosmetic one. It is 330 pt:
-            // the distance from the *window's* leading edge to the mode
-            // buttons, measured while the bar was a full-width row that had
-            // to clear the window buttons and the settings card. The bar is a
-            // pill over the centre column now, so that spacer became 330 pt
-            // of minimum width demanded from the middle of the layout — which
-            // the settings rail paid for. Widening the rail by 120 moved its
-            // edge by 114, and by 188 moved it 168.5, because the bar would
-            // not compress. `ExportPanelTests` measures exactly that.
-            Spacer().frame(width: Theme.Metric.barPadding)
-            modeButton(.grid)
-            modeButton(.viewer).padding(.leading, M.modeSpacing)
-            // The empty middle is the window's drag surface, exactly as it is
-            // on the editor's bar: the titlebar is hidden.
-            WindowDragHandle().frame(minWidth: 8, maxWidth: .infinity)
-            // One span, two controls: the zoom cluster in Viewer mode, where
-            // the drawing puts it, and the grid-size slider in Grid mode. Both
-            // are exactly `zoomClusterWidth` wide, so switching modes does not
-            // move the count pill beside them.
-            windowCluster
-            Spacer().frame(width: M.zoomToCount)
-            countPill
-            Spacer().frame(width: M.countTrailingInset)
-        }
-        .frame(height: M.topBarHeight)
-        .barCard()
-        // `notes.md`: "Remember to write the transition between the modes in
-        // both ways." Both branches of the cluster carry one and the animation
-        // is on the row that holds them, so neither direction is the one that
-        // happens to animate.
-        .animation(.easeOut(duration: 0.18), value: mode)
+        ViewThatFits(in: .horizontal) {
+            toolbar(compact: false)
+            toolbar(compact: true)
+        }.frame(maxWidth: .infinity).frame(height: M.topBarHeight).background(Color(hex: 0x262627))
     }
 
-    /// The bar's right-hand control. In Viewer it is the zoom cluster the
-    /// drawing draws there; in Grid it is the slider the drawing's own margin
-    /// asks for — "Turns to choose grid size in grid view mode", at x 2279.75
-    /// of the artboard, which halves to 1139.9 pt and lands inside this span.
-    ///
-    /// What it sizes is the **thumbnail**, and the pane still takes the width
-    /// it is given: the count of columns is what the stops stand for, and the
-    /// cells grow into whatever the pane can afford. That is Finder's
-    /// behaviour, and the user asked for Finder's.
+    private func toolbar(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 14) {
+            Button { dismiss() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left").font(.system(size: 13 * InterfaceScaleStore.shared.scale.factor))
+                    if !compact {
+                        let title = L("Edit", zh: "返回编辑")
+                        Text(title).frame(minWidth: Theme.textWidth(title, size: 13, weight: .regular))
+                    }
+                }.fixedSize()
+            }.buttonStyle(.plain).help(L("Edit", zh: "返回编辑"))
+            Divider().frame(height: 20)
+            Menu {
+                Button(L("Current", zh: "当前照片")) { scope = 0 }
+                Button(L("Selected (\(initial.count))", zh: "选中的 \(initial.count) 张")) { scope = 1 }
+                    .disabled(initial.isEmpty)
+                Button(L("All (\(session.frames.count))", zh: "全部 \(session.frames.count) 张")) { scope = 2 }
+                Divider()
+                Button(L("Include all in range", zh: "全选当前范围")) { excluded.removeAll() }
+            } label: {
+                ExportFieldLabel(title: [L("Current", zh: "当前照片"), L("Selection", zh: "选中照片"), L("All", zh: "全部照片")][scope] + "    \(batch.count) / \(worklist.count)", toolbar: true)
+            }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize()
+            .onChange(of: scope) {
+                excluded.removeAll()
+                if let first = worklist.first, !worklist.contains(where: { $0.id == session.selection }) { tap(first) }
+            }
+            WindowDragHandle().frame(minWidth: 2, maxWidth: .infinity)
+            if mode == .viewer && recipe.wrappedValue.format != .di {
+                let label = editingPreview ? L("Output", zh: "查看输出模拟") : L("Edit view", zh: "查看编辑效果")
+                Button { editingPreview.toggle() } label: {
+                    if compact { Image(systemName: "rectangle.lefthalf.inset.filled") }
+                    else { Text(label).frame(minWidth: Theme.textWidth(label, size: 12, weight: .medium)) }
+                }.buttonStyle(ExportButtonStyle()).fixedSize().help(label)
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+            }
+            windowCluster
+            HStack(spacing: 0) { modeButton(.viewer); modeButton(.grid) }
+                .padding(2).background(Color(hex: 0x19191A), in: RoundedRectangle(cornerRadius: 8))
+            if worklist.count > 1 && mode == .viewer && stripHidden {
+                Button { stripHidden = false } label: { Image(systemName: "rectangle.bottomthird.inset.filled") }
+                    .buttonStyle(.plain).help(L("Show strip", zh: "显示照片列表"))
+            }
+        }
+        .font(F.label).padding(.leading, 86).padding(.trailing, 16)
+    }
+
     @ViewBuilder private var windowCluster: some View {
         if mode == .viewer {
             // One `HStack`, not three loose controls: a transition belongs to
@@ -411,11 +413,11 @@ struct ExportPage: View {
             // pill dissolved. One container is one transition, in both
             // directions.
             HStack(spacing: 0) {
-                zoomButton("plus.magnifyingglass", L("Zoom in", zh: "放大"), 1.5)
-                zoomPill.padding(.horizontal, M.zoomClusterGap)
                 zoomButton("minus.magnifyingglass", L("Zoom out", zh: "缩小"), 1 / 1.5)
+                zoomPill.padding(.horizontal, 6)
+                zoomButton("plus.magnifyingglass", L("Zoom in", zh: "放大"), 1.5)
             }
-            .frame(width: M.zoomClusterWidth)
+            .frame(width: 165)
             .transition(.opacity)
         } else {
             DetentSlider(value: $gridColumns, range: M.gridColumns,
@@ -435,16 +437,17 @@ struct ExportPage: View {
             Image(systemName: m.glyph)
                 .font(.system(size: M.modeGlyph, weight: .regular))
                 .rotationEffect(.degrees(m == .viewer ? 90 : 0))
-                .foregroundStyle(on ? Theme.exportAccent : Theme.exportChip)
-                .frame(width: 24, height: M.topBarHeight)
+                .foregroundStyle(on ? Color.white : Color(hex: 0xB4B4B5))
+                .frame(width: 34, height: 28)
+                .background(on ? Color(hex: 0x49494B) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(m.help)
+        .accessibilityLabel(m.help).help(m.help)
     }
 
     private func zoomButton(_ glyph: String, _ help: String, _ factor: CGFloat) -> some View {
-        Button { zoom = (zoom * factor).clamped(to: 0.1...8) } label: {
+        Button { zoom = (actualZoom * factor).clamped(to: 0.01...8); fit = false } label: {
             Image(systemName: glyph)
                 .font(.system(size: M.modeGlyph, weight: .regular))
                 .foregroundStyle(Theme.text.opacity(0.5))
@@ -461,49 +464,21 @@ struct ExportPage: View {
     /// neither this pill nor the count beside it.
     private var zoomPill: some View {
         Menu {
-            Button(L("Fit", zh: "适合")) { zoom = 1 }
+            Button(L("Fit", zh: "适合窗口")) { fit = true }
             Divider()
             ForEach([0.5, 1.0, 2.0, 4.0], id: \.self) { f in
-                Button("\(Int(f * 100)) %") { zoom = CGFloat(f) }
+                Button(f == 1 ? L("Actual pixels 100%", zh: "实际像素 100%") : "\(Int(f * 100)) %") { zoom = CGFloat(f); fit = false }
             }
         } label: {
-            Text("\(Int((zoom * 100).rounded())) %")
-                .font(F.pill)
-                .foregroundStyle(Theme.text)
-                .frame(width: M.pillWidth, height: M.pillHeight)
-                .background(Theme.well, in: Capsule())
-                .contentShape(Capsule())
+            ExportFieldLabel(title: fit ? L("Fit", zh: "适合窗口") : "\(Int((zoom * 100).rounded())) %", toolbar: true)
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
         .disabled(mode != .viewer)
         .opacity(mode == .viewer ? 1 : 0.4)
     }
 
-    private var countPill: some View {
-        Text(batch.count == 1 ? L("1 image", zh: "1 张图像") : "\(batch.count) images")
-            .font(F.label)
-            .foregroundStyle(Theme.text)
-            .frame(width: M.pillWidth + 22, height: M.pillHeight)
-            .background(Theme.well, in: Capsule())
-            .help(batch.count == session.frames.count
-                  ? L("Every image in the session", zh: "本次会话中的全部图像")
-                  : L("\(batch.count) of \(session.frames.count) selected for this export", zh: "已为本次导出选择 \(batch.count) / \(session.frames.count) 张"))
-    }
-
-    // MARK: - the left card
-
     private var settingsPanel: some View {
         VStack(spacing: 0) {
-            // The window buttons' row.
-            //
-            // Required, not decorative. `ExportWindow` hides the titlebar and
-            // *places* the three buttons at `Export.topBarHeight / 2`; while
-            // the page opened with a full-width bar they landed in it. Now
-            // that the rails run to the top of the window, this rail owns
-            // that row, and without it "Export Formula" is drawn underneath
-            // the close button.
-            railHeader
-            Hairline()
             ScrollView {
                 // A hairline **between** sections, never after the last —
                 // the same rule the editor's rail follows, and for the same
@@ -515,204 +490,154 @@ struct ExportPage: View {
                     let sections: [(String, AnyView)] =
                         [("formula", AnyView(formulaSection)),
                          ("location", AnyView(locationSection)),
-                         ("naming", AnyView(namingSection)),
                          ("format", AnyView(formatSection)),
-                         ("summary", AnyView(summarySection))]
+                         ("naming", AnyView(namingSection)),
+                         ("metadata", AnyView(metadataSection)),
+                         ("advanced", AnyView(advancedSection))]
                     ForEach(Array(sections.enumerated()), id: \.element.0) { index, entry in
-                        if index > 0 { Hairline() }
+                        if index > 0 { Hairline().padding(.horizontal, M.wellInset) }
                         entry.1
                     }
                 }
             }
+            .scrollIndicators(.hidden)
             footer
         }
-        .railCard()
+        .toggleStyle(ExportToggleStyle())
+        .background(Color(hex: 0x2B2B2C))
+        .overlay(alignment: .leading) { Color.black.opacity(0.45).frame(width: 1) }
         // The system's own alert with a text field in it — the same rule the
         // section menus follow, applied to the one thing on this page that
         // needs typing.
-        .alert(L("Rename Recipe", zh: "重命名配方"), isPresented: Binding(
-            get: { renameDraft != nil },
-            set: { if !$0 { renameDraft = nil } })) {
-            TextField(L("Name", zh: "名称"), text: Binding(get: { renameDraft ?? "" },
-                                            set: { renameDraft = $0 }))
+        .alert(saveAs ? L("Save as", zh: "另存为新配方") : L("Rename", zh: "重命名配方"), isPresented: Binding(
+            get: { renameDraft != nil }, set: { if !$0 { renameDraft = nil } })) {
+            TextField(L("Name", zh: "名称"), text: Binding(get: { renameDraft ?? "" }, set: { renameDraft = $0 }))
             Button(L("Cancel", zh: "取消"), role: .cancel) { renameDraft = nil }
-            Button(L("Rename", zh: "重命名")) {
-                let trimmed = (renameDraft ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { recipe.wrappedValue.name = trimmed }
+            Button(L("Save", zh: "保存")) {
+                let name = (renameDraft ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, var saved = store.selected else { return }
+                if saveAs {
+                    store.duplicate(recipe.wrappedValue, name: name)
+                } else {
+                    saved.name = name
+                    store.selected = saved
+                    drafts[saved.id]?.name = name
+                }
                 renameDraft = nil
             }
-        } message: {
-            Text(L("The name in the recipe list.", zh: "配方列表中显示的名称。"))
+        }
+        .confirmationDialog(L("Delete recipe?", zh: "删除当前配方？"), isPresented: $deleting) {
+            Button(L("Delete", zh: "删除"), role: .destructive) {
+                if let r = store.selected { drafts.removeValue(forKey: r.id); store.remove(r) }
+            }
         }
     }
 
-    /// The strip at the top of the settings rail that the three window
-    /// buttons are placed over. Empty on purpose — the drawing puts nothing
-    /// else in it — and a drag surface, as the editor's rail header is.
-    private var railHeader: some View {
-        Color.clear
-            .frame(height: M.topBarHeight)
-            .frame(maxWidth: .infinity)
-            .background(WindowDragHandle())
-    }
-
-    /// The recipe list. `notes.md` fixes the "..." as a system menu — "Do not
-    /// rewrite three dot click second layer button, use system-provided one
-    /// only" — which is the `Menu` `SectionHeader` already draws, so nothing
-    /// here opens a popover of its own.
     private var formulaSection: some View {
-        PanelSection(L("Export Formula", zh: "导出配方"), key: "exportFormula", menu: sectionMenu {
-            Button(L("New Recipe", zh: "新建配方")) { store.add() }
-            Button(L("Duplicate", zh: "复制")) { if let s = store.selected { store.duplicate(s) } }
-                .disabled(store.selected == nil)
-            Button(L("Rename…", zh: "重命名…")) { renameDraft = store.selected?.name ?? "" }
-                .disabled(store.selected == nil)
-            Divider()
-            Button(L("Delete", zh: "删除")) { if let s = store.selected { store.remove(s) } }
-                .disabled(store.recipes.count < 2)
-            Divider()
-            Button(L("Reveal Recipes File in Finder", zh: "在访达中显示配方文件")) {
-                NSWorkspace.shared.activateFileViewerSelecting([store.url])
+        let r = recipe.wrappedValue
+        let changed = store.selected != r
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L("Export recipe", zh: "导出配方")).font(F.sectionTitle)
+                if changed { Text(L("Modified", zh: "已修改")).font(F.chip).foregroundStyle(Theme.exportAccent) }
+                Spacer()
+                Menu {
+                    Button(L("New", zh: "新建配方")) { store.add() }
+                    Button(L("Duplicate", zh: "复制")) { store.duplicate(r) }
+                    Button(L("Rename", zh: "重命名")) { saveAs = false; renameDraft = r.name }
+                    Button(L("Delete", zh: "删除"), role: .destructive) { deleting = true }.disabled(store.recipes.count < 2)
+                    Button(L("Show in Finder", zh: "在访达中显示配方文件")) { NSWorkspace.shared.activateFileViewerSelecting([store.url]) }
+                } label: { Image(systemName: "ellipsis").frame(width: 22, height: 24) }
+                    .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize()
+                    .accessibilityLabel(L("Recipe actions", zh: "配方操作"))
             }
-        }, metrics: Self.sectionMetrics) {
-            // The list is inset 1 pt from the well's own edge rather than by
-            // `wellPadding`: the drawing's chosen row is 2 units in from the
-            // well edge, not from its content box.
-            Well(padding: 1, vertical: 6, inset: M.wellInset) {
-                VStack(spacing: 0) {
-                    ScrollView {
-                        VStack(spacing: M.recipeRowSpacing) {
-                            ForEach(store.recipes) { r in recipeRow(r) }
-                        }
-                    }
-                    // As tall as it needs to be, up to the drawing's height.
-                    // Fixed at 144 it drew a 144 pt well around four 19.6 pt
-                    // rows — two thirds of it empty, on a page whose whole
-                    // complaint was that it does not look like the rest of the
-                    // app. Nothing else here holds a list open past its
-                    // contents; the stock lists show a fixed count because
-                    // they have forty rows to scroll, and this has four.
-                    .frame(height: formulaListHeight)
-                    .padding(.top, 9)
-                    HStack(spacing: 14) {
-                        Spacer()
-                        railButton("plus", L("New recipe", zh: "新建配方"), dimmed: false) { store.add() }
-                        railButton("minus", L("Delete this recipe", zh: "删除此配方"), dimmed: store.recipes.count < 2) {
-                            if let s = store.selected { store.remove(s) }
-                        }
-                    }
-                    .padding(.trailing, 16)
+            Menu {
+                ForEach(store.recipes) { item in
+                    Button(item.name) { store.selectedID = item.id }
                 }
-            }
-        }
+                Divider()
+                Section(L("Start from a template", zh: "本次套用输出模板")) {
+                    let labels = ["高清照片", "高质量存档", "无损图片", "数字中间片", "日常分享", "社交媒体"]
+                    ForEach(Array(ExportRecipe.defaults.enumerated()), id: \.offset) { i, item in
+                        Button(chinese ? labels[i] + " · " + item.name : item.name) {
+                            var next = item
+                            next.id = r.id
+                            next.name = r.name
+                            next.folder = r.folder
+                            next.subfolder = r.subfolder
+                            next.existing = r.existing
+                            next.naming = r.naming
+                            recipe.wrappedValue = next
+                        }
+                    }
+                }
+            } label: { ExportFieldLabel(title: r.name) }
+                .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).help(r.name)
+            HStack(spacing: 7) {
+                Button(L("Reset", zh: "恢复配方")) { drafts.removeValue(forKey: r.id) }.disabled(!changed)
+                Button(L("Update", zh: "更新配方")) { store.selected = r }.disabled(!changed || !r.validSubfolder)
+                Button(L("Save as…", zh: "另存为…")) { saveAs = true; renameDraft = r.name + L(" copy", zh: " 副本") }
+                    .disabled(!r.validSubfolder)
+            }.buttonStyle(ExportButtonStyle())
+        }.font(F.label).padding(.horizontal, M.wellInset).padding(.vertical, 17)
     }
 
-    /// The recipe list's height: its rows, bounded by the drawing's own 144 so
-    /// a long list still scrolls rather than pushing Location off the rail.
-    private var formulaListHeight: CGFloat {
-        let rows = CGFloat(max(1, store.recipes.count))
-        let content = rows * M.recipeRowHeight + (rows - 1) * M.recipeRowSpacing
-        return min(content, M.formulaListHeight)
-    }
-
-    private func railButton(_ glyph: String, _ help: String, dimmed: Bool,
-                            _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: glyph)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(dimmed ? Theme.text.opacity(0.4) : Theme.text)
-                .frame(width: 16, height: 14).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(dimmed)
-        .help(help)
-    }
-
-    /// The chosen row is a **band**, as every other list in the app marks one.
-    ///
-    /// It was a 1.3 pt white outline, which is what this page's own drawing
-    /// draws — and which the 2026-09-17 drawing had already retired everywhere
-    /// else, in the user's own words: "selected entries has shallow, instead
-    /// of framed square around it, and the text turns from white to black".
-    /// The film list and the paper list both do that; this one kept the frame,
-    /// so the app marked a selection two different ways depending on which
-    /// page you were on. That is the mismatch with "the actual frontend" at
-    /// its most literal, and the newer drawing is the one that wins.
-    ///
-    /// Plain views with a tap gesture rather than a `Button`, for the reason
-    /// `StockRow` gives: on this release a `.plain` button still draws a
-    /// rounded plate of its own inside the band.
-    private func recipeRow(_ r: ExportRecipe) -> some View {
-        let on = r.id == store.selected?.id
-        return Text(r.name)
-            .font(F.listItem)
-            .foregroundStyle(on ? Theme.onSelection : Theme.Ink.secondary)
-            // A recipe's name is the user's; it wraps rather than truncates.
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 15)
-            .padding(.trailing, 8)
-            .frame(minHeight: M.recipeRowHeight)
-            .background(on ? Theme.selection : Color.clear)
-            .contentShape(Rectangle())
-            .onTapGesture { store.selectedID = r.id }
-            .help(r.name)
-    }
-
-    /// Where the files land, and — the part that was missing — **how many
-    /// places that is**.
-    ///
-    /// The folder is chosen in the row itself rather than in the section's
-    /// "...": a destination reached only through a menu on a header is a
-    /// destination people do not know they can change, and "Beside the
-    /// original" being the sole visible option read as the only one.
-    ///
-    /// The line at the foot used to print one path with its head truncated.
-    /// Under `.besideOriginal` that path is the open frame's folder and the
-    /// batch may be writing into a dozen others — the page stated one of them
-    /// as if it were the answer. It now counts them, and the button beside it
-    /// opens the one it can show.
     private var locationSection: some View {
-        PanelSection(L("Location", zh: "位置"), key: "exportLocation", menu: sectionMenu {
+        PanelSection(L("Save to", zh: "保存位置"), key: "exportLocation", menu: sectionMenu {
             Button(L("Choose Folder…", zh: "选择文件夹…")) { chooseFolder() }
             Button(L("Use the Frame's Own Folder", zh: "使用原图所在文件夹")) { recipe.wrappedValue.folder = .besideOriginal }
             Divider()
             Button(L("Clear Subfolder", zh: "清除子文件夹")) { recipe.wrappedValue.subfolder = "" }
             Button(L("Reveal in Finder", zh: "在访达中显示")) { reveal(destinationFolders.first) }
                 .disabled(destinationFolders.isEmpty)
-        }, metrics: Self.sectionMetrics) {
+        }, metrics: Self.sectionMetrics, foldedNote: options.location == 3 ? L("Ask", zh: "每次询问") : folderLabel(recipe.wrappedValue.folder)) {
             Well(padding: M.wellPadding, vertical: M.wellVertical, inset: M.wellInset, fill: false) {
-                VStack(spacing: M.rowSpacing) {
-                    HStack(spacing: 0) {  // the label column carries the gap
-                        Text(L("Folder", zh: "文件夹")).font(F.label).foregroundStyle(Theme.Ink.secondary)
-                            .fixedSize().frame(minWidth: ExportPage.labelColumn, alignment: .leading)
-                        PillField(title: folderLabel(recipe.wrappedValue.folder), font: F.label,
-                                  help: folderHelp) {
-                            Button(L("Beside the original", zh: "原图旁")) {
-                                recipe.wrappedValue.folder = .besideOriginal
+                VStack(alignment: .leading, spacing: M.rowSpacing) {
+                    if options.location != 3 {
+                        HStack(spacing: 0) {
+                            Text(L("Folder", zh: "文件夹")).font(F.label).foregroundStyle(Theme.Ink.secondary)
+                                .fixedSize().frame(minWidth: ExportPage.labelColumn, alignment: .leading)
+                            PillField(title: folderLabel(recipe.wrappedValue.folder),
+                                      help: folderHelp) {
+                                Button(L("Beside the original", zh: "原图旁")) {
+                                    recipe.wrappedValue.folder = .besideOriginal
+                                }
+                                ForEach(recent, id: \.self) { path in
+                                    Button((path as NSString).abbreviatingWithTildeInPath) {
+                                        recipe.wrappedValue.folder = .fixed(path: path)
+                                        options.location = 2
+                                    }
+                                }
+                                if case .fixed(let p) = recipe.wrappedValue.folder {
+                                    Button((p as NSString).abbreviatingWithTildeInPath) {}
+                                        .disabled(true)
+                                }
+                                Divider()
+                                Button(L("Choose Folder…", zh: "选择文件夹…")) { chooseFolder() }
                             }
-                            if case .fixed(let p) = recipe.wrappedValue.folder {
-                                Button((p as NSString).abbreviatingWithTildeInPath) {}
-                                    .disabled(true)
-                            }
-                            Divider()
-                            Button(L("Choose Folder…", zh: "选择文件夹…")) { chooseFolder() }
+                        }
+                        .frame(height: M.rowHeight)
+                        row(L("Subfolder", zh: "子文件夹")) {
+                            TextField(L("None", zh: "无"), text: recipe.subfolder)
+                                .textFieldStyle(.plain)
+                                .font(F.label).foregroundStyle(Theme.text)
+                                .padding(.horizontal, 8)
+                                .frame(height: M.rowHeight)
+                                .background(Theme.exportField, in: RoundedRectangle(cornerRadius: 7))
+
+                        }
+                        if !recipe.wrappedValue.validSubfolder {
+                            Text(Exporter.outputMessage(Exporter.ExportError.invalidSubfolder))
+                                .font(F.label).foregroundStyle(Theme.exportAccent)
                         }
                     }
-                    .frame(height: M.rowHeight)
-                    row(L("Subfolder", zh: "子文件夹")) {
-                        TextField("none", text: recipe.subfolder)
-                            .textFieldStyle(.plain)
-                            .font(F.label).foregroundStyle(Theme.text)
-                            .padding(.horizontal, 8)
-                            .frame(height: M.rowHeight)
-                            .background(Theme.pill, in: Capsule())
-                            .onSubmit { store.save() }
+                    if !options.askConflict {
+                        exportPicker(L("Existing File", zh: "已有文件"), options: ExistingFilePolicy.allCases,
+                                 title: { [names = existingNames] in names[$0] ?? $0.label }, selection: recipe.existing)
                     }
-                    PillMenu(label: L("Existing File", zh: "已有文件"), options: ExistingFilePolicy.allCases,
-                             title: { [names = existingNames] in names[$0] ?? $0.label }, selection: recipe.existing,
-                             labelWidth: ExportPage.labelColumn, font: F.label)
-                    destinationLine
+                    Toggle(L("Ask for folder when exporting", zh: "导出时询问保存位置"), isOn: Binding(
+                        get: { options.location == 3 }, set: { options.location = $0 ? 3 : 0 }))
+                    Toggle(L("Ask if files exist", zh: "遇到同名文件时询问"), isOn: $options.askConflict)
                 }
             }
         }
@@ -720,16 +645,16 @@ struct ExportPage: View {
 
     /// The resolved destination, and the Finder button for it.
     private var destinationLine: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "folder").foregroundStyle(Theme.dim)
             Text(destinationSummary)
-                .font(F.value).foregroundStyle(Theme.Ink.tertiary)
-                // Every character of it: it wraps as far as it has to.
-                .fixedSize(horizontal: false, vertical: true)
+                .font(F.pill).foregroundStyle(Theme.Ink.secondary)
+                .lineLimit(1).truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help(destinationHelp)
-            Button(L("Reveal", zh: "显示")) { reveal(destinationFolders.first) }
+            Button(L("Reveal", zh: "在访达中显示")) { reveal(destinationFolders.first) }
                 .buttonStyle(.plain)
-                .font(F.value).foregroundStyle(Theme.exportAccent)
+                .font(F.pill).foregroundStyle(Theme.secondaryText).fixedSize()
                 .help(destinationFolders.count > 1
                       ? L("Open the first of these folders. The rest are beside their own frames.", zh: "打开其中第一个文件夹。其余文件夹位于各自原图旁。")
                       : L("Open this folder in the Finder. A folder that does not exist yet opens "
@@ -746,11 +671,8 @@ struct ExportPage: View {
         let r = recipe.wrappedValue
         let sources = batch.isEmpty ? [session.selection].compactMap { $0 } : batch
         guard !sources.isEmpty else { return [URL(fileURLWithPath: writePath)] }
-        var seen: [URL] = []
-        for s in sources where !seen.contains(r.directory(for: s)) {
-            seen.append(r.directory(for: s))
-        }
-        return seen
+        var seen = Set<URL>()
+        return sources.map { r.directory(for: $0) }.filter { seen.insert($0).inserted }
     }
 
     private var destinationSummary: String {
@@ -758,7 +680,7 @@ struct ExportPage: View {
         guard let first = folders.first else { return writePath }
         let path = (first.path as NSString).abbreviatingWithTildeInPath
         guard folders.count > 1 else { return path }
-        return "\(folders.count) folders — one beside each original, starting \(path)"
+        return L("\(folders.count) folders", zh: "分别保存到 \(folders.count) 个文件夹")
     }
 
     private var destinationHelp: String {
@@ -797,18 +719,12 @@ struct ExportPage: View {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: u.path)
     }
 
-    /// `notes.md`: "Four Naming options … (at least one must be selected),
-    /// selection is marked with Orange highlight `#f08724`, and the actual
-    /// order can be altered by user dragging". All four are always drawn, in
-    /// the rule's own order; the ones switched on take the accent and the rest
-    /// the grey plate the drawing gives every chip, and dragging one onto
-    /// another reorders the row.
     private var namingSection: some View {
-        PanelSection(L("Naming", zh: "命名"), key: "exportNaming", menu: sectionMenu {
+        PanelSection(L("File naming", zh: "文件命名"), key: "exportFileNaming", initiallyExpanded: false, menu: sectionMenu {
             Button(L("Original Name Only", zh: "仅原文件名")) {
                 var n = recipe.wrappedValue.naming
-                for t in n.chips where n.isOn(t) && t != .originalName { n.toggle(t) }
                 if !n.isOn(.originalName) { n.toggle(.originalName) }
+                for t in n.chips where n.isOn(t) && t != .originalName { n.toggle(t) }
                 recipe.wrappedValue.naming = n
             }
             Button(L("Select All", zh: "全选")) {
@@ -822,10 +738,25 @@ struct ExportPage: View {
                 n.resetOrder()
                 recipe.wrappedValue.naming = n
             }
-        }, metrics: Self.sectionMetrics) {
+        }, metrics: Self.sectionMetrics, foldedNote: recipe.wrappedValue.naming.chosen.map(tokenName).joined(separator: " + ")) {
             Well(padding: M.wellPadding, vertical: M.wellVertical, inset: M.wellInset, fill: false) {
                 VStack(alignment: .leading, spacing: M.rowSpacing) {
-                    row(L("Format", zh: "格式")) { tokenRow }
+                    Text(L("Click to include, drag to reorder", zh: "点按选用，拖动排序")).foregroundStyle(Theme.dim)
+                    tokenRow
+                    if recipe.wrappedValue.naming.isOn(.custom) {
+                        TextField(L("Custom text", zh: "自定义文字"), text: recipe.naming.text)
+                    }
+                    if recipe.wrappedValue.naming.isOn(.number) {
+                        HStack {
+                            Text(L("Start", zh: "起始序号"))
+                            TextField("1", value: recipe.naming.start, format: .number.grouping(.never))
+                                .onChange(of: recipe.wrappedValue.naming.start) { _, n in recipe.naming.start.wrappedValue = n.clamped(to: 0...999999) }
+                            Stepper(L("\(recipe.wrappedValue.naming.digits) digits", zh: "\(recipe.wrappedValue.naming.digits) 位"), value: recipe.naming.digits, in: 1...8)
+                        }
+                    }
+                    if recipe.wrappedValue.naming.isOn(.capture) && session.shootingData.captureDay == nil {
+                        Text(L("No capture date, omitted", zh: "当前照片没有拍摄日期，将省略该项"))
+                    }
                     resolvedNameRow
                 }
             }
@@ -858,11 +789,7 @@ struct ExportPage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(session.selection == nil
-              ? L("An example — no frame is open, so this is the model frame from the recipe file.", zh: "示例——当前没有打开图像，因此显示的是配方文件中的示例图像。")
-              : L("The name this recipe gives the open frame. Every other frame in the batch "
-                + "differs only where the original name is.",
-                  zh: "此配方为当前图像生成的文件名。本批其他图像只有原文件名部分不同。"))
+        .help(L("Example for the previewed photo. Conflicts are resolved at export.", zh: "当前预览照片的文件名示例，同名冲突以导出时为准。"))
     }
 
     private var tokenRow: some View {
@@ -878,6 +805,7 @@ struct ExportPage: View {
         let last = recipe.wrappedValue.naming.tokens.count == 1
         return Text(tokenName(t))
             .font(F.chip)
+            .frame(minWidth: Theme.textWidth(tokenName(t), size: 12, weight: .medium))
             .foregroundStyle(on ? Theme.card : Theme.text)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
@@ -913,13 +841,13 @@ struct ExportPage: View {
     /// as the particular fix: a "..." that only repeats the panel under it
     /// teaches people to open it looking for something that is not there.
     private var formatSection: some View {
-        PanelSection(L("Format and Size", zh: "格式与尺寸"), key: "exportFormat", metrics: Self.sectionMetrics) {
+        PanelSection(L("Format and Size", zh: "格式与尺寸"), key: "exportFormat", metrics: Self.sectionMetrics, foldedNote: formatName(recipe.wrappedValue.format) + " · " + sizeModeLabel) {
             Well(padding: M.wellPadding, vertical: M.wellVertical, inset: M.wellInset, fill: false) {
                 VStack(spacing: M.rowSpacing) {
                     HStack(spacing: 0) {  // the label column carries the gap
-                        Text(L("Format", zh: "格式")).font(F.label).foregroundStyle(Theme.Ink.secondary)
+                        Text(L("Format", zh: "文件格式")).font(F.label).foregroundStyle(Theme.Ink.secondary)
                             .fixedSize().frame(minWidth: ExportPage.labelColumn, alignment: .leading)
-                        PillField(title: formatName(recipe.wrappedValue.format), font: F.label) {
+                        PillField(title: formatName(recipe.wrappedValue.format)) {
                             ForEach(ExportFormat.allCases) { f in
                                 Button(formatName(f)) { recipe.wrappedValue.format = f }
                             }
@@ -938,39 +866,31 @@ struct ExportPage: View {
                         // card truncates the long ones. The tooltip carries
                         // the whole of it, so a truncated name costs a hover
                         // rather than the information.
-                        PillMenu(label: L("Color Space", zh: "色彩空间"), options: ColorSpaceCatalog.all.map(\.space),
+                        exportPicker(L("Color Space", zh: "色彩空间"), options: ColorSpaceCatalog.all.map(\.space),
                                  title: { [unknown = L("Unknown profile", zh: "未知描述文件")] in ColorSpaceCatalog.name(for: $0) ?? unknown },
-                                 selection: recipe.colorSpace,
-                                 labelWidth: ExportPage.labelColumn, font: F.label)
+                                 selection: recipe.colorSpace)
                             .help(ColorSpaceCatalog.name(for: recipe.wrappedValue.colorSpace)
                                   ?? L("This profile is not on this machine", zh: "本机没有此描述文件"))
                     }
                     if recipe.wrappedValue.format.takesQuality {
-                        ScrubSlider(label: L("Quality", zh: "质量"), sublabel: nil,
+                        ScrubSlider(label: L("Quality", zh: "图像质量"), sublabel: nil,
                                     value: recipe.quality, range: 0.3...1, snap: 0.01,
                                     format: { String(format: "%.0f", $0 * 100) },
                                     metrics: Self.sliderMetrics,
-                                    onCommit: { store.save() })
+                                    onCommit: {})
                     }
                     if recipe.wrappedValue.format == .tiff {
-                        PillMenu(label: L("Compression", zh: "压缩"), options: TIFFCompression.allCases,
-                                 title: { $0.label }, selection: recipe.tiffCompression,
-                                 labelWidth: ExportPage.labelColumn, font: F.label)
+                        exportPicker(L("Compression", zh: "压缩"), options: TIFFCompression.allCases,
+                                 title: { $0.label }, selection: recipe.tiffCompression)
                             .help(L("Uncompressed skips compression; files may be larger.",
                                     zh: "无压缩可减少编码等待，文件可能更大。"))
                     }
                     if recipe.wrappedValue.format.carriesPreviewPage { previewRow }
                     sizeRows
-                    if recipe.wrappedValue.format != .di {
-                        ScrubSlider(label: L("Sharpening", zh: "输出锐化"), sublabel: nil,
-                                    value: recipe.sharpening, range: 0...100, snap: 1,
-                                    format: { String(format: "%.0f", $0) },
-                                    metrics: Self.sliderMetrics, onCommit: { store.save() })
-                            .disabled(!session.canSharpenOutput)
-                            .help(L("After resizing. Skipped on frames with film edges, dates or paper borders.",
-                                    zh: "缩放后锐化。带片边、日期或相纸边框的照片会跳过。"))
+                    if recipe.wrappedValue.format == .jpeg {
+                        Toggle(L("Preview JPEG compression", zh: "预览 JPEG 压缩效果"), isOn: $compression)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    openWithRow
                 }
             }
         }
@@ -1001,7 +921,6 @@ struct ExportPage: View {
         let format = recipe.wrappedValue.format
         return PillField(title: L("\(format.bitDepth) bit", zh: "\(format.bitDepth) 位"),
                          dimmed: !format.depthIsChoosable,
-                         font: F.label,
                          help: format.depthIsChoosable
                          ? L("Bit depth. 16-bit switches to TIFF, 8-bit to PNG.", zh: "位深。16 位切换为 TIFF，8 位切换为 PNG。")
                          : L("\(format.shortLabel) has one depth — it is part of the format.", zh: "\(formatName(format)) 只有一种位深——它是格式的一部分。")) {
@@ -1024,7 +943,7 @@ struct ExportPage: View {
     /// it and not worth a sentence in front of someone who has not.
     private var previewRow: some View {
         row(L("Preview", zh: "预览")) {
-            CheckBox(isOn: recipe.embedsPreview)
+            Toggle(L("Embed preview", zh: "嵌入预览图"), isOn: recipe.embedsPreview)
                 .help(L("Writes a preview image into the TIFF, about a tenth larger. "
                       + "Off unless a recipe asks for it.",
                       zh: "在 TIFF 中写入一张预览图，文件约增大十分之一。除非配方要求，否则关闭。"))
@@ -1049,9 +968,9 @@ struct ExportPage: View {
     private var sizeRows: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 0) {  // the label column carries the gap
-                Text(L("Size", zh: "尺寸")).font(F.label).foregroundStyle(Theme.Ink.secondary)
+                Text(L("Size", zh: "输出尺寸")).font(F.label).foregroundStyle(Theme.Ink.secondary)
                     .fixedSize().frame(minWidth: ExportPage.labelColumn, alignment: .leading)
-                PillField(title: sizeModeLabel, font: F.label,
+                PillField(title: sizeModeLabel,
                           help: L("Original keeps each frame's own pixels. "
                           + "Long edge resamples every frame so its longer side is the "
                           + "number you set, whichever way round the frame is.",
@@ -1065,7 +984,7 @@ struct ExportPage: View {
             }
             .frame(height: M.rowHeight)
             Text(resultingSizeLine)
-                .font(F.value).foregroundStyle(Theme.Ink.tertiary)
+                .font(F.pill).foregroundStyle(Color(hex: 0xB4B4B5))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, ExportPage.labelColumn)
@@ -1082,7 +1001,7 @@ struct ExportPage: View {
     }
 
     private var sizeModeLabel: String {
-        recipe.wrappedValue.outputSize.isOriginal ? L("Original", zh: "原始") : L("Long Edge", zh: "长边")
+        recipe.wrappedValue.outputSize.isOriginal ? L("Original", zh: "原始尺寸") : L("Long Edge", zh: "长边")
     }
 
     /// The largest number the field takes. For one frame that is the frame's
@@ -1107,8 +1026,8 @@ struct ExportPage: View {
             .multilineTextAlignment(.center)
             .font(F.label).foregroundStyle(Theme.text)
             .frame(width: 62, height: M.rowHeight)
-            .background(Theme.pill, in: Capsule())
-            .onSubmit { store.save() }
+            .background(Theme.exportField, in: RoundedRectangle(cornerRadius: 7))
+
             .help(L("Pixels on the longer side, \(OutputSize.bounds.lowerBound)–"
                   + "\(longEdgeCeiling). Frames are never enlarged.",
                   zh: "较长一边的像素数，\(OutputSize.bounds.lowerBound)–\(longEdgeCeiling)。图像永远不会被放大。"))
@@ -1122,14 +1041,11 @@ struct ExportPage: View {
     /// long edge it still has one answer per aspect ratio. Naming which frame
     /// it is is the difference between a read-out and a claim.
     private var resultingSizeLine: String {
-        let source = nameContext.pixelSize
+        let source = session.printPixelSize
         let out = recipe.wrappedValue.outputSize.pixels(for: source) ?? source
         let px = "\(Int(out.width)) × \(Int(out.height)) px"
-        guard batch.count > 1 else { return px }
-        let others = batch.count - 1
-        return recipe.wrappedValue.outputSize.isOriginal
-            ? "\(px) for this frame · \(others) more at their own sizes"
-            : "\(px) for this frame · \(others) more, each keeping its own shape, none enlarged"
+        guard batch.count > 1 || session.selection.map(excluded.contains) == true else { return px }
+        return L("Preview · \(px)", zh: "当前预览 · \(px)")
     }
 
     private var resultingSizeHelp: String {
@@ -1154,7 +1070,7 @@ struct ExportPage: View {
         HStack(spacing: 0) {  // the label column carries the gap
             Text(L("Open With", zh: "打开方式")).font(F.label).foregroundStyle(Theme.Ink.secondary)
                 .fixedSize().frame(minWidth: ExportPage.labelColumn, alignment: .leading)
-            PillField(title: recipe.wrappedValue.openWith?.name ?? L("None", zh: "无"), font: F.label,
+            PillField(title: recipe.wrappedValue.openWith?.name ?? L("None", zh: "无"),
                       help: L("Hand the finished files to this application when the export ends.", zh: "导出结束后，用此应用打开生成的文件。")) {
                 openWithItems
             }
@@ -1170,71 +1086,76 @@ struct ExportPage: View {
         }
     }
 
-    private var summarySection: some View {
-        // **Open by default.** It was shut, which put the one view that
-        // states the whole recipe in one place behind a click, and left the
-        // rail's bottom third empty to do it. Everything else on this page
-        // is a control; this is the read-back, and a read-back nobody opens
-        // is a read-back that is not checked.
-        PanelSection(L("Summary", zh: "摘要"), key: "exportSummary", menu: sectionMenu {
-            Button(L("Copy Summary", zh: "拷贝摘要")) {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(summaryLines.joined(separator: "\n"), forType: .string)
-            }
-        }, metrics: Self.sectionMetrics) {
-            Well(padding: M.wellPadding, vertical: M.wellVertical, inset: M.wellInset, fill: false) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(summaryLines.enumerated()), id: \.offset) { _, line in
-                        Text(line).font(F.value).foregroundStyle(Theme.secondaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
+    private var privacy: String {
+        options.gps ? L("Keep GPS", zh: "保留 GPS") : L("Remove GPS", zh: "移除 GPS")
+    }
+
+    private var metadataSection: some View {
+        PanelSection(L("Metadata & privacy", zh: "元数据与隐私"), key: "exportPrivacy", initiallyExpanded: false,
+                     metrics: Self.sectionMetrics, foldedNote: (options.exif ? L("Keep camera EXIF", zh: "保留相机 EXIF") : L("Remove camera EXIF", zh: "移除相机 EXIF")) + " · " + privacy) {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(L("Camera EXIF", zh: "相机 EXIF"), isOn: $options.exif)
+                Toggle(L("Capture time", zh: "拍摄时间"), isOn: $options.date)
+                Toggle(L("GPS location", zh: "GPS 位置"), isOn: $options.gps)
+                Toggle(L("Copyright", zh: "版权信息"), isOn: $options.rights)
+                Text(L("This window only. Text may still mention places.", zh: "仅本窗口生效。文字描述中仍可能包含地点。"))
+                    .foregroundStyle(Theme.dim)
+            }.padding(.horizontal, M.wellInset).padding(.vertical, 6).font(F.label).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    // MARK: - the footer
+    private var advancedSection: some View {
+        PanelSection(L("Advanced", zh: "高级设置"), key: "exportAdvanced", initiallyExpanded: false,
+                     metrics: Self.sectionMetrics, foldedNote: recipe.wrappedValue.format == .di ? nil : recipe.wrappedValue.sharpening == 0 ? L("Sharpening off", zh: "输出锐化关闭") : L("Sharpening", zh: "输出锐化") + " \(Int(recipe.wrappedValue.sharpening))") {
+            VStack(alignment: .leading, spacing: 12) {
+                if recipe.wrappedValue.format != .di {
+                    ScrubSlider(label: L("Sharpening", zh: "输出锐化"), sublabel: nil,
+                                value: recipe.sharpening, range: 0...100, snap: 1,
+                                format: { String(format: "%.0f", $0) },
+                                metrics: Self.sliderMetrics, onCommit: {})
+                        .disabled(!session.canSharpenOutput)
+                        .help(L("After resizing. Skipped on frames with film edges, dates or paper borders.",
+                                zh: "缩放后锐化。带片边、日期或相纸边框的照片会跳过。"))
+                }
+                if !session.canSharpenOutput && recipe.wrappedValue.format != .di {
+                    Text(L("Sharpening skips dates and borders.", zh: "带片边、日期或相纸边框的照片会跳过锐化。")).foregroundStyle(Theme.dim)
+                }
+                openWithRow
+                Toggle(L("Reveal in Finder", zh: "完成后在访达中显示"), isOn: $options.reveal)
+                Toggle(L("Stop on error", zh: "遇到错误时停止"), isOn: $options.stop)
+            }.padding(.horizontal, M.wellInset).padding(.vertical, 6).font(F.label)
+        }
+    }
 
-    /// The export affordance, in the card's lower third — which the drawing
-    /// leaves empty, because it draws no way to start an export anywhere in
-    /// it. The user's decision put the button here, with the progress and the
-    /// result beside it: a page that cannot export is not a page, so this is
-    /// part of the page rather than an addition to it.
     private var footer: some View {
-        VStack(spacing: 6) {
+        let r = recipe.wrappedValue
+        let count = batch.count
+        let canRun = !running && count > 0 && (options.location == 3 || r.validSubfolder)
+        let space = r.format.takesColorSpace ? (ColorSpaceCatalog.name(for: r.colorSpace) ?? "Display P3") : "DI"
+        let quality = r.format == .jpeg ? L(" Q", zh: " 质量 ") + String(format: "%.0f", r.quality * 100) : ""
+        let size = r.outputSize.edge.map { "\($0) px" } ?? sizeModeLabel
+        return VStack(alignment: .leading, spacing: 8) {
             if let problem = store.problem { message(problem, warning: true) }
-            if let note { message(note.text, warning: note.warning) }
-            HStack(spacing: 8) {
-                if running, let p = session.exportProgress {
-                    ProgressView(value: p).controlSize(.small).frame(width: 70)
+            if let note, note.warning { Text(note.text).lineLimit(2).help(note.text) }
+            ViewThatFits(in: .horizontal) {
+                Text([formatName(r.format) + quality, space, size, privacy].joined(separator: " · ")).fixedSize()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(formatName(r.format) + quality + " · " + space).lineLimit(1).truncationMode(.middle)
+                    Text(size + " · " + privacy)
                 }
-                Text(running ? L("Exporting…", zh: "正在导出…") : exportButtonTitle)
-                    .font(Theme.Font.caption).foregroundStyle(Theme.dim)
-                Spacer()
-                if running {
-                    // Cancels between frames: the frame being written is
-                    // finished (or dropped whole), never cut off mid-file.
-                    Button(L("Stop", zh: "停止")) { runTask?.cancel() }
-                        .keyboardShortcut(.cancelAction)
-                }
-                Button(running ? L("Exporting…", zh: "正在导出…") : L("Export", zh: "导出")) { run() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(running || batch.isEmpty || store.selected == nil)
-            }
-        }
-        .padding(.horizontal, M.wellPadding + 4)
-        .padding(.vertical, 8)
-        .overlay(alignment: .top) { Rectangle().fill(Theme.well).frame(height: 1) }
-    }
-
-    private var exportButtonTitle: String {
-        switch batch.count {
-        case 0: L("No images selected", zh: "未选择图像")
-        case 1: L("1 image", zh: "1 张图像")
-        default: L("\(batch.count) images", zh: "\(batch.count) 张图像")
-        }
+            }.font(F.chip)
+            if options.location == 3 {
+                Text(L("Choose folder at export", zh: "导出时选择文件夹"))
+            } else { destinationLine }
+            Button { run() } label: {
+                HStack {
+                    ExportGlyph().stroke(style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                        .frame(width: 18, height: 18)
+                    Text(count == 0 ? L("No selection", zh: "未选择照片") : L("Export \(count) photos", zh: "导出 \(count) 张照片"))
+                }.font(F.action).foregroundStyle(.white).frame(maxWidth: .infinity).frame(height: 44)
+                    .background(Color(hex: 0xA82E13), in: RoundedRectangle(cornerRadius: 10))
+            }.buttonStyle(.plain).keyboardShortcut(.defaultAction).disabled(!canRun).opacity(canRun ? 1 : 0.5)
+        }.padding(.horizontal, M.wellInset).padding(.vertical, 17).background(Color(hex: 0x242425)).overlay(alignment: .top) { Hairline() }
     }
 
     private func message(_ text: String, warning: Bool) -> some View {
@@ -1253,7 +1174,7 @@ struct ExportPage: View {
     private var centre: some View {
         viewerPane
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.ground)
+            .background(Color(hex: 0x49494A))
     }
 
     /// The bar's reserved strip: ground, with the pill floating on it.
@@ -1261,116 +1182,74 @@ struct ExportPage: View {
     /// The strip is *reserved* rather than overlaid, which is the editor's
     /// arrangement and is there for the same reason — it is the only one in
     /// which a picture fitted to the pane is never partly under a toolbar.
-    private var barStrip: some View {
-        topBar
-            .padding(.horizontal, Theme.Metric.barInset)
-            .padding(.top, Theme.Metric.barTop)
-            .padding(.bottom, Theme.Metric.barTop)
-            .frame(maxWidth: .infinity)
-            .background(Theme.ground)
+    @State private var revision = 0
+    @State private var previewKey: ProofKey?
+    @State private var renderedFrame: URL?
+    @State private var compressed: CGImage?
+
+    nonisolated static func jpegPreview(_ image: CGImage, quality: Double) -> CGImage? {
+        let data = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dst, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dst), let src = CGImageSourceCreateWithData(data, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
     }
 
-    /// Viewer's middle column: the bar's strip, then the proof.
-    private var centreWithBar: some View {
-        VStack(spacing: 0) {
-            barStrip
-            centre
-        }
-    }
+    private var displayImage: CGImage? { filePreview ?? compressed ?? proof?.displayImage }
 
-    /// What sits to the right of the settings card. In Viewer it is the proof
-    /// on the ground with the filmstrip card beside it; in Grid the drawing
-    /// makes the centre pane and the filmstrip **one card** — x 634.64 width
-    /// 2350.54 against a window 2981.27 wide, so it starts one gap right of
-    /// the settings card and ends at the window's edge — and the grid lives
-    /// inside that.
-    ///
-    /// **The gap is 6 pt, not the drawing's 3.9.** The drawing measures 7.81
-    /// units between the two cards, which is 3.9 pt — but the resize handle
-    /// has to live between them in both modes or the settings card cannot be
-    /// dragged in Grid, and the handle is `PanelResizeHandle.hitWidth`, 6 pt.
-    /// Adding a spacer to make up the drawing's number would put 9.9 pt there
-    /// and separate the two cards further than anything draws them. So the
-    /// handle *is* the gap, and the 2.1 pt between 6 and 3.9 is what the
-    /// control costs. `Theme.Metric.Export.gridGap` is not used for it.
-    ///
-    /// A `ZStack` rather than a bare `@ViewBuilder` switch: a transition keeps
-    /// both branches alive while it runs, and a modifier applied to the
-    /// conditional is applied to *each* of them — which meant two hover bands
-    /// and two collapse tabs for the length of every mode change. One
-    /// container, one overlay, and only its contents swap.
-    private var rightOfSettings: some View {
-        ZStack {
-            switch mode {
-            case .viewer:
-                HStack(spacing: 0) {
-                    centreWithBar
-                    PanelResizeHandle(side: .leadingEdge, range: M.rightRange,
-                                      width: $rightWidth.width)
-                    stripPanel
-                        .frame(width: rightWidth.width)
-                }
-                .transition(.opacity)
-            case .grid:
-                VStack(spacing: 0) {
-                    barStrip
-                    gridCard
-                }
-                .transition(.opacity)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    private var actualZoom: CGFloat {
+        guard fit else { return zoom }
+        return fitted.width * displayScale / max(1, proof?.filePixelSize.width ?? 1)
     }
-
-    /// What is on the pane: the file's own picture once one has been written
-    /// and it carries one, the render otherwise. **Nothing on this page asks
-    /// which**, and there is no caption, badge or border that says so — the
-    /// whole point is that after an export the pane is not a prediction, and a
-    /// label announcing the difference would turn it back into one.
-    private var displayImage: CGImage? { filePreview ?? proof?.displayImage }
 
     private var viewerPane: some View {
-        GeometryReader { geo in
-            ScrollView([.horizontal, .vertical]) {
-                ZStack {
-                    if let shown = displayImage {
-                        Image(decorative: shown, scale: 1)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: fitted.width * zoom, height: fitted.height * zoom)
-                    } else if proving {
-                        VStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(L("Rendering the preview…", zh: "正在渲染预览…"))
-                                .font(Theme.Font.label).foregroundStyle(Theme.Ink.tertiary)
+        VStack(spacing: 0) {
+            GeometryReader { geo in
+                ScrollView([.horizontal, .vertical]) {
+                    ZStack {
+                        if let shown = displayImage {
+                            Image(decorative: shown, scale: 1)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: fitted.width, height: fitted.height)
+                        } else if proving {
+                            VStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(L("Rendering the preview…", zh: "正在渲染预览…"))
+                                    .font(Theme.Font.label).foregroundStyle(Theme.Ink.tertiary)
+                            }
+                        } else {
+                            Text(worklist.isEmpty
+                                 ? L("Choose a range above.", zh: "请在上方选择导出范围。")
+                                 : session.selection == nil
+                                   ? L("No frame is open. Choose one from the strip.", zh: "没有打开的图像。请从胶片条中选择一张。")
+                                   : L("Nothing to prove for this recipe.", zh: "此配方没有可预览的内容。"))
+                                .font(Theme.Font.label).foregroundStyle(Theme.dim)
                         }
-                    } else {
-                        Text(worklist.isEmpty
-                             ? L("Nothing is selected. ⌘-click images in the filmstrip to add them.", zh: "未选择任何图像。在胶片条中按住 ⌘ 点按图像以添加。")
-                             : session.selection == nil
-                               ? L("No frame is open. Choose one from the strip.", zh: "没有打开的图像。请从胶片条中选择一张。")
-                               : L("Nothing to prove for this recipe.", zh: "此配方没有可预览的内容。"))
-                            .font(Theme.Font.label).foregroundStyle(Theme.dim)
                     }
+                    .frame(width: max(geo.size.width, fitted.width),
+                           height: max(geo.size.height, fitted.height))
                 }
-                .frame(width: max(geo.size.width, fitted.width * zoom),
-                       height: max(geo.size.height, fitted.height * zoom))
-                .overlay(alignment: .bottom) { proofCaption }
+
+                .onAppear { paneSize = geo.size }
+                .onChange(of: geo.size) { _, s in paneSize = s }
             }
-            .onAppear { paneSize = geo.size }
-            .onChange(of: geo.size) { _, s in paneSize = s }
+            proofCaption
         }
         .transition(.opacity)
     }
 
-    /// The proof's size on screen at 100 %: the picture fitted into the pane
-    /// with the page's own air around it.
+    /// At 100%, each file pixel occupies one display pixel, including on Retina.
     private var fitted: CGSize {
         guard let shown = displayImage else { return CGSize(width: 320, height: 213) }
         let w = CGFloat(shown.width), h = CGFloat(shown.height)
         guard w > 0, h > 0, paneSize.width > 1 else { return CGSize(width: 320, height: 213) }
+        if !fit, let proof {
+            return CGSize(width: proof.filePixelSize.width * zoom / displayScale,
+                          height: proof.filePixelSize.height * zoom / displayScale)
+        }
         let avail = CGSize(width: max(1, paneSize.width - M.proofInset * 2),
-                           height: max(1, paneSize.height - M.proofInset * 2 - 44))
+                           height: max(1, paneSize.height - M.proofInset * 2))
         let s = min(avail.width / w, avail.height / h, 1)
         return CGSize(width: (w * s).rounded(), height: (h * s).rounded())
     }
@@ -1391,36 +1270,27 @@ struct ExportPage: View {
             // into Display P3" — a statement about a picture that had not yet
             // been identified as a preview of anything. Naming the thing costs
             // one line and is what the rest of the caption is then about.
-            VStack(spacing: 3) {
-                Text(spaceLine(proof)).foregroundStyle(Theme.secondaryText)
-                // A full-size render takes a moment, and the picture on screen
-                // is the **previous** one while it does. A spinner on its own
-                // said "something is happening"; it did not say that what you
-                // are looking at is out of date, which is the only part that
-                // can mislead. So it says it.
+            let caveats = ProofCaveat.lines(for: proof, chinese: chinese)
+            HStack(spacing: 12) {
+                Text(spaceLine(proof)).font(F.chip).foregroundStyle(Theme.text).fixedSize()
                 if proving {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini).scaleEffect(0.55)
-                        Text(L("Updating preview…", zh: "正在更新预览…")).foregroundStyle(Theme.dim)
-                    }
-                }
-                if proof.isPlaceholder {
-                    Text(L("Placeholder — these pixels are not the ones the file will carry.", zh: "占位图——这些像素不是文件最终写入的像素。"))
-                        .foregroundStyle(Theme.exportAccent)
-                }
-                let caveats = ProofCaveat.lines(for: proof, chinese: chinese)
-                ForEach(caveats, id: \.text) { caveat in
-                    Text(caveat.text)
-                        .foregroundStyle(caveat.isWarning ? Theme.exportAccent : Theme.dim)
+                    ProgressView().controlSize(.small)
+                    Text(L("Updating…", zh: "正在更新预览…"))
+                } else if proof.isPlaceholder {
+                    Text(L("Placeholder", zh: "占位预览")).foregroundStyle(Theme.exportAccent)
+                } else if !caveats.isEmpty {
+                    Divider().frame(height: 16)
+                    Circle().fill(Theme.exportAccent).frame(width: 6, height: 6)
+                    Text(caveats.map(\.text).joined(separator: " · ")).foregroundStyle(Theme.secondaryText)
                 }
             }
-            .font(Theme.Font.caption)
+            .font(F.pill)
             .help(captionHelp(proof))
             .multilineTextAlignment(.center)
-            .frame(maxWidth: 560)
-            .padding(.horizontal, 10).padding(.vertical, 6)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16).padding(.vertical, 9)
             .background(Theme.card.opacity(0.9), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .padding(.bottom, 10)
+            .padding(.horizontal, 16).padding(.bottom, 20)
         }
     }
 
@@ -1458,42 +1328,33 @@ struct ExportPage: View {
     /// `captionHelp`, where a second space is a detail rather than a
     /// comparison the caption makes on the reader's behalf.
     private func spaceLine(_ proof: SoftProof) -> String {
-        L("Output preview · \(proof.targetName)", zh: "输出预览 · \(proof.targetName)")
+        if editingPreview { return L("Edit view · Display P3", zh: "编辑效果 · Display P3") }
+        if filePreview != nil { return L("Embedded TIFF preview", zh: "已导出 TIFF 内嵌预览") }
+        if compressed != nil { return fit ? L("JPEG · reduced preview", zh: "JPEG 压缩模拟 · 缩略图") : L("JPEG · actual resolution", zh: "JPEG 压缩模拟 · 原分辨率") }
+        return L("Output · \(proof.targetName)", zh: "输出模拟 · \(proof.targetName)")
     }
 
-    /// Grid mode's card: the centre pane and the filmstrip as one, from just
-    /// right of the settings card to the window's right edge, with the grid
-    /// inside it. The drawing's own card — see `rightOfSettings`.
-    ///
-    /// The columns are the bar's detented slider and nothing else, so the grid
-    /// never chooses a size for itself: two panes of different widths show the
-    /// same count and a different thumbnail, which is Finder's behaviour and
-    /// what the user asked for.
-    ///
-    /// Laid out from the leading edge rather than centred, at the drawing's
-    /// own inset: the pitch is what falls out of the card's width and the
-    /// column count, and a thumbnail takes the drawing's 0.66 of its column,
-    /// so the gap between two is the other third at every count.
     private var gridCard: some View {
-        GeometryReader { geo in
-            let pitch = max(1, geo.size.width - M.gridPadding) / CGFloat(gridColumns)
+        let frames = worklist
+        return GeometryReader { geo in
+            let columns = min(max(1, gridColumns), max(1, Int(geo.size.width / 110)))
+            let pitch = max(1, geo.size.width - M.gridPadding) / CGFloat(columns)
             let cell = pitch * M.gridCellFraction
             let gap = pitch - cell
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: gap),
-                                         count: gridColumns),
+                                         count: columns),
                           alignment: .leading,
                           spacing: M.gridRowSpacing) {
-                    if worklist.isEmpty {
+                    if frames.isEmpty {
                         emptyWorklist
                     } else {
-                        ForEach(worklist) { frame in
-                            ExportGridCell(frame: frame,
-                                           chosen: frame.id == session.selection,
-                                           state: session.frameStates[frame.id] ?? .unprocessed,
-                                           width: cell,
-                                           geometry: session.thumbnailGeometry(for: frame.id))
+                        ForEach(frames) { frame in
+                            ExportThumbnail(frame: frame, chosen: frame.id == session.selection,
+                                            tileHeight: cell * 0.8, geometry: session.thumbnailGeometry(for: frame.id))
+                                .frame(width: cell)
                                 .onTapGesture { tap(frame) }
+                                .overlay(alignment: .topLeading) { if frames.count > 1 { check(frame) } }
                                 .contextMenu {
                                     Button(L("Reveal in Finder", zh: "在访达中显示")) {
                                         NSWorkspace.shared.activateFileViewerSelecting([frame.id])
@@ -1513,34 +1374,38 @@ struct ExportPage: View {
         .transition(.opacity)
     }
 
-    // MARK: - the right card
+    // MARK: - filmstrip
 
     // Internal so the export-panel test can render the smallest view that owns
     // the worklist ForEach, rather than trying to count cells in the full page.
     var stripPanel: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(alignment: .center, spacing: M.cellLabelGap) {
-                if worklist.isEmpty {
-                    emptyWorklist
-                } else {
-                    ForEach(worklist) { frame in
-                        ExportStripCell(frame: frame,
-                                        chosen: frame.id == session.selection,
-                                        state: session.frameStates[frame.id] ?? .unprocessed,
+        let frames = worklist
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text(L("Export list", zh: "导出列表")).font(F.label.weight(.semibold))
+                Text(L("\(batch.count) of \(frames.count) selected", zh: "已选 \(batch.count) 张，共 \(frames.count) 张"))
+                    .font(F.pill).foregroundStyle(Color(hex: 0xB4B4B5))
+                Spacer()
+                Button { stripHidden = true } label: {
+                    Image(systemName: "chevron.down").frame(width: 24, height: 28)
+                }.buttonStyle(.plain).help(L("Hide strip", zh: "收起照片列表"))
+            }.frame(height: 42).padding(.horizontal, M.thumbMargin)
+            ScrollView(.horizontal, showsIndicators: true) {
+                LazyHStack(spacing: 16) {
+                    ForEach(frames) { frame in
+                        ExportThumbnail(frame: frame, chosen: frame.id == session.selection,
                                         geometry: session.thumbnailGeometry(for: frame.id))
+                            .frame(width: 192)
                             .onTapGesture { tap(frame) }
+                            .overlay(alignment: .topLeading) { if frames.count > 1 { check(frame) } }
                     }
-                }
+                }.padding(.horizontal, M.thumbMargin).padding(.vertical, 2)
             }
-            .padding(.horizontal, M.thumbMargin)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity)
-        }
-        .railCard()
+        }.background(Color(hex: 0x242425))
     }
 
     private var emptyWorklist: some View {
-        Text(L("Nothing is selected. ⌘-click images in the filmstrip to add them.", zh: "未选择任何图像。在胶片条中按住 ⌘ 点按图像以添加。"))
+        Text(L("Choose a range above.", zh: "请在上方选择导出范围。"))
             .font(Theme.Font.label)
             .foregroundStyle(Theme.dim)
             .multilineTextAlignment(.center)
@@ -1564,8 +1429,12 @@ struct ExportPage: View {
         switch t {
         case .originalName: return "原文件名"
         case .filmStock: return "胶片"
-        case .printStock: return "印相"
-        case .date: return "日期"
+        case .printStock: return "相纸"
+        case .date: return "导出日期"
+        case .capture: return "拍摄日期"
+        case .project: return "项目"
+        case .custom: return "自定义文字"
+        case .number: return "序号"
         }
     }
 
@@ -1575,12 +1444,12 @@ struct ExportPage: View {
 
     private var existingNames: [ExistingFilePolicy: String] {
         guard chinese else { return [:] }
-        return [.addSuffix: "添加后缀", .overwrite: "覆盖", .skip: "跳过"]
+        return [.addSuffix: "自动编号", .overwrite: "覆盖", .skip: "跳过"]
     }
 
     private func folderLabel(_ f: ExportFolder) -> String {
         switch f {
-        case .besideOriginal: L("Beside the original", zh: "原图旁")
+        case .besideOriginal: L("Original folder", zh: "原片所在文件夹")
         // The folder's own name (2026-09-28). The whole path did not fit the
         // pill and truncated to "~/Documents/Summer 2026/SpektraL…"; it is
         // stated in full, wrapped, on the line under the rows and in this
@@ -1598,36 +1467,23 @@ struct ExportPage: View {
             filmStock: session.params.filmStock,
             printStock: session.params.printStock,
             pixelSize: session.printPixelSize,
-            counter: 1, date: Date())
+            counter: (batch.firstIndex(of: sel) ?? 0) + 1, date: Date(),
+            project: session.projects?.active?.name ?? "",
+            capture: session.shootingData.captureDay.map { String(format: "%04d%02d%02d", $0.year, $0.month, $0.day) } ?? "")
     }
 
     private var sampleName: String {
-        recipe.wrappedValue.naming.stem(nameContext) + "." + recipe.wrappedValue.format.ext
+        let r = recipe.wrappedValue
+        let c = nameContext
+        guard let url = session.selection else { return r.naming.stem(c) + "." + r.format.ext }
+        let candidate = r.destinationPath(for: url, context: c, stem: r.naming.stem(c))
+        guard options.location != 3, !options.askConflict else { return candidate.lastPathComponent }
+        return (r.destination(for: url, context: c) ?? candidate).lastPathComponent
     }
 
     private var writePath: String {
         let source = session.selection ?? URL(fileURLWithPath: "/Users/you/Pictures/_DSC4037.NEF")
         return recipe.wrappedValue.directory(for: source).path
-    }
-
-    private var summaryLines: [String] {
-        let r = recipe.wrappedValue
-        var lines = [
-            L("Recipe  \(r.name)", zh: "配方  \(r.name)"),
-            L("Images  \(batch.count) of \(session.frames.count)", zh: "图像  \(batch.count) / \(session.frames.count)"),
-            L("File name  \(sampleName)", zh: "文件名  \(sampleName)"),
-            L("Format  \(r.format.shortLabel) · \(r.format.bitDepth) bit", zh: "格式  \(formatName(r.format)) · \(r.format.bitDepth) 位"),
-            L("Size  \(resultingSizeLine)", zh: "尺寸  \(resultingSizeLine)"),
-        ]
-        if r.format.takesColorSpace {
-            let name = ColorSpaceCatalog.name(for: r.colorSpace) ?? L("Unknown profile", zh: "未知描述文件")
-            lines.append(L("Color Space  \(name)", zh: "色彩空间  \(name)"))
-        } else {
-            lines.append(L("Color Space  untagged (density)", zh: "色彩空间  未标记（密度）"))
-        }
-        if let proof, session.selection != nil { lines.append(L("Proof  \(proof.targetName)", zh: "校样  \(proof.targetName)")) }
-        lines.append(L("Folder  \(destinationSummary)", zh: "文件夹  \(destinationSummary)"))
-        return lines
     }
 
     // MARK: - helpers
@@ -1642,6 +1498,19 @@ struct ExportPage: View {
     /// well while every neighbouring row's label is at the column. It filled
     /// by accident before, because every control in a row happened to want all
     /// the width it could get.
+    private func exportPicker<T: Hashable>(_ label: String, options: [T], title: @escaping (T) -> String, selection: Binding<T>) -> some View {
+        row(label) {
+            PillField(title: title(selection.wrappedValue)) {
+                ForEach(options, id: \.self) { option in
+                    Button { selection.wrappedValue = option } label: {
+                        if selection.wrappedValue == option { Label(title(option), systemImage: "checkmark") }
+                        else { Text(title(option)) }
+                    }
+                }
+            }
+        }
+    }
+
     private func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
         HStack(spacing: 0) {
             // `Ink.secondary`, as every label in the editor is: a label is the
@@ -1666,6 +1535,11 @@ struct ExportPage: View {
         { AnyView(content()) }
     }
 
+    private func remember(_ url: URL) {
+        recent = Array(([url.path] + recent.filter { $0 != url.path }).prefix(5))
+        UserDefaults.standard.set(recent, forKey: "export.recentDirectories")
+    }
+
     private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -1674,7 +1548,9 @@ struct ExportPage: View {
         panel.prompt = L("Choose", zh: "选择")
         panel.message = L("Where should this recipe write its files?", zh: "此配方应将文件写入何处？")
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        options.location = 2
         recipe.wrappedValue.folder = .fixed(path: url.path)
+        remember(url)
     }
 
     // MARK: - running it
@@ -1688,10 +1564,93 @@ struct ExportPage: View {
     /// picked set still — the exporter writes whatever frame is open, so a
     /// click that moved it mid-run used to put one frame's render under
     /// another's name.
+    @State private var pending = ExportRemainder()
+    @State private var runRecipe = ExportRecipe()
+    @State private var runDate = Date()
+    @State private var reserved = Set<String>()
+    @State private var approved = Set<String>()
+    @State private var inspecting = false
+
     private func run() {
-        guard let r = store.selected, !batch.isEmpty, !running else { return }
+        guard !batch.isEmpty, !running, !inspecting else { return }
+        var r = recipe.wrappedValue
+        let options = self.options
+        if options.location == 3 {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            r.folder = .fixed(path: url.path)
+            r.subfolder = ""
+        }
+        if case .fixed(let path) = r.folder { remember(URL(fileURLWithPath: path)) }
+        let urls = batch
+        let project = session.projects?.active?.name ?? ""
+        let date = Date()
+        let current = session.selection
+        let currentParams = session.params
+        let snapshot = session.projects?.active
+        let root = session.projects?.root
+        inspecting = true
+        runTask = Task {
+            defer { if !Task.isCancelled { inspecting = false } }
+            let inspection = Task.detached(priority: .userInitiated) { [r] in
+                ExportInspection.inspect(urls: urls, recipe: r, date: date, project: project,
+                                         inspectConflicts: options.askConflict || r.existing == .overwrite) { url in
+                    if url == current { return currentParams }
+                    if let snapshot, let root { return (try? snapshot.readEdit(url, root: root))?.params ?? .default }
+                    return Sidecar.load(for: url, migrate: false)?.params ?? .default
+                }
+            }
+            let check = await withTaskCancellationHandler {
+                await inspection.value
+            } onCancel: { inspection.cancel() }
+            guard !Task.isCancelled, snapshot?.id == session.projects?.active?.id else { return }
+            if !check.issues.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = L("Check export", zh: "请检查导出条件")
+                alert.informativeText = check.issues.prefix(5).joined(separator: "\n")
+                alert.addButton(withTitle: L("Back", zh: "返回修改"))
+                if check.blocked.count < urls.count {
+                    alert.addButton(withTitle: L("Continue with available photos", zh: "继续导出可用照片"))
+                }
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            if !check.conflicts.isEmpty {
+                let alert = NSAlert()
+                let count = check.conflicts.count
+                alert.messageText = L("\(count) existing files", zh: "有 \(count) 个同名文件")
+                alert.informativeText = L("Apply to all listed conflicts", zh: "统一处理本批已发现的同名文件") + "\n" +
+                    check.conflicts.prefix(4).map(\.path).joined(separator: "\n")
+                alert.addButton(withTitle: L("Add suffix", zh: "自动编号"))
+                alert.addButton(withTitle: L("Skip", zh: "跳过"))
+                alert.addButton(withTitle: L("Overwrite", zh: "覆盖")).hasDestructiveAction = true
+                alert.addButton(withTitle: L("Cancel", zh: "取消")).keyEquivalent = "\u{1b}"
+                switch alert.runModal() {
+                case .alertFirstButtonReturn: r.existing = .addSuffix
+                case .alertSecondButtonReturn: r.existing = .skip
+                case .alertThirdButtonReturn: r.existing = .overwrite
+                default: return
+                }
+            } else if options.askConflict { r.existing = .addSuffix }
+            approved = Set(check.conflicts.map(ExportRecipe.batchKey))
+            reserved.removeAll()
+            pending = ExportRemainder(urls)
+            runDate = date
+            runRecipe = r
+            UserDefaults.standard.set(r.id.uuidString, forKey: "export.lastRecipe")
+            perform(urls, blocked: check.blocked)
+        }
+    }
+
+    private func perform(_ urls: [URL], blocked: [URL: String] = [:]) {
+        guard !running, !urls.isEmpty else { return }
+        let r = runRecipe
+        let options = self.options
         running = true
-        exportStatus = ExportRunStatus(total: batch.count)
+        let home = session.selection
+        exportStatus = ExportRunStatus(total: urls.count)
         progressPresented = true
         session.batchExporting = true
         note = nil
@@ -1701,8 +1660,7 @@ struct ExportPage: View {
         runTask = Task {
             await Task.yield()
             defer { running = false; session.batchExporting = false; runTask = nil }
-            let home = session.selection
-            let urls = batch
+            var batchPaths = reserved
             var written: [URL] = []
             /// The file the pane will show once the run is over: the one
             /// written for the frame the person was looking at.
@@ -1712,16 +1670,27 @@ struct ExportPage: View {
             /// looking at when they pressed Export — `notes.md`'s "the viewed
             /// image stays as the one the user is previously on" is about
             /// exactly that. If their frame was not in the batch, the first
-            /// file written is the fallback.
+            /// file remains unshown instead of substituting a different photo.
             var shown: URL?
             var problems: [String] = []
             var fellBack = false
             var stoppedAt: Int?
             for (i, url) in urls.enumerated() {
+                if options.stop && exportStatus.failed > 0 {
+                    exportStatus.stoppedOnError = true
+                    stoppedAt = i
+                    break
+                }
                 if Task.isCancelled { stoppedAt = i; break }
                 session.exportProgress = Double(i) / Double(urls.count)
                 exportStatus.processed = i
                 exportStatus.currentFile = url.lastPathComponent
+                if let issue = blocked[url] {
+                    exportStatus.failed += 1
+                    pending.record(url, failed: true)
+                    problems.append(issue)
+                    continue
+                }
                 // `select`, not `click`: the run has to put each frame on the
                 // canvas — the exporter reads the open frame — and a click
                 // would collapse the picked set to that one frame on the first
@@ -1729,6 +1698,7 @@ struct ExportPage: View {
                 if session.selection != url { session.select(url) }
                 session.lastError = nil
                 guard let sid = await session.ensureDeveloped() else {
+                    if Task.isCancelled { stoppedAt = i; break }
                     // The frame was just selected and nothing else can move
                     // it, so a nil here is a develop that failed — say why
                     // rather than suggesting a wait that will not help.
@@ -1737,6 +1707,7 @@ struct ExportPage: View {
                                       zh: "\(url.lastPathComponent) 无法显影")
                                     + (why.map { L(": \($0)", zh: "：\($0)") } ?? L(".", zh: "。")))
                     exportStatus.failed += 1
+                    pending.record(url, failed: true)
                     continue
                 }
                 if Task.isCancelled { stoppedAt = i; break }
@@ -1746,13 +1717,25 @@ struct ExportPage: View {
                     problems.append(L("\(url.lastPathComponent) was skipped: another frame was opened.",
                                       zh: "已跳过 \(url.lastPathComponent)：打开了另一张图像。"))
                     exportStatus.failed += 1
+                    pending.record(url, failed: true)
                     continue
                 }
                 do {
-                    let out = try await Exporter.export(session: session, recipe: r,
-                                                        context: nameContext, sessionID: sid)
+                    var job = r
+                    var context = nameContext
+                    context.counter = pending.number[url] ?? (i + 1)
+                    context.date = runDate
+                    if job.existing == .overwrite {
+                        let candidate = job.destinationPath(for: url, context: context, stem: job.naming.stem(context))
+                        // A new or differently resolved file was never approved for replacement.
+                        if !approved.contains(ExportRecipe.batchKey(candidate)) { job.existing = .addSuffix }
+                    }
+                    let out = try await Exporter.export(session: session, recipe: job,
+                                                        context: context, sessionID: sid, metadataOptions: options, written: batchPaths)
+                    pending.record(url, failed: false)
                     switch out {
                     case .wrote(let files, _, let fb):
+                        batchPaths.formUnion(files.map(ExportRecipe.batchKey))
                         written += files
                         exportStatus.written += 1
                         if url == home, let first = files.first { shown = first }
@@ -1766,6 +1749,7 @@ struct ExportPage: View {
                     stoppedAt = i; break
                 } catch {
                     exportStatus.failed += 1
+                    pending.record(url, failed: true)
                     let why = (error as? Exporter.ExportError).flatMap { chinese ? $0.chineseDescription : nil }
                         ?? EngineMessage.userFacing(error)
                     problems.append(L("\(url.lastPathComponent): \(why)", zh: "\(url.lastPathComponent)：\(why)"))
@@ -1775,9 +1759,10 @@ struct ExportPage: View {
                 problems.append(L("Stopped — \(urls.count - stoppedAt) of \(urls.count) not exported.",
                                   zh: "已停止——\(urls.count) 张中有 \(urls.count - stoppedAt) 张未导出。"))
             }
+            reserved = batchPaths
             session.exportProgress = nil
             if let home, session.selection != home { session.select(home) }
-            if let target = shown ?? written.first { filePreview = Self.embeddedPreview(of: target) }
+            if fit, !editingPreview, let target = shown { filePreview = Self.embeddedPreview(of: target) }
             if fellBack {
                 problems.append(L("That profile is not on this machine — the files were tagged "
                                   + "Display P3 instead.",
@@ -1798,49 +1783,26 @@ struct ExportPage: View {
                 ? [L("Nothing was written.", zh: "没有写入任何文件。")]
                 : [L("Wrote ", zh: "已写入 ") + written.map(\.lastPathComponent).joined(separator: ", ")]
             parts += problems
-            note = ResultNote(text: parts.joined(separator: "\n"), warning: !problems.isEmpty)
+            note = problems.first.map { ResultNote(text: $0, warning: true) }
             exportStatus.processed = stoppedAt ?? urls.count
             exportStatus.files = written
             exportStatus.detail = parts.joined(separator: "\n")
             exportStatus.hasWarning = !problems.isEmpty
-            exportStatus.cancelled = stoppedAt != nil
+            exportStatus.cancelled = stoppedAt != nil && !exportStatus.stoppedOnError
             exportStatus.finished = true
+            if options.reveal && !written.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(written) }
         }
     }
 }
 
-// MARK: - the strip's cell
-
-/// One thumbnail down the right-hand card.
-///
-/// `notes.md`, and it is right: "Only the chosen image gets a white frame
-/// around it, and the actual image name got displayed, the non-selected ones
-/// are just there (no actual grey frame around it). The export batch is the
-/// worklist, while `chosen` is only the current preview, so filenames remain
-/// visible for every item even though only one gets the white frame.
-///
-/// This was briefly changed to stroke every cell in the drawing's `#686969`,
-/// on a reading of the grid drawing's two rectangles per cell as chrome. They
-/// are not: they are two example images — a white-framed 3:2 landscape and a
-/// grey-framed 2:3 portrait, overlapping, each hugging its own aspect. The
-/// drawing was a diagram of the behaviour, and the notes had described it
-/// correctly from the start.
-private struct ExportStripCell: View {
+/// The white outline follows the current preview. Batch membership is
+/// indicated independently by the check button over the tile.
+private struct ExportThumbnail: View {
     let frame: Frame
     let chosen: Bool
-    /// Unread by this cell; kept as the guard test's construction seam.
-    let state: FrameState
+    var tileHeight: CGFloat = 106
     /// The frame's crop, turn and flips, drawn over its thumbnail.
     var geometry: Geometry = .default
-
-    /// Keep the frame on the fitted image, not on the strip's fixed-height
-    /// layout box.  The latter is what made a portrait thumbnail look as if
-    /// it had a square frame: the box is deliberately shared by every cell,
-    /// while the picture inside it has its own aspect ratio.
-    private var frameStroke: some View {
-        RoundedRectangle(cornerRadius: 2)
-            .stroke(Theme.selectionFrame, lineWidth: chosen ? 2 : 0)
-    }
 
     var body: some View {
         CropMaskedThumbnail(url: frame.id, geometry: geometry, maxPixel: 1024) { image in
@@ -1850,172 +1812,35 @@ private struct ExportStripCell: View {
     }
 
     private func cell(_ image: CGImage?) -> some View {
-        VStack(spacing: 6) {
-            GeometryReader { geometry in
-                let box = CGSize(width: geometry.size.width,
-                                 height: Theme.Metric.Export.thumbMax)
-                ZStack {
-                    Color.clear
-                    if let image {
-                        let size = exportFittedImageSize(
-                            imageSize: CGSize(width: image.width, height: image.height), in: box)
-                        Image(decorative: image, scale: 1)
-                            .resizable()
-                            .frame(width: size.width, height: size.height)
-                            .overlay(frameStroke)
-                    } else {
-                        let size = exportFittedImageSize(imageSize: CGSize(width: 3, height: 2), in: box)
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(Theme.well)
-                            .frame(width: size.width, height: size.height)
-                            .overlay(Image(systemName: "photo").foregroundStyle(Theme.dim))
-                            .overlay(frameStroke)
-                    }
+        VStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6).fill(Color(hex: 0x181819))
+                if let image {
+                    Image(decorative: image, scale: 1).resizable().scaledToFit().padding(4)
+                } else {
+                    Image(systemName: "photo").foregroundStyle(Theme.dim)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: Theme.Metric.Export.thumbMax)
-            .frame(maxWidth: .infinity)
-            Text(frame.name)
-                .font(Theme.Font.Export.label)
-                .foregroundStyle(Theme.text)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            .frame(height: tileHeight)
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white, lineWidth: chosen ? 1.8 : 0))
+            Text(frame.name).font(Theme.Font.Export.pill)
+                .foregroundStyle(chosen ? Theme.text : Theme.secondaryText)
+                .lineLimit(1).truncationMode(.middle)
         }
     }
-}
-
-// MARK: - the grid's cell
-
-/// One cell of the grid card: the thumbnail with its filename beneath.
-///
-/// Not the filmstrip's cell. The editor's strip is a worklist and draws each
-/// frame on a lighter plate inside a 3:2 box; the drawing's grid card draws
-/// the frame itself on the card, stroked, at whatever shape it is — a
-/// landscape one is wide and short, a portrait one is the other way about —
-/// and its name centred under it. The two are different cells that happen to
-/// show the same picture.
-///
-/// The white frame marks the **chosen** item and nothing else — the grid
-/// drawing's second rectangle in each cell is a grey-framed *example*, not a
-/// rule about unselected cells. It hugs the picture rather than boxing the
-/// cell: 3:2 on a landscape frame of film, 2:3 on a portrait one, which is how
-/// the editor's own filmstrip draws it. The cell keeps its pitch for layout;
-/// what is drawn inside it is the picture's own size.
-private struct ExportGridCell: View {
-    let frame: Frame
-    let chosen: Bool
-    /// Unread by this cell; kept as the guard test's construction seam.
-    let state: FrameState
-    /// The column's thumbnail width, from the card's width and the slider.
-    let width: CGFloat
-    /// The frame's crop, turn and flips, drawn over its thumbnail.
-    var geometry: Geometry = .default
-
-    /// The box a picture is fitted into, and the cell's own width. Nearly
-    /// square, and slightly taller — the drawing's two example frames are a
-    /// landscape filling the box's width and a portrait filling its height,
-    /// both centred, which is only possible if the box is a little taller than
-    /// it is wide.
-    private var box: CGSize { CGSize(width: width, height: width * 1.03) }
-
-    /// The stroke is on the **picture**, not on the box: the drawing's
-    /// landscape frame hugs a landscape frame of film and its portrait hugs a
-    /// portrait one, so a wide picture is outlined wide. The fitted size is
-    /// calculated explicitly from the pixels and the box before the overlay
-    /// is attached, rather than relying on SwiftUI's proposed size.
-    private var frameStroke: some View {
-        RoundedRectangle(cornerRadius: 2)
-            .stroke(Theme.selectionFrame, lineWidth: chosen ? 2 : 0)
-    }
-
-    var body: some View {
-        CropMaskedThumbnail(url: frame.id, geometry: geometry, maxPixel: 1024) { image in
-            cell(image)
-        }
-        .help(frame.name)
-    }
-
-    private func cell(_ image: CGImage?) -> some View {
-        VStack(spacing: 6) {
-            ZStack {
-                Color.clear
-                    .frame(width: box.width, height: box.height)
-                        .overlay {
-                            if let image {
-                                let size = exportFittedImageSize(
-                                    imageSize: CGSize(width: image.width, height: image.height), in: box)
-                                Image(decorative: image, scale: 1)
-                                    .resizable()
-                                    .frame(width: size.width, height: size.height)
-                                    .overlay(frameStroke)
-                            } else {
-                                // Nothing of its own to hug yet, so a 3:2 stand-in
-                                // on the card's colour.
-                                let size = exportFittedImageSize(imageSize: CGSize(width: 3, height: 2), in: box)
-                                Rectangle().fill(Theme.card)
-                                    .frame(width: size.width, height: size.height)
-                                    .overlay(frameStroke)
-                            }
-                        }
-            }
-            Text(frame.name)
-                .font(Theme.Font.Export.label)
-                .foregroundStyle(Theme.text)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(width: box.width)
-        }
-    }
-}
-
-/// Return the exact size an export thumbnail occupies when aspect-fitted into
-/// its layout box. Keeping this calculation explicit makes the selection
-/// outline attach to the picture's bounds, rather than to SwiftUI's proposed
-/// box (which can be wider than a portrait image).
-func exportFittedImageSize(imageSize: CGSize, in box: CGSize) -> CGSize {
-    guard imageSize.width > 0, imageSize.height > 0,
-          box.width > 0, box.height > 0 else { return .zero }
-    let scale = min(box.width / imageSize.width, box.height / imageSize.height)
-    return CGSize(width: (imageSize.width * scale).rounded(),
-                  height: (imageSize.height * scale).rounded())
 }
 
 // MARK: - the pill chrome
 
-/// The capsule `PillMenu` draws, for the rows whose menu is not a plain list:
-/// the format and its bit depth, which are one setting in two controls, and
-/// Open With, whose list is the machine's installed applications.
-///
-/// The chrome is written out rather than `PillMenu` generalised because
-/// `PillMenu` lives in `Controls/` and belongs to the whole app; when a third
-/// caller wants this shape, that is the moment to give it a home there.
 private struct PillField<MenuContent: View>: View {
     let title: String
     var dimmed = false
-    var font: Font = Theme.Font.label
     var help: String?
     @ViewBuilder var menu: () -> MenuContent
 
     var body: some View {
         Menu { menu() } label: {
-            HStack {
-                Text(title).font(font)
-                    .foregroundStyle(dimmed ? Theme.dim : Theme.text).padding(.leading, 9)
-                Spacer(minLength: 4)
-                // `PillMenu`'s mark, not SF Symbols' double chevron. One
-                // glyph for "there is more under this", everywhere — the two
-                // pills sat in the same row wearing different ones.
-                Triangle()
-                    .stroke(dimmed ? Theme.dim : Theme.text,
-                            style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-                    .frame(width: 8, height: 5)
-                    .padding(.trailing, 8)
-            }
-            .frame(height: Theme.Metric.Export.rowHeight - 1)
-            .frame(maxWidth: .infinity)
-            .background(Theme.pill, in: Capsule())
-            .contentShape(Capsule())
+            ExportFieldLabel(title: title, dimmed: dimmed)
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
         .disabled(dimmed)
@@ -2057,7 +1882,7 @@ enum ProofCaveat {
     static func lines(for proof: SoftProof, chinese: Bool = false) -> [Line] {
         var out: [Line] = []
         if proof.compressedFraction >= silence {
-            out.append(Line(text: chinese ? "\(share(proof.compressedFraction, chinese: true)) 压入 \(proof.targetName)"
+            out.append(Line(text: chinese ? "\(share(proof.compressedFraction, chinese: true)) 的像素超出 \(proof.targetName) 色域，已自动调整"
                                     : "\(share(proof.compressedFraction)) rolled into \(proof.targetName)",
                             isWarning: false))
         }
@@ -2112,7 +1937,7 @@ enum OpenWithCatalog {
         let ext = format.ext
         if let hit = cache[ext] { apps = hit; return }
         let probe = FileManager.default.temporaryDirectory
-            .appending(path: "spektralab-openwith-probe.\(ext)")
+            .appending(path: "FrameMatter-openwith-\(UUID().uuidString).\(ext)")
         FileManager.default.createFile(atPath: probe.path, contents: Data())
         defer { try? FileManager.default.removeItem(at: probe) }
         let list = NSWorkspace.shared.urlsForApplications(toOpen: probe)
@@ -2121,5 +1946,80 @@ enum OpenWithCatalog {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         cache[ext] = list
         apps = list
+    }
+}
+
+private struct ExportFieldLabel: View {
+    let title: String
+    var toolbar = false
+    var dimmed = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            // Intrinsic toolbar controls keep their original width at every scale.
+            Text(title).font(Theme.Font.Export.value).lineLimit(1).truncationMode(.middle)
+                .frame(minWidth: toolbar ? Theme.textWidth(title, size: 13, weight: .medium) : nil)
+                .foregroundStyle(dimmed ? Theme.secondaryText : Theme.text)
+            if !dimmed {
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(hex: 0xB4B4B5))
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minWidth: dimmed ? 64 : nil)
+        .frame(height: Theme.Metric.Export.rowHeight)
+        .background(dimmed ? Color(hex: 0x373739) : Theme.exportField, in: RoundedRectangle(cornerRadius: 7))
+        .contentShape(Rectangle())
+    }
+}
+
+private struct ExportButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(Theme.Font.Export.chip).lineLimit(1).minimumScaleFactor(0.85)
+            .padding(.horizontal, 8).frame(maxWidth: .infinity).frame(height: Theme.Metric.Export.rowHeight)
+            .foregroundStyle(Theme.text)
+            .background(configuration.isPressed ? Color(hex: 0x585859) : Theme.exportField,
+                        in: RoundedRectangle(cornerRadius: 7))
+            .opacity(enabled ? 1 : 0.52)
+            .contentShape(Rectangle())
+    }
+}
+
+struct ExportMark: View {
+    let checked: Bool
+    var thumbnail = false
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: thumbnail ? 4.7 : 4, style: .continuous)
+        let fill = checked ? Theme.exportAccent : Color(hex: 0x282829).opacity(0.9)
+        let edge = checked ? Theme.exportAccent : Color.white.opacity(thumbnail ? 0.82 : 0.34)
+        shape.fill(fill)
+            .overlay(shape.strokeBorder(edge, lineWidth: thumbnail ? 1.3 : 1))
+            .overlay {
+                if checked {
+                    Path { path in
+                        path.move(to: CGPoint(x: 0.75, y: 3.5))
+                        path.addLine(to: CGPoint(x: 3.8, y: 6.55))
+                        path.addLine(to: CGPoint(x: 9.25, y: 0.35))
+                    }.stroke(Color(hex: 0x282625), style: StrokeStyle(lineWidth: 1.85, lineCap: .round, lineJoin: .round))
+                        .frame(width: 10, height: 7)
+                }
+            }
+            .frame(width: thumbnail ? 18 : 16, height: thumbnail ? 18 : 16)
+            .background(shape.fill(Color.black.opacity(thumbnail ? 0.38 : 0)).padding(-1))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ExportToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: 8) {
+                ExportMark(checked: configuration.isOn)
+                configuration.label.font(Theme.Font.Export.pill).foregroundStyle(Theme.secondaryText)
+            }.frame(minHeight: 20).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.checkbox) }
     }
 }

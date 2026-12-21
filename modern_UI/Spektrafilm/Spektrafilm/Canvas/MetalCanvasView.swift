@@ -266,7 +266,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         }
         if e.modifierFlags.contains(.command) || e.modifierFlags.contains(.option) {
             let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 4
-            let factor = pow(1.0025, -dy)
+            let factor = pow(1.0025, WorkflowPreferences.shared.value.display.reverseWheel ? dy : -dy)
             renderer.viewport.zoom(by: factor, about: p)
         } else {
             let dx = e.hasPreciseScrollingDeltas ? e.scrollingDeltaX : e.scrollingDeltaX * 10

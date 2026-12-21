@@ -30,16 +30,28 @@ import AppKit
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 @Observable
 final class Session: CanvasHost {
+    var projects: ProjectLibrary?
+    var lastProjectSave: Date?
+    var importNotice: String?
+    var agentReadOnly = false
+    private var workflow: WorkflowOptions { WorkflowPreferences.shared.value }
+    private func importedFrames(_ frames: [Frame], into id: UUID, library: ProjectLibrary) throws -> [Frame] {
+        let options = workflow.editing
+        if options.preset != nil { reloadDevelopPresets() }
+        return try library.imported(frames, into: id, options: options, presets: developPresets)
+    }
+    @ObservationIgnored private var projectSaveTask: Task<Void, Never>?
     // MARK: library
-    private(set) var frames: [Frame] = []
-    private(set) var frameStates: [URL: FrameState] = [:]
-    var selection: URL?
-    var filmstripFilter: FilmstripFilter = .all
-    var filmstripSort: FilmstripSort = .fileName
+    private(set) var frames: [Frame] = [] { didSet { scheduleProjectSave() } }
+    private(set) var frameStates: [URL: FrameState] = [:] { didSet { scheduleProjectSave() } }
+    var selection: URL? { didSet { scheduleProjectSave() } }
+    var filmstripFilter: FilmstripFilter = .all { didSet { scheduleProjectSave() } }
+    var filmstripSort: FilmstripSort = .fileName { didSet { scheduleProjectSave() } }
 
     var filmstripFrames: [Frame] {
         filmstripSort.applied(to: frames.filter { filmstripFilter.includes(frameStates[$0.id] ?? .unprocessed) })
@@ -54,7 +66,7 @@ final class Session: CanvasHost {
     /// putting a frame on the canvas is not picking it, which is the whole
     /// reason the export run can walk a batch without eating it. Writable from
     /// a view, this would be a fifth notion of "selected".
-    private(set) var picked: Set<URL> = []
+    private(set) var picked: Set<URL> = [] { didSet { scheduleProjectSave() } }
 
     /// Every picked frame, **in display order**.
     ///
@@ -143,8 +155,11 @@ final class Session: CanvasHost {
     private(set) var pairRightExif: EXIFReadout?
     @ObservationIgnored private var pairExposureTask: Task<Void, Never>?
     @ObservationIgnored private(set) var pairMeterRuns = 0
-    /// `openInService` calls in flight, and what `busy` was before the first.
-    @ObservationIgnored private var openDepth = 0
+    // Reopens, renders and a requested solve can overlap. Each completion
+    // releases only its own work, never another task's busy indicator.
+    private var openDepth = 0
+    private var renderDepth = 0
+    private var solveRequested = false
     /// The engine's last print of the pair and the generation it landed with:
     /// what a frame's print or grade is composed over again.
     @ObservationIgnored private var pairLastRender: (outcome: RenderOutcome, generation: Int)?
@@ -152,7 +167,6 @@ final class Session: CanvasHost {
     /// Whether the canvas is showing a picture cut together from the frames'
     /// own prints (already graded), rather than the engine's one print.
     @ObservationIgnored private var pairShowsComposite = false
-    @ObservationIgnored private var busyBeforeOpen = false
     /// Placement mode on a pair, the drag in flight, and where the engine put
     /// the gates on the strip (normalised to the canvas).
     var pairPlacing = false
@@ -267,7 +281,7 @@ final class Session: CanvasHost {
               // common case does not walk the arithmetic on every drag event.
               // Not under a film edge: the engine sizes the film from the
               // gate then and ignores `film_format_mm` (API-SPEC §13).
-              if Session.recalculateEffectsAfterCrop && !sidecar.params.filmEdge.effective {
+              if (sidecar.params.cropScaleOverride ?? Session.recalculateEffectsAfterCrop) && !sidecar.params.filmEdge.effective {
                   recomputeFilmFormat()
               }
               // With a film edge, or the date alone, the crop is in the
@@ -460,7 +474,9 @@ final class Session: CanvasHost {
     nonisolated static let uiKey = "ui2."
     var inspectorTab: ParametersTab = .film
     private var previousInspectorTab: ParametersTab = .film
-    var rightCollapsed = false
+    var rightCollapsed = false {
+        didSet { if projects != nil && workflow.display.remember { UserDefaults.standard.set(rightCollapsed, forKey: "layout.rightCollapsed") } }
+    }
 
     func showInspector(_ tab: ParametersTab) {
         if inspectorTab != .crop { previousInspectorTab = inspectorTab }
@@ -723,7 +739,7 @@ final class Session: CanvasHost {
     var histogram: [Float] = Array(repeating: 0, count: 1024)
     var hoverValue: SIMD3<Float>?      // encoded RGB under the cursor, for the curve readout
     var status = "Open a folder or an image to begin."
-    var busy = false
+    var busy: Bool { openDepth > 0 || renderDepth > 0 || solveRequested }
     var previewSoft = false            // the canvas shows a stale/interpolated print
     /// Whether the canvas holds the frame at its **own** resolution with
     /// nothing pending — no interpolated print, no render on its way, and no
@@ -977,7 +993,11 @@ final class Session: CanvasHost {
     // Keep sync choices separate from the default scope of a new preset.
     private static let syncKey = uiKey + "sync.items"
     var syncItems: Set<PresetItem> {
-        didSet { clipboardDefaults.set(syncItems.map(\.rawValue).sorted(), forKey: Self.syncKey) }
+        didSet {
+            if clipboardDefaults !== UserDefaults.standard {
+                clipboardDefaults.set(syncItems.map(\.rawValue).sorted(), forKey: Self.syncKey)
+            }
+        }
     }
 
     nonisolated static let clipboardGroupsKey = uiKey + "clipboard.groups"
@@ -1213,19 +1233,22 @@ final class Session: CanvasHost {
     /// one back, so a change that matches what was last agreed on carries no
     /// news and is ignored.
     private var lastSynced: [URL: Sidecar] = [:]
-    // Renamed with the product. The old `com.hanze.spektrafilm` and
-    // `com.hanze.filmify` directories are simply orphaned: this holds
-    // decoded-TIFF caches, which rebuild on demand, so nothing needs
-    // migrating and nothing is lost but disk.
-    nonisolated static let cacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appending(path: "com.hanze.spektralab")
-    nonisolated static var diskCacheRoot: URL { cacheRoot.appending(path: "store") }
+    nonisolated static let cacheRoot = FrameMatterPaths.current.cache
+    nonisolated static let diskCacheRoot: URL = {
+        if let path = UserDefaults.standard.string(forKey: "cache.customParent"),
+           FileManager.default.isWritableFile(atPath: path) {
+            return URL(fileURLWithPath: path).appending(path: "FrameMatter-Cache/store")
+        }
+        return cacheRoot.appending(path: "store")
+    }()
 
     init(renderer: Renderer? = nil, diagnostics: Diagnostics = .shared,
          diskCache: DiskCacheStore? = nil, clipboardDefaults: UserDefaults = .standard) {
         self.clipboardDefaults = clipboardDefaults
         self.clipboardGroups = Self.storedClipboardGroups(in: clipboardDefaults)
-        if let saved = clipboardDefaults.stringArray(forKey: Self.syncKey) {
+        if clipboardDefaults === UserDefaults.standard {
+            self.syncItems = WorkflowPreferences.shared.value.syncItems
+        } else if let saved = clipboardDefaults.stringArray(forKey: Self.syncKey) {
             self.syncItems = Set(saved.compactMap(PresetItem.init(rawValue:)))
         } else {
             self.syncItems = PresetItem.full.subtracting([.perspective, .lensCorrection, .rawInput])
@@ -1264,7 +1287,7 @@ final class Session: CanvasHost {
         }
         scheduler.onBusy = { [weak self] b in
             guard let self else { return }
-            self.busy = b
+            self.renderDepth += b ? 1 : -1
             if b { self.startClock() }
         }
         renderer.onHistogram = { [weak self] h in self?.histogram = h }
@@ -1509,6 +1532,7 @@ final class Session: CanvasHost {
     // MARK: - library
 
     func open(urls: [URL]) {
+        if projects != nil { createProject(urls); return }
         guard !batchExporting else { status = "An export is running."; return }
         // A pair opened by its own file: its folder's filmstrip, with the pair
         // on the canvas.
@@ -1519,9 +1543,14 @@ final class Session: CanvasHost {
             }
             return
         }
-        let files = Library.frames(from: urls)
+        let files = Library.frames(from: urls, recursive: projects != nil && workflow.imports.recursive)
         guard !files.isEmpty else { status = "Nothing openable in the selection."; return }
         let new = FrameOrder.applied(to: Self.withPairs(files))
+        installFrames(new, title: urls.count == 1 ? urls[0].lastPathComponent : "\(files.count) files")
+        if files.count == 1 { click(files[0].id) } else { unloadSelection() }
+    }
+
+    private func installFrames(_ new: [Frame], title: String, records: [URL: Sidecar]? = nil) {
         if let selection, !new.contains(where: { $0.id == selection }) {
             enqueuePrintWriteback(for: selection)
         }
@@ -1530,30 +1559,14 @@ final class Session: CanvasHost {
         filmstripFilter = .all
         filmstripSort = new == FilmstripSort.fileName.applied(to: new) ? .fileName : .manual
         // One read per frame, for both things the library shows of it.
-        let saved = new.map { ($0.id, Sidecar.load(for: $0.id)) }
+        let saved = new.map { ($0.id, records == nil ? loadEdit(for: $0.id) : records?[$0.id]) }
+        projects?.edited = Set(saved.compactMap { $0.1?.hasProjectEdits == true ? $0.0 : nil })
         frameStates = Dictionary(uniqueKeysWithValues: saved.map { ($0.0, $0.1?.state ?? .unprocessed) })
         savedGeometry = Dictionary(uniqueKeysWithValues: saved.map { ($0.0, $0.1?.geometry ?? .default) })
         filmEdgeThumbnails = Set(saved.filter { $0.1?.params.cutsFrame == true }.map(\.0))
-        libraryTitle = urls.count == 1 ? urls[0].lastPathComponent : "\(files.count) files"
+        libraryTitle = title
         renderer.store.removeAll()
-        // A new folder is a new set: whatever was picked belongs to the
-        // library that was open, and carrying it across would leave the batch
-        // holding frames that are no longer in `frames` — which is exactly
-        // what `selectedFrames` maps over, so they would vanish silently and
-        // the count would disagree with the set. Dropped here, at the one
-        // point where `frames` is replaced.
         picked = []
-        // One file is a handoff — Finder's "Open With", a Capture One "Edit
-        // With", a single drop — and it means "develop this". A folder or a
-        // multi-file selection is a session to look through, and the old build
-        // rendered the alphabetically-first frame there, spending seven seconds
-        // and 363 MB on a guess (HANDOFF §2). Now it renders nothing until a
-        // frame is chosen.
-        if files.count == 1 {
-            click(files[0].id)
-        } else {
-            unloadSelection()
-        }
     }
 
     /// Put the session down to nothing selected, keeping `frames`.
@@ -1604,21 +1617,20 @@ final class Session: CanvasHost {
         status = "\(frames.count) frames · pick one in the filmstrip to develop."
     }
 
-    func openPanel() { let urls = Library.chooseFilesOrFolder(); if !urls.isEmpty { open(urls: urls) } }
+    func openPanel() { importPanel() }
     func importPanel() { addToQueue(Library.chooseFilesOrFolder()) }
 
     /// Re-read a frame's sidecar state — used after a reset from the grid.
     func refreshState(for url: URL) {
-        let saved = Sidecar.load(for: url)
+        let saved = loadEdit(for: url)
         frameStates[url] = saved?.state ?? .unprocessed
         savedGeometry[url] = saved?.geometry ?? .default
-        if url == selection { sidecar = Sidecar.load(for: url) ?? Sidecar.newPhoto }
+        if url == selection { sidecar = loadEdit(for: url) ?? Sidecar.newPhoto }
     }
 
     /// The store changed on disk. Adopt the open frame's sidecar when the
-    /// write is not one this session made: the CLI and the MCP server drive
-    /// the same file the window does (§7.9), and until now the canvas only
-    /// read it when the frame was opened.
+    /// write is not one this session made. A project watches only its
+    /// own directory, never the legacy CLI / MCP sidecar for this path.
     ///
     /// The comparison is the **edit**, not the file: `save` stamps `source`
     /// with the frame's identity on the way out, so the copy on disk never
@@ -1630,7 +1642,7 @@ final class Session: CanvasHost {
     /// waiting on a file descriptor and a debounce.
     func sidecarStoreChanged() {
         guard pair == nil, let url = selection,
-              let fresh = Sidecar.load(for: url) else { return }
+              let fresh = loadEdit(for: url) else { return }
         var comparable = fresh
         comparable.source = sidecar.source
         if var agreed = lastSynced[url] {
@@ -1694,7 +1706,7 @@ final class Session: CanvasHost {
             let start = selection.flatMap { visible.firstIndex(of: $0) } ?? 0
             replacement = visible.dropFirst(start).first { !removing.contains($0) }
                 ?? visible.prefix(start).last { !removing.contains($0) }
-            flushSave()
+            guard flushSave() || projects == nil else { return }
             unloadSelection()
             undoStack.removeAll()
             undoPairs.removeAll()
@@ -1704,6 +1716,7 @@ final class Session: CanvasHost {
             activeDevelopPresetID = nil
         }
         frames.removeAll { removing.contains($0.id) }
+        projects?.missing.removeAll { removing.contains($0) }
         picked.subtract(removing)
         filmEdgeThumbnails.subtract(removing)
         if let draggedFrame, removing.contains(draggedFrame) { self.draggedFrame = nil }
@@ -1743,6 +1756,13 @@ final class Session: CanvasHost {
     /// Clicking outside the set starts a new single-photo selection.
     func click(_ url: URL, command: Bool = false) {
         guard !batchExporting else { return }
+        if let projects, projects.active != nil, !HalfFramePair.isPair(url),
+           !FileManager.default.fileExists(atPath: url.path) {
+            if !projects.missing.contains(url) { projects.missing.append(url) }
+            locatePhoto(url)
+            return
+        }
+        if projects?.missing.contains(url) == true { projects?.missing.removeAll { $0 == url } }
         if command, selection != nil {
             togglePick(url)
             return
@@ -1793,8 +1813,11 @@ final class Session: CanvasHost {
     }
 
     func select(_ url: URL) {
+        if let projects, projects.active == nil || !frames.contains(where: { $0.id == url }) { return }
+        do { _ = try checkedProjectEdit(for: url) }
+        catch { projects?.message = error.localizedDescription; return }
         guard url != selection || decoded == nil else { return }
-        flushSave()
+        guard flushSave() || projects == nil else { return }
         renderer.store.dropIdleScratch()
         if let leaving = selection, leaving != url {
             enqueuePrintWriteback(for: leaving)
@@ -1802,6 +1825,14 @@ final class Session: CanvasHost {
         reopenTask?.cancel(); reopenTask = nil
         loadTask?.cancel()
         loadingGeneration = nil
+        if projects != nil {
+            let view = workflow.display
+            renderer.nextView = (selection != nil && view.keepZoom && !renderer.viewport.isFit)
+                ? (renderer.viewport.zoomFraction, view.keepCenter ? renderer.viewport.normalised(atView: CGPoint(
+                    x: renderer.viewport.viewport.width / 2, y: renderer.viewport.viewport.height / 2)) : nil)
+                : (nil, nil)
+            if !workflow.editing.rememberPanel && !batchExporting && inspectorTab != .crop { inspectorTab = .film }
+        }
         selection = url
         clearLatitudeCanvas()
         printOnCanvas = nil
@@ -1820,12 +1851,12 @@ final class Session: CanvasHost {
         developTask?.cancel(); developTask = nil
         renderer.dropFullRender()
         activeDevelopPresetID = nil
-        let saved = Sidecar.load(for: url)
+        let saved = loadEdit(for: url)
         sidecar = saved ?? Sidecar.newPhoto
         lastSynced[url] = saved
         // The file this frame's edits live in: from here on, a write made
         // outside this window reaches the canvas (issue #29).
-        sidecarWatch.watch(Sidecar.url(for: url))
+        sidecarWatch.watch(editURL(for: url))
         // Except a frame with an edit the engine has not rendered — a paste
         // made while another frame was on the canvas (RFC-027 §4). That edit
         // asked for a develop as surely as a slider does, and without one the
@@ -2336,6 +2367,12 @@ final class Session: CanvasHost {
             status = "\(url.lastPathComponent)  ·  restored print"
             return
         }
+        // A finished project edit must outlive both caches. A display-only
+        // preview cannot stand in for its print when returning to the project.
+        guard !Task.isCancelled, selection == url else { return }
+        if projects?.active != nil, sidecar.state == .processed, !noFilm, printOnCanvas != url {
+            wantsDevelop = true
+        }
         if !requiresDecode, !wantsDevelop, let picture = await displayPicture(for: url, settings: settings) {
             guard !Task.isCancelled, selection == url else { return }
             displayCacheHitCount += 1
@@ -2681,21 +2718,9 @@ final class Session: CanvasHost {
             return nil
         }
         status = "Developing…"
-        // Preserved rather than cleared: Solve sets it around the develop *and*
-        // the solve that follows, and clearing it here would open a window in
-        // which the button looks ready while the engine is still working.
-        // Counted, not saved-and-restored per call: a develop that starts while
-        // a cancelled one is still unwinding saw `busy` already true, and the
-        // two restores then left it true for good -- the clock counted with
-        // the engine idle (a pair with Film Edge switched on, 2026-10-03).
-        if openDepth == 0 { busyBeforeOpen = busy }
         openDepth += 1
-        busy = true
         startClock()
-        defer {
-            openDepth -= 1
-            if openDepth == 0 { busy = busyBeforeOpen }
-        }
+        defer { openDepth -= 1 }
         do {
             var r: OpenResponse
             var framing: String?
@@ -3067,13 +3092,12 @@ final class Session: CanvasHost {
 
     /// Empty it. Everything here can be remade from the original files, which
     /// is why this needs no confirmation and why the caption says so.
-    func clearDiskCacheNow() {
-        guard let diskCache else { return }
-        Task { [weak self] in
-            try? await diskCache.clearAll()
-            let bytes = (try? await diskCache.totalBytes()) ?? 0
-            await MainActor.run { self?.diskCacheBytes = bytes }
-        }
+    func clearDiskCacheNow() async throws -> UInt64 {
+        guard let diskCache else { return 0 }
+        let before = try await diskCache.totalBytes()
+        try await diskCache.clearAll()
+        diskCacheBytes = try await diskCache.totalBytes()
+        return before - min(before, diskCacheBytes)
     }
 
     nonisolated static func removeLegacyLinearCache() {
@@ -3143,7 +3167,7 @@ final class Session: CanvasHost {
     func frameOrderChanged() {
         draggedFrame = nil
         guard filmstripSort == .manual, !batchExporting else { return }
-        FrameOrder.save(frames.map(\.id))
+        if projects == nil { FrameOrder.save(frames.map(\.id)) }
     }
 
     /// Ignore a thumbnail released over its own window. Finder drops, the
@@ -3157,24 +3181,40 @@ final class Session: CanvasHost {
 
     func addToQueue(_ urls: [URL]) {
         guard !urls.isEmpty, !batchExporting else { return }
-        guard !frames.isEmpty else { open(urls: urls); return }
+        guard !frames.isEmpty || projects?.active != nil else { open(urls: urls); return }
 
-        let files = Library.frames(from: urls)
+        let files = Library.frames(from: urls, recursive: projects != nil && workflow.imports.recursive)
         let pairs = urls.filter { HalfFramePair.isPair($0) && HalfFramePair.load($0) != nil }
         guard !files.isEmpty || !pairs.isEmpty else {
             status = L("No supported photos found.", zh: "未找到可导入的照片。")
             return
         }
         var seen = Set(frames.map { $0.id.standardizedFileURL })
-        let incoming = Self.withPairs(files) + pairs.map { Frame(id: $0) }
+        var incoming = Self.withPairs(files) + pairs.map { Frame(id: $0) }
+        let inputCount = incoming.count
+        if let projects, let id = projects.active?.id {
+            // Seeding a duplicate would silently change a previously untouched photo.
+            incoming.removeAll { frame in
+                let key = HalfFramePair.isPair(frame.id) ? projects.pairs(id).appending(path: frame.id.lastPathComponent) : frame.id
+                return seen.contains(key.standardizedFileURL)
+            }
+            do { incoming = try importedFrames(incoming, into: id, library: projects) }
+            catch { projects.message = error.localizedDescription; return }
+        }
         let additions = incoming.filter { seen.insert($0.id.standardizedFileURL).inserted }
+        if projects != nil, additions.count < inputCount, workflow.imports.warnDuplicate {
+            let count = inputCount - additions.count
+            importNotice = L("Skipped \(count) duplicates", zh: "已跳过 \(count) 张重复照片")
+        }
         if !additions.isEmpty {
             // Freeze the visible sort before appending. Don't write a partial
             // queue back as the folder's saved drag order.
             frames = filmstripSort.applied(to: frames) + additions
             filmstripSort = .manual
             for frame in additions {
-                let saved = Sidecar.load(for: frame.id)
+                let saved = loadEdit(for: frame.id)
+                if saved != nil { projects?.active?.recorded?.insert(frame.id) }
+                if saved?.hasProjectEdits == true { projects?.edited.insert(frame.id) }
                 frameStates[frame.id] = saved?.state ?? .unprocessed
                 savedGeometry[frame.id] = saved?.geometry ?? .default
                 if saved?.params.cutsFrame == true { filmEdgeThumbnails.insert(frame.id) }
@@ -3187,8 +3227,14 @@ final class Session: CanvasHost {
 
         // One photo opens immediately. A batch or an existing multi-selection
         // keeps the current canvas and sync source intact.
+        if projects != nil && !workflow.imports.selectNew { return }
+        if projects != nil, picked.count <= 1, (selection == nil || additions.count == 1), let first = additions.first {
+            click(first.id)
+            return
+        }
+        if projects != nil { return }
         if picked.count <= 1, files.count + pairs.count == 1,
-           let url = files.first?.id ?? pairs.first,
+           let url = files.first?.id ?? incoming.first?.id,
            let frame = frames.first(where: { $0.id.standardizedFileURL == url.standardizedFileURL }) {
             if !filmstripFilter.includes(frameStates[frame.id] ?? .unprocessed) { filmstripFilter = .all }
             if frame.id != selection { click(frame.id) }
@@ -3279,17 +3325,26 @@ final class Session: CanvasHost {
 
     private func scheduleSave() {
         saveTask?.cancel()
+        let seconds = projects == nil ? 0 : workflow.imports.seconds
         saveTask = Task {
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: .milliseconds(seconds == 0 ? 500 : seconds * 1000))
             guard !Task.isCancelled else { return }
             flushSave()
         }
     }
 
-    func flushSave() {
+    @discardableResult func flushSave() -> Bool {
+        if agentReadOnly { return true }
         saveTask?.cancel()
-        guard let url = selection else { return }
-        if (try? sidecar.save(for: url)) != nil {
+        guard let url = selection else { return true }
+        do {
+            // Closing a project can beat the very first render. Restore the
+            // requested print even when no finished texture has landed yet.
+            if projects?.active != nil, wantsDevelop, sidecar.state == .unprocessed {
+                sidecar.state = .stale
+                frameStates[url] = .stale
+            }
+            try saveEdit(sidecar, for: url)
             // What a reader of the file will see, not what was in memory: the
             // codec is not an identity for every field (a nil date-back
             // `camera` reads back as 135), and `sidecarStoreChanged` compares
@@ -3299,9 +3354,13 @@ final class Session: CanvasHost {
             var written = (try? JSONDecoder().decode(Sidecar.self, from: JSONEncoder().encode(sidecar))) ?? sidecar
             written.source = Sidecar.identity(of: url)
             lastSynced[url] = written
+        } catch {
+            projects?.message = error.localizedDescription
+            return false
         }
         savedGeometry[url] = sidecar.geometry
         if sidecar.params.cutsFrame { filmEdgeThumbnails.insert(url) } else { filmEdgeThumbnails.remove(url) }
+        return true
     }
 
     // MARK: - white balance
@@ -3840,7 +3899,7 @@ final class Session: CanvasHost {
     /// out of a 3:2 135 frame — a 24 × 24 mm square of the same negative,
     /// whose grain should not change — came out 1.5× coarser.
     var cropScale: Double {
-        guard Session.recalculateEffectsAfterCrop,
+        guard (sidecar.params.cropScaleOverride ?? Session.recalculateEffectsAfterCrop),
               let size = decoded?.pixelSize, size.width > 0, size.height > 0 else { return 1 }
         let (w, h) = physicalFrame
         guard w > 0, h > 0 else { return 1 }
@@ -3853,7 +3912,7 @@ final class Session: CanvasHost {
     private var physicalFrame: (Double, Double) {
         guard let size = decoded?.pixelSize, size.width > 0, size.height > 0 else { return (0, 0) }
         var w = Double(size.width), h = Double(size.height)
-        if Session.recalculateEffectsAfterCrop {
+        if (sidecar.params.cropScaleOverride ?? Session.recalculateEffectsAfterCrop) {
             let c = sidecar.geometry.crop
             w *= c.width; h *= c.height
         }
@@ -4425,19 +4484,45 @@ final class Session: CanvasHost {
     /// Sync takes a fresh snapshot, never the older clipboard. The source is
     /// left alone (in particular its fitted Scene Placement and undo history).
     /// Offline targets use the same sidecar/cache path as a settings paste.
+    struct SyncFailure {
+        let source: URL
+        let project: UUID?
+        let snapshot: DevelopPreset
+        let errors: [URL: String]
+    }
+
+    var syncFailure: SyncFailure?
+
     func syncSettings() {
         guard canSyncSettings, let source = selection else { return }
         let snapshot = DevelopPreset(name: source.lastPathComponent, source: sidecar, items: syncItems)
+        sync(snapshot, from: source, to: syncTargets)
+    }
+
+    func retryFailedSync() {
+        guard let failure = syncFailure, !batchExporting else { return }
+        guard failure.project == projects?.active?.id, failure.source == selection else {
+            syncFailure = nil
+            return
+        }
+        let targets = frames.map(\.id).filter { failure.errors[$0] != nil && $0 != selection }
+        sync(failure.snapshot, from: failure.source, to: targets)
+    }
+
+    private func sync(_ snapshot: DevelopPreset, from source: URL, to targets: [URL]) {
+        var written = 0
+        var errors = [URL: String]()
         let clip = snapshot.clip
-        var written = 0, failed = 0
-        for url in syncTargets {
+        for url in targets {
             switch pasteOffline(clip, to: url, preset: snapshot) {
             case .written: written += 1
-            case .failed: failed += 1
+            case .failed: errors[url] = lastError ?? L("Could not save edits.", zh: "无法保存编辑记录。")
             case .unchanged: break
             }
         }
-        status = failed > 0 ? String(format: L(.clipSyncResult), written, failed)
+        syncFailure = errors.isEmpty ? nil : SyncFailure(source: source, project: projects?.active?.id,
+                                                        snapshot: snapshot, errors: errors)
+        status = !errors.isEmpty ? String(format: L(.clipSyncResult), written, errors.count)
             : written > 0 ? String(format: L(.clipSyncDone), written)
             : L(.clipSyncNothing)
     }
@@ -4470,10 +4555,43 @@ final class Session: CanvasHost {
                 NSLocalizedDescriptionKey: L("A preset already has that name.", zh: "已有同名预设，请换一个名称。")
             ])
         }
-        let preset = DevelopPreset(name: name, source: sidecar)
+        let preset = DevelopPreset(name: name, source: sidecar, items: WorkflowPreferences.shared.value.presetItems)
         let data = try JSONEncoder().encode(preset)
         clipboardDefaults.set(data, forKey: Self.presetPrefix + preset.id.uuidString)
         reloadDevelopPresets()
+    }
+
+    func importDevelopPresets(_ data: Data) throws -> Int {
+        let decoder = JSONDecoder()
+        let items = try (try? decoder.decode([DevelopPreset].self, from: data))
+            ?? [decoder.decode(DevelopPreset.self, from: data)]
+        guard !items.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        reloadDevelopPresets()
+        var ids = Set(developPresets.map(\.id))
+        var names = Dictionary(grouping: developPresets, by: { $0.category ?? "" })
+            .mapValues { $0.map(\.name) }
+        // Resolve conflicts against the library AND earlier rows before writing any row.
+        let pending = try items.map { item -> (String, Data) in
+            var preset = item
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            while ids.contains(preset.id) || clipboardDefaults.object(forKey: Self.presetPrefix + preset.id.uuidString) != nil {
+                preset.id = UUID()
+            }
+            ids.insert(preset.id)
+            let category = item.category ?? ""
+            preset.name = name
+            var suffix = 1
+            while names[category]?.contains(where: { $0.localizedCaseInsensitiveCompare(preset.name) == .orderedSame }) == true {
+                suffix += 1
+                preset.name = name + " \(suffix)"
+            }
+            names[category, default: []].append(preset.name)
+            return (Self.presetPrefix + preset.id.uuidString, try JSONEncoder().encode(preset))
+        }
+        for (key, value) in pending { clipboardDefaults.set(value, forKey: key) }
+        reloadDevelopPresets()
+        return pending.count
     }
 
     func storeDevelopPreset(_ preset: DevelopPreset) throws {
@@ -4600,13 +4718,19 @@ final class Session: CanvasHost {
     private enum SettingsWriteResult { case unchanged, written, failed }
 
     private func pasteOffline(_ clip: SettingsClip, to url: URL, preset: DevelopPreset? = nil) -> SettingsWriteResult {
-        let current = Sidecar.load(for: url) ?? Sidecar.newPhoto
+        let current: Sidecar
+        do {
+            current = try (projects == nil ? loadEdit(for: url) : checkedProjectEdit(for: url)) ?? .newPhoto
+        } catch {
+            noteFailure(error, operation: "paste", frame: url.lastPathComponent)
+            return .failed
+        }
         var next = preset?.applied(to: current, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased())) ?? clip.applied(to: current, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
         guard next != current || (clip.groups.contains(.filmAndPaper) && current.state == .unprocessed)
         else { return .unchanged }
         next.state = .stale
         do {
-            try next.save(for: url)
+            try saveEdit(next, for: url)
         } catch {
             noteFailure(error, operation: "paste", frame: url.lastPathComponent)
             return .failed
@@ -4623,7 +4747,7 @@ final class Session: CanvasHost {
     /// still only decoded, pressing it *is* the develop, and the solve lands
     /// on top of the session that develop made.
     var canSolve: Bool {
-        serviceReady && serviceBlocked == nil && selection != nil && !busy
+        serviceReady && serviceBlocked == nil && selection != nil && !solveRequested && (!busy || decodeIsStale)
     }
 
     /// Ask the engine to solve this frame: auto-exposure **and** the enlarger
@@ -4642,17 +4766,22 @@ final class Session: CanvasHost {
         guard serviceReady, selection != nil else {
             status = "The render service is not running."; return
         }
-        guard !busy else { return }
+        // A pending decode supersedes the old render. Join the latest decode
+        // instead of dropping a Solve pressed during that render.
+        guard canSolve, let frame = selection else { return }
+        let projectID = projects?.active?.id
         wantsDevelop = true
-        busy = true
+        solveRequested = true
         startClock()
         status = "Solving…"
         Task {
-            defer { busy = false; solving = false }
+            defer { solveRequested = false; solving = false }
+            guard frame == selection, projectID == projects?.active?.id else { return }
             do {
                 // On a frame that is still only decoded, Solve is also the
                 // develop — and the session it returns is the one to solve.
-                guard let sid = await ensureDeveloped(), serviceSessionID == sid else { return }
+                guard let sid = await ensureDeveloped(), serviceSessionID == sid,
+                      frame == selection, projectID == projects?.active?.id else { return }
                 solving = true
                 try await solveFilterPack(sessionID: sid)
                 guard serviceSessionID == sid else { return }
@@ -4831,7 +4960,12 @@ final class Session: CanvasHost {
 
     // MARK: - reset helpers
 
-    func resetParams() { params = .newPhoto }
+    func resetParams() {
+        var defaults = FilmParams.newPhoto
+        defaults.blueOverride = params.blueOverride
+        defaults.cropScaleOverride = params.cropScaleOverride
+        params = defaults
+    }
     func resetAdjustments() { adjustments = Adjustments(enabled: adjustments.enabled) }
 }
 
@@ -4908,7 +5042,7 @@ func canvasLog(_ message: @autoclosure () -> String) {
     }
 }
 
-extension Notification.Name { static let thumbnailUpdated = Notification.Name("thumbnailUpdated") }
+extension Notification.Name { static let thumbnailUpdated = Notification.Name("FrameMatter.thumbnailUpdated") }
 
 extension EngineClient {
     func set(onTermination: @escaping @Sendable (String) -> Void) { self.onTermination = onTermination }
@@ -4988,7 +5122,7 @@ extension Session {
         var changed = false
         for side in HalfFramePair.Side.allCases {
             guard var hole = p[side] else { continue }
-            let own = Sidecar.load(for: hole.url)
+            let own = loadEdit(for: hole.url)
             let decode = own?.decode ?? hole.decode, geometry = own?.geometry ?? hole.geometry
             if decode != hole.decode || geometry != hole.geometry {
                 hole.decode = decode; hole.geometry = geometry
@@ -5035,7 +5169,7 @@ extension Session {
     func newPair() {
         guard canMakePair else { return }
         let picks = Array(selectedFrames.filter { !HalfFramePair.isPair($0) }.prefix(2))
-        let own = picks.first.flatMap { $0 == selection ? sidecar : Sidecar.load(for: $0) }
+        let own = picks.first.flatMap { $0 == selection ? sidecar : loadEdit(for: $0) }
         // A landscape first frame is the camera turned: the holes are stacked.
         let size = picks.first.flatMap(Self.pixelSize(of:)) ?? .zero
         makePair(first: picks.first, second: picks.count > 1 ? picks[1] : nil, look: own,
@@ -5043,8 +5177,15 @@ extension Session {
     }
 
     nonisolated static func hole(for frame: URL) -> HalfFramePair.Hole {
+        hole(for: frame, own: Sidecar.load(for: frame))
+    }
+
+    private func projectHole(for frame: URL) -> HalfFramePair.Hole {
+        Self.hole(for: frame, own: loadEdit(for: frame))
+    }
+
+    nonisolated private static func hole(for frame: URL, own: Sidecar?) -> HalfFramePair.Hole {
         var hole = HalfFramePair.Hole(url: frame)
-        let own = Sidecar.load(for: frame)
         hole.decode = own?.decode ?? Sidecar.newPhoto.decode
         hole.geometry = own?.geometry ?? .default
         return hole
@@ -5053,11 +5194,11 @@ extension Session {
     /// Delete a pair: its file and its own settings. The frames it showed
     /// are untouched — a pair references frames, it does not own them.
     func deletePair(_ url: URL) {
-        guard HalfFramePair.isPair(url), !batchExporting else { return }
+        guard HalfFramePair.isPair(url), !batchExporting, projects == nil || frames.contains(where: { $0.id == url }) else { return }
         remove(url)
         if pair != nil, selection == nil { pair = nil }
         try? FileManager.default.removeItem(at: url)
-        Sidecar.remove(for: url)
+        removeEdit(for: url)
     }
 
     /// The filmstrip's picture of the pair, from its frames' own previews,
@@ -5121,7 +5262,7 @@ extension Session {
     }
 
     func setHole(_ side: HalfFramePair.Side, to frame: URL?) {
-        updatePair(step: true) { $0[side] = frame.map(Self.hole(for:)) }
+        updatePair(step: true) { $0[side] = frame.map(projectHole(for:)) }
         resetPlacement(of: side)
         if frame != nil { pairLayer = side == .left ? .left : .right }
     }
@@ -5524,9 +5665,9 @@ extension Session {
             // The frame's own crop and turn come with it (`Hole.geometry`),
             // so a half frame entered from its Film Edge crop sits under the
             // hole exactly as it was framed.
-            p.left = Self.hole(for: first)
+            p.left = projectHole(for: first)
         }
-        p.right = second.map(Self.hole(for:))
+        p.right = second.map(projectHole(for:))
         var look = Sidecar.newPhoto
         if let own { look.params = own.params }
         look.params.autoExposure = false
@@ -5542,10 +5683,10 @@ extension Session {
         look.params.dateBack.textB = ""
         p.onStrip = look.params.filmEdge.active
         look.state = .stale
-        let url = HalfFramePair.newURL(in: folder)
+        let url = HalfFramePair.newURL(in: folder, storeDirectory: projectPairs ?? HalfFramePair.storeDirectory)
         do {
             try p.save(to: url)
-            try look.save(for: url)
+            try saveEdit(look, for: url)
         } catch {
             noteFailure(error, operation: "pair", frame: url.lastPathComponent)
             return
@@ -5846,10 +5987,10 @@ extension Session {
     /// every pair and by itself), then the piece is laid out again.
     func setFocusDecode(_ decode: DecodeSettings) {
         guard let side = focusSide, let hole = pair?[side], decode != hole.decode else { return }
-        var own = Sidecar.load(for: hole.url) ?? Sidecar.newPhoto
+        var own = loadEdit(for: hole.url) ?? Sidecar.newPhoto
         own.decode = decode
         if own.state == .processed { own.state = .stale }
-        do { try own.save(for: hole.url) } catch {
+        do { try saveEdit(own, for: hole.url) } catch {
             noteFailure(error, operation: "pair", frame: hole.url.lastPathComponent)
             return
         }
@@ -6058,5 +6199,309 @@ extension Session {
         applyRender(RenderOutcome(response: outcome.response, texture: composite ?? base,
                                   progress: outcome.progress),
                     generation: generation, composed: true)
+    }
+}
+
+// MARK: - Local projects (interactive app only; CLI and snapshots keep the legacy store)
+
+extension Session {
+    var canChangeProject: Bool { !batchExporting && exportProgress == nil }
+
+    private var projectPairs: URL? {
+        guard let projects, let id = projects.active?.id else { return nil }
+        return projects.pairs(id)
+    }
+
+    func editURL(for url: URL) -> URL {
+        guard let projects, let id = projects.active?.id else { return Sidecar.url(for: url) }
+        return projects.editURL(url, in: id)
+    }
+
+    func loadEdit(for url: URL) -> Sidecar? {
+        guard projects != nil else { return Sidecar.load(for: url, migrate: !agentReadOnly) }
+        do { return try checkedProjectEdit(for: url) }
+        catch { projects?.message = error.localizedDescription; return nil }
+    }
+
+    func checkedProjectEdit(for url: URL) throws -> Sidecar? {
+        guard let projects, let project = projects.active else { return nil }
+        return try project.readEdit(url, root: projects.root)
+    }
+
+    private func saveEdit(_ edit: Sidecar, for url: URL) throws {
+        guard !agentReadOnly else { throw CocoaError(.fileWriteNoPermission) }
+        guard let projects else { return try edit.save(for: url) }
+        guard let id = projects.active?.id else { throw CocoaError(.fileNoSuchFile) }
+        let previous = try checkedProjectEdit(for: url)
+        try edit.save(for: url, destination: projects.editURL(url, in: id), offlineSource: previous?.source)
+        if projects.active?.recorded?.insert(url).inserted == true { scheduleProjectSave() }
+        lastProjectSave = Date()
+        let edited = edit.hasProjectEdits
+        if edited, projects.active?.lastEdited != url,
+           lastSynced[url]?.params != edit.params || lastSynced[url]?.adjustments != edit.adjustments ||
+           lastSynced[url]?.decode != edit.decode || lastSynced[url]?.geometry != edit.geometry {
+            projects.active?.lastEdited = url
+            scheduleProjectSave()
+        }
+        if edited != projects.edited.contains(url) {
+            if edited { projects.edited.insert(url) } else { projects.edited.remove(url) }
+            scheduleProjectSave()
+        }
+    }
+
+    func removeEdit(for url: URL) {
+        guard !agentReadOnly else { return }
+        guard let projects else { return Sidecar.remove(for: url) }
+        guard projects.active != nil else { return }
+        do { try saveEdit(.newPhoto, for: url) } catch { projects.message = error.localizedDescription }
+    }
+
+    private func scheduleProjectSave() {
+        guard let id = projects?.active?.id, !batchExporting else { return }
+        projectSaveTask?.cancel()
+        projectSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self, !self.batchExporting, self.projects?.active?.id == id else { return }
+            self.saveProject()
+        }
+    }
+
+    @discardableResult func saveProject() -> Bool {
+        projectSaveTask?.cancel()
+        guard let projects, var p = projects.active else { return true }
+        p.files = frames.map(\.id)
+        // Keep the last position while an external drive is disconnected.
+        let offline = p.current.flatMap { projects.missing.contains($0) ? $0 : nil }
+        p.current = selection ?? offline.flatMap { p.files.contains($0) ? $0 : nil }
+        p.picked = picked.intersection(p.files)
+        p.sort = filmstripSort
+        p.filter = filmstripFilter
+        p.modified = Date()
+        p.edited = projects.edited.intersection(p.files).count
+        if let last = p.lastEdited, !p.files.contains(last) { p.lastEdited = nil }
+        if let cover = p.cover, !p.files.contains(cover) { p.cover = nil }
+        do {
+            try projects.write(p)
+            projects.active = p
+            lastProjectSave = Date()
+            return true
+        } catch {
+            projects.message = error.localizedDescription
+            return false
+        }
+    }
+
+    enum QuitChoice { case retry, cancel, discard }
+
+    /// Ask before AppKit commits to termination. Never rotate from an incomplete save.
+    func prepareToQuit(onFailure: (String) -> QuitChoice) -> Bool {
+        guard !batchExporting, exportProgress == nil else { return false }
+        guard let projects, projects.active != nil else { return true }
+        while !flushSave() || !saveProject() {
+            let issue = projects.message ?? L("Could not save this project.", zh: "无法保存当前项目。")
+            projects.message = nil
+            switch onFailure(issue) {
+            case .retry: continue
+            case .cancel: return false
+            case .discard: return true
+            }
+        }
+        projects.backupBeforeClosing()
+        return true
+    }
+
+    @discardableResult func leaveProject() -> Bool {
+        guard canChangeProject, let projects else { return false }
+        guard projects.active != nil else { return true }
+        guard flushSave(), saveProject() else { return false }
+        projects.backupBeforeClosing()
+        endProjectSession()
+        projects.refresh()
+        return true
+    }
+
+    private func endProjectSession() {
+        syncFailure = nil
+        lastProjectSave = nil
+        importNotice = nil
+        projects?.active = nil
+        projects?.missing = []
+        projects?.edited = []
+        projectSaveTask?.cancel()
+        saveTask?.cancel()
+        reopenTask?.cancel()
+        reopenTask = nil
+        pairExposureTask?.cancel()
+        pairComposeTask?.cancel()
+        pairPlacementTask?.cancel()
+        if tool == .crop { cancelCrop() }
+        endPointPreview()
+        unloadSelection()
+        frames = []
+        picked = []
+        frameStates = [:]
+        savedGeometry = [:]
+        filmEdgeThumbnails = []
+        lastSynced = [:]
+        undoStack = []
+        undoPairs = []
+        redoStack = []
+        redoPairs = []
+        redoURL = nil
+        activeDevelopPresetID = nil
+        draggedFrame = nil
+        libraryTitle = ""
+        renderer.store.removeAll()
+        ThumbnailCache.shared.clear()
+        lastUndoAt = .distantPast
+        wbPickerActive = false
+        curvePickerActive = false
+        printOnCanvas = nil
+        pairDrag = nil
+        pairPicker = nil
+        pairPlacing = false
+        sidecar = .newPhoto
+    }
+
+    func createProject(_ urls: [URL]) {
+        guard let projects, canChangeProject, !urls.isEmpty else { return }
+        let files = Library.frames(from: urls, recursive: projects != nil && workflow.imports.recursive)
+        let pairs = urls.filter { HalfFramePair.load($0) != nil }
+        guard !files.isEmpty || !pairs.isEmpty else {
+            projects.message = L("No supported photos found.", zh: "未找到可导入的照片。")
+            return
+        }
+        guard leaveProject() else { return }
+        let format = DateFormatter()
+        format.dateFormat = "yyyy-MM-dd HH.mm"
+        let base = urls.count == 1 ? urls[0].lastPathComponent : format.string(from: Date())
+        var p = PhotoProject(name: base)
+        var n = 2
+        while projects.recent.contains(where: { $0.name == p.name }) { p.name = "\(base) \(n)"; n += 1 }
+        do {
+            let incoming = Self.withPairs(files) + pairs.map { Frame(id: $0) }
+            let imported = try importedFrames(incoming, into: p.id, library: projects)
+            guard !imported.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            p.files = FrameOrder.applied(to: imported).map(\.id)
+            p.sort = p.files == p.files.sorted(by: FrameOrder.byName) ? .fileName : .manual
+            if workflow.imports.queue != .fileName || p.sort != .manual {
+                p.sort = workflow.imports.queue
+                p.files = p.sort.applied(to: imported).map(\.id)
+            }
+            if workflow.imports.selectNew { p.current = p.files.first }
+            try projects.write(p)
+            enterProject(p)
+        } catch { projects.message = error.localizedDescription }
+    }
+
+    func enterProject(_ p: PhotoProject) {
+        guard let projects, projects.active == nil, canChangeProject else { return }
+        var p = p
+        var records = [URL: Sidecar]()
+        do {
+            try p.indexLegacyEdits(root: projects.root)
+            try p.validateReferences()
+            for url in p.files {
+                records[url] = try p.readEdit(url, root: projects.root)
+            }
+            guard records.values.filter(\.hasProjectEdits).count >= p.edited else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        } catch {
+            projects.message = L("Project not opened. Check the originals and edits or restore a backup.",
+                                 zh: "项目未打开。请检查原片和编辑记录，或从备份恢复。") + "\n" + error.localizedDescription
+            return
+        }
+        p.recorded = (p.recorded ?? []).union(records.keys)
+        projects.active = p
+        syncItems = workflow.syncItems
+        sidecarWatch.start(directory: projects.edits(p.id)) { [weak self] in self?.sidecarStoreChanged() }
+        installFrames(p.files.map { Frame(id: $0) }, title: p.name, records: records)
+        filmstripFilter = p.filter
+        filmstripSort = p.sort
+        picked = p.picked.intersection(p.files)
+        projects.missing = p.files.filter { !HalfFramePair.isPair($0) && !FileManager.default.fileExists(atPath: $0.path) }
+        if workflow.imports.warnMissing, !projects.missing.isEmpty {
+            importNotice = L("\(projects.missing.count) originals missing · Settings → Storage", zh: "\(projects.missing.count) 张原片丢失，可在设置的存储与数据中重新关联")
+        }
+        let first = filmstripSort.applied(to: frames).first {
+            !projects.missing.contains($0.id) && filmstripFilter.includes(frameStates[$0.id] ?? .unprocessed)
+        }?.id
+        let offline = p.current.map(projects.missing.contains) ?? false
+        let redirect = workflow.imports.first || offline
+        if let current = redirect ? first : p.current {
+            if redirect && !picked.contains(current) { picked = [] }
+            picked.insert(current)
+            select(current)
+        } else {
+            status = L("Select a photo to edit.", zh: "从下方选择一张照片开始编辑。")
+        }
+        saveProject()
+    }
+
+    func locatePhoto(_ old: URL) {
+        let panel = NSOpenPanel()
+        panel.message = L("Locate the original for \(old.lastPathComponent)", zh: "重新关联原片 \(old.lastPathComponent)")
+        panel.prompt = L("Relink", zh: "重新关联")
+        panel.allowedContentTypes = [.image, .rawImage]
+        if panel.runModal() == .OK, let url = panel.url { relink(old, to: url) }
+    }
+
+    func relink(_ old: URL, to new: URL) {
+        relinkBatch([old: new], focus: new)
+    }
+
+    func relinkBatch(_ changes: [URL:URL], focus: URL? = nil) {
+        guard let projects, canChangeProject, !changes.isEmpty, flushSave(), saveProject(),
+              var p = projects.active, Set(changes.keys).isSubset(of: Set(projects.missing)),
+              Set(changes.values.map(\.standardizedFileURL)).count == changes.count else { return }
+        let occupied = Set(p.archivedFiles.map(\.standardizedFileURL))
+        let fm = FileManager.default
+        var added = [URL]()
+        var previousPairs = [URL: Data]()
+        do {
+            for (old, new) in changes.sorted(by: { $0.key.path < $1.key.path }) {
+                let dest = projects.editURL(new, in: p.id)
+                guard !HalfFramePair.isPair(old), !occupied.contains(new.standardizedFileURL),
+                      Library.frames(at: new).first?.id == new,
+                      !fm.fileExists(atPath: dest.path) else { throw CocoaError(.fileWriteFileExists) }
+                let edit = try checkedProjectEdit(for: old) ?? .newPhoto
+                try edit.source?.verifyOriginal(new)
+                try edit.save(for: new, destination: dest)
+                added.append(dest)
+                p.recorded?.insert(old)
+            }
+            for url in p.archivedFiles where HalfFramePair.isPair(url) {
+                let original = try Data(contentsOf: url)
+                guard var pair = HalfFramePair.load(url) else { throw CocoaError(.fileReadCorruptFile) }
+                var changed = false
+                for side in HalfFramePair.Side.allCases {
+                    if let old = pair[side]?.url, let new = changes[old] {
+                        pair[side]?.path = new.path
+                        changed = true
+                    }
+                }
+                if changed {
+                    try pair.save(to: url)
+                    previousPairs[url] = original
+                }
+            }
+            p.replaceURLs(changes)
+            if let focus { p.current = focus; p.picked = [focus] }
+            try projects.write(p)
+            endProjectSession()
+            enterProject(p)
+        } catch {
+            var failures = [String]()
+            for (url, data) in previousPairs {
+                do { try data.write(to: url, options: .atomic) }
+                catch { failures.append(url.lastPathComponent) }
+            }
+            for url in added {
+                do { try fm.removeItem(at: url) }
+                catch { failures.append(url.lastPathComponent) }
+            }
+            projects.message = ([error.localizedDescription] + failures).joined(separator: "\n")
+        }
     }
 }

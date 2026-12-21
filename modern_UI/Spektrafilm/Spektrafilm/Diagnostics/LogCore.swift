@@ -312,20 +312,12 @@ struct LogRing: Sendable {
 
 // MARK: - sinks
 
-/// A destination for a formatted line. `append` must not block: the file sink
-/// hops to its own queue, and the `os_log` sink writes to a memory buffer the
-/// system drains.
-protocol LogSink: AnyObject, Sendable {
-    func append(_ line: String, record: LogRecord)
-    func flush()
-}
-
 /// `os_log` as the second sink (§11.2). Every field is marked `public`,
 /// which the user accepted for the price it is: any process on the machine can
 /// read these records. No field carries image data, and the file sink remains
 /// the complete record — this one is a *live view* (Console.app, `log stream`)
 /// not the archive.
-final class OSLogSink: LogSink, @unchecked Sendable {
+final class OSLogSink: @unchecked Sendable {
     private let subsystem: String
 
     init(subsystem: String) { self.subsystem = subsystem }
@@ -338,7 +330,6 @@ final class OSLogSink: LogSink, @unchecked Sendable {
         logger.log(level: record.level.osLogType, "\(line, privacy: .public)")
     }
 
-    func flush() {}
 }
 
 // MARK: - the log
@@ -359,7 +350,6 @@ final class Log: @unchecked Sendable {
     private struct State {
         var level: LogLevel = .info
         var ring: LogRing
-        var sinks: [LogSink] = []
         var fileSink: LogFileSink?
         /// Test- and support-facing: "logging off" is a state the cost check
         /// (§8) measures against, and it is also what a user with a full disk
@@ -431,22 +421,17 @@ final class Log: @unchecked Sendable {
     func log(_ level: LogLevel, _ category: LogCategory,
              _ message: @autoclosure () -> String,
              _ fields: @autoclosure () -> [LogField] = []) {
-        let (threshold, floor, sinks, enabled) = state.withLock {
-            ($0.level, $0.level == .trace ? LogLevel.trace : LogLevel.debug, $0.sinks, $0.sinksEnabled)
+        let (threshold, floor, sink, enabled) = state.withLock {
+            ($0.level, $0.level == .trace ? LogLevel.trace : LogLevel.debug, $0.fileSink, $0.sinksEnabled)
         }
         let toRing = level.reaches(floor)
-        let toSinks = enabled && !sinks.isEmpty && level.reaches(threshold)
+        let toSinks = enabled && sink != nil && level.reaches(threshold)
         guard toRing || toSinks else { return }
 
         let record = LogRecord(time: clock(), level: level, category: category,
                                message: message(), fields: fields())
         if toRing { state.withLock { $0.ring.append(record) } }
-        guard toSinks else { return }
-        let line = record.jsonLine()
-        for sink in sinks { sink.append(line, record: record) }
-        // §5.1: an error record is flushed at once, so a failure that takes
-        // the process with it is already on disk when it happens.
-        if level == .error { for sink in sinks { sink.flush() } }
+        if toSinks { sink?.append(record) }
     }
 
     func error(_ category: LogCategory, _ message: @autoclosure () -> String,
@@ -478,7 +463,7 @@ final class Log: @unchecked Sendable {
 
     // MARK: the session
 
-    /// Start a session: clean up, then open `spektralab-<stamp>-<pid>.jsonl` in
+    /// Start a session: clean up, then open `FrameMatter-<stamp>-<pid>.jsonl` in
     /// `directory` with `latest.jsonl` beside it.
     ///
     /// Cleaning is enqueued on the file sink's own queue **before** anything
@@ -488,21 +473,20 @@ final class Log: @unchecked Sendable {
     /// the first record has landed.
     @discardableResult
     func startSession(destination: URL, retention: LogRetention, level: LogLevel,
-                      subsystem: String = "com.hanze.filmify",
+                      subsystem: String = "FrameMatter",
                       previousSessionCheck: Bool = true,
                       onPreviousSession: (@Sendable (PreviousSessionReport?) -> Void)? = nil) -> URL {
         endSession()   // a second start in one process replaces the first
         previousSessionBox.value = nil
         let now = clock()
         let file = destination.appending(path: "\(LogCleanup.sessionPrefix)\(LogTime.fileStamp(now))-\(ProcessInfo.processInfo.processIdentifier).jsonl")
-        let sink = LogFileSink(directory: destination, sessionFile: file, retention: retention)
+        let sink = LogFileSink(directory: destination, sessionFile: file, retention: retention, subsystem: subsystem)
         state.withLock {
             $0.level = level
             $0.directory = destination
             $0.sessionFile = file
             $0.startedAt = now
             $0.fileSink = sink
-            $0.sinks = [sink, OSLogSink(subsystem: subsystem)]
         }
         sink.prepare(previousSession: { [weak self] report in
             self?.previousSessionBox.value = report
@@ -532,7 +516,6 @@ final class Log: @unchecked Sendable {
         let sink = state.value.fileSink
         sink?.close()
         state.withLock {
-            $0.sinks = []
             $0.fileSink = nil
             $0.sessionFile = nil
             $0.directory = nil

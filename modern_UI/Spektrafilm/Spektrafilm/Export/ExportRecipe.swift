@@ -229,14 +229,10 @@ enum ColorSpaceCatalog {
 
 /// One piece of a filename.
 ///
-/// **Four, and only four** — `notes.md` is the authority: "Four Naming
-/// options, Original Name, Film, Print, Date are provided and user can only
-/// choose between these four". There used to be six (`dimensions`,
-/// `counter`), and the page offered no order control at all. `dimensions` and
-/// `counter` still decode out of an old recipe file and are dropped on read,
-/// which is what `NamingRule.init(from:)` is for.
+/// The first four identifiers are stable. The legacy counter stays ignored so an
+/// old file cannot silently opt into numbering.
 enum NameToken: String, Codable, CaseIterable, Identifiable, Sendable {
-    case originalName, filmStock, printStock, date
+    case originalName, filmStock, printStock, date, project, custom, capture, number
 
     var id: String { rawValue }
 
@@ -248,7 +244,11 @@ enum NameToken: String, Codable, CaseIterable, Identifiable, Sendable {
         case .originalName: "Original Name"
         case .filmStock: "Film"
         case .printStock: "Print"
-        case .date: "Date"
+        case .date: "Export date"
+        case .project: "Project"
+        case .custom: "Text"
+        case .capture: "Capture date"
+        case .number: "Number"
         }
     }
 
@@ -260,7 +260,11 @@ enum NameToken: String, Codable, CaseIterable, Identifiable, Sendable {
         case .originalName: "Original Name"
         case .filmStock: "Film"
         case .printStock: "Print"
-        case .date: "Date"
+        case .date: "Export date"
+        case .project: "Project"
+        case .custom: "Text"
+        case .capture: "Capture date"
+        case .number: "Number"
         }
     }
 }
@@ -280,10 +284,13 @@ struct NamingRule: Codable, Hashable, Sendable {
     /// Switched on. Never empty: `notes.md` says at least one must be
     /// selected, and the setters here are what make that true rather than a
     /// rule the view is trusted to remember.
-    private(set) var tokens: [NameToken] = [.originalName, .filmStock, .printStock]
+    private(set) var tokens: [NameToken] = [.originalName, .filmStock]
     /// Every token, in the row's order.
     private(set) var order: [NameToken] = NameToken.allCases
     var separator: String = "_"
+    var text = ""
+    var start = 1
+    var digits = 3
 
     init() {}
 
@@ -294,6 +301,8 @@ struct NamingRule: Codable, Hashable, Sendable {
         var pixelSize: CGSize
         var counter: Int
         var date: Date
+        var project = ""
+        var capture = ""
     }
 
     // MARK: editing
@@ -349,6 +358,12 @@ struct NamingRule: Codable, Hashable, Sendable {
             case .filmStock: s = c.filmStock
             case .printStock: s = c.printStock
             case .date: s = NamingRule.dateFormatter.string(from: c.date)
+            case .project: s = c.project
+            case .custom: s = text
+            case .capture: s = c.capture
+            case .number:
+                let value = start.clamped(to: 0...999999) + c.counter.clamped(to: 1...Int.max - 1000000) - 1
+                s = String(format: "%0*ld", digits.clamped(to: 1...8), value)
             }
             return s.isEmpty ? nil : s
         }
@@ -370,9 +385,13 @@ struct NamingRule: Codable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         separator = (try? c.decode(String.self, forKey: .separator)) ?? "_"
+        text = (try? c.decode(String.self, forKey: .text)) ?? ""
+        start = ((try? c.decode(Int.self, forKey: .start)) ?? 1).clamped(to: 0...999999)
+        digits = ((try? c.decode(Int.self, forKey: .digits)) ?? 3).clamped(to: 1...8)
         let rawOrder = (try? c.decode([String].self, forKey: .order)) ?? []
         let rawTokens = (try? c.decode([String].self, forKey: .tokens)) ?? []
-        let known = rawOrder.compactMap(NameToken.init(rawValue:))
+        var seen = Set<NameToken>()
+        let known = rawOrder.compactMap(NameToken.init(rawValue:)).filter { seen.insert($0).inserted }
         // Anything the file did not mention keeps its canonical place, so a
         // file written before `order` existed still gets all four chips.
         order = known + NameToken.allCases.filter { !known.contains($0) }
@@ -386,9 +405,12 @@ struct NamingRule: Codable, Hashable, Sendable {
         try c.encode(order, forKey: .order)
         try c.encode(tokens, forKey: .tokens)
         try c.encode(separator, forKey: .separator)
+        try c.encode(text, forKey: .text)
+        try c.encode(start, forKey: .start)
+        try c.encode(digits, forKey: .digits)
     }
 
-    private enum CodingKeys: String, CodingKey { case tokens, order, separator }
+    private enum CodingKeys: String, CodingKey { case tokens, order, separator, text, start, digits }
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -581,7 +603,7 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
         naming = (try? c.decode(NamingRule.self, forKey: .naming)) ?? NamingRule()
         existing = (try? c.decode(ExistingFilePolicy.self, forKey: .existing)) ?? .addSuffix
         sharpening = ((try? c.decode(Double.self, forKey: .sharpening)) ?? 0).clamped(to: 0...100)
-        quality = (try? c.decode(Double.self, forKey: .quality)) ?? 0.95
+        quality = ((try? c.decode(Double.self, forKey: .quality)) ?? 0.95).clamped(to: 0.1...1)
         tiffCompression = (try? c.decode(TIFFCompression.self, forKey: .tiffCompression)) ?? .lzw
         outputSize = (try? c.decode(OutputSize.self, forKey: .outputSize)) ?? .original
         embedsPreview = (try? c.decode(Bool.self, forKey: .embedsPreview)) ?? false
@@ -614,13 +636,35 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
     /// The directory this recipe writes into for a given source frame,
     /// **without creating it** — creation belongs to the export, which is the
     /// only place that can report the failure to the user.
+    var validSubfolder: Bool {
+        subfolder.trimmingCharacters(in: .whitespaces).isEmpty || WorkflowOptions.validFolder(subfolder)
+    }
+
+    func checkedDirectory(for source: URL) throws -> URL {
+        guard validSubfolder else { throw Exporter.ExportError.invalidSubfolder }
+        let dir = directory(for: source)
+        // A named child must stay inside the selected base, including for persisted recipes.
+        if !subfolder.trimmingCharacters(in: .whitespaces).isEmpty,
+           (try? FileManager.default.destinationOfSymbolicLink(atPath: dir.path)) != nil {
+            throw Exporter.ExportError.invalidSubfolder
+        }
+        return dir
+    }
+
     func directory(for source: URL) -> URL {
         let base: URL
         switch folder {
-        case .besideOriginal: base = source.deletingLastPathComponent()
+        case .besideOriginal:
+            // Pair definitions live in app storage. Export beside a physical original.
+            if HalfFramePair.isPair(source), let pair = HalfFramePair.load(source),
+               let original = pair.left?.url ?? pair.right?.url {
+                base = original.deletingLastPathComponent()
+            } else {
+                base = source.deletingLastPathComponent()
+            }
         case .fixed(let path): base = URL(fileURLWithPath: path)
         }
-        let sub = subfolder.trimmingCharacters(in: .whitespaces)
+        let sub = subfolder.trimmingCharacters(in: .whitespacesAndNewlines)
         return sub.isEmpty ? base : base.appending(path: sub)
     }
 
@@ -641,15 +685,22 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
         return dir.appending(path: "\(stem)_DI.\(format.ext)")
     }
 
-    /// The full destination, honouring `existing`. Returns `nil` only for
-    /// `.skip` when the file is already there — the one case where "no URL"
-    /// is the answer rather than an error.
+    // Keep this set local to one batch. Only files from earlier jobs in that
+    // batch override the user's conflict policy for existing files.
+    static func batchKey(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    /// Returns nil for invalid paths, exhausted suffixes or an existing file with
+    /// the skip policy. The exporter reports invalid paths and exhausted names separately.
     func destination(for source: URL, context: NamingRule.Context,
-                     fileManager: FileManager = .default) -> URL? {
+                     fileManager: FileManager = .default, written: Set<String> = []) -> URL? {
+        guard validSubfolder else { return nil }
         let stem = naming.stem(context)
         let first = destinationPath(for: source, context: context, stem: stem)
-        guard fileManager.fileExists(atPath: first.path) else { return first }
-        switch existing {
+        let repeated = !written.isEmpty && written.contains(Self.batchKey(first))
+        guard repeated || fileManager.fileExists(atPath: first.path) else { return first }
+        switch repeated ? .addSuffix : existing {
         case .overwrite: return first
         case .skip: return nil
         case .addSuffix:
@@ -660,9 +711,9 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
             // cannot spin.
             for n in 1...9999 {
                 let u = destinationPath(for: source, context: context, stem: "\(stem)-\(n)")
-                if !fileManager.fileExists(atPath: u.path) { return u }
+                if !fileManager.fileExists(atPath: u.path), !written.contains(Self.batchKey(u)) { return u }
             }
-            return first
+            return nil
         }
     }
 
@@ -712,12 +763,15 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
     static let digitalIntermediateName = "Digital Intermediate"
     static let legacyDigitalIntermediateNames = ["DI package", "Digital Intermediate Package"]
 
+    private static let sharing = ExportRecipe(name: "JPEG — sRGB", colorSpace: .sRGB, quality: 0.90)
+    private static let social = ExportRecipe(name: "JPEG — sRGB · 2048", colorSpace: .sRGB, quality: 0.90, outputSize: .longEdge(2048))
     static let defaults: [ExportRecipe] = [
         ExportRecipe(name: "JPEG — Display P3", format: .jpeg, colorSpace: .displayP3),
         ExportRecipe(name: "TIFF 16-bit — ProPhoto", format: .tiff,
                      colorSpace: .builtIn(CGColorSpace.rommrgb as String)),
         ExportRecipe(name: "PNG 8-bit — sRGB", format: .png, colorSpace: .sRGB),
         ExportRecipe(name: ExportRecipe.digitalIntermediateName, format: .di, colorSpace: .displayP3, subfolder: "_prints"),
+        sharing, social,
     ]
 }
 
@@ -725,7 +779,7 @@ struct ExportRecipe: Codable, Identifiable, Hashable, Sendable {
 
 /// The recipes, in a JSON file the user can open.
 ///
-/// `~/Library/Application Support/SpektraLab/export-recipes.json`. Written
+/// `~/Library/Application Support/FrameMatter/export-recipes.json`. Written
 /// atomically, read once at startup, and **never fatal**: a file that has
 /// been hand-edited into something unparseable falls back to the defaults and
 /// reports it, because losing the ability to export over a typo in a settings
@@ -749,11 +803,7 @@ final class ExportRecipeStore {
         }
     }
 
-    static let url: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appending(path: "SpektraLab")
-        return dir.appending(path: "export-recipes.json")
-    }()
+    static let url = FrameMatterPaths.current.support.appending(path: "export-recipes.json")
 
     /// The file this store reads and writes. Injectable so a test can point
     /// at a temporary directory — a test that exercised the real path would
@@ -808,16 +858,32 @@ final class ExportRecipeStore {
 
     func add() {
         var r = ExportRecipe(name: "Untitled")
+        if url == Self.url {
+            let prefs = WorkflowPreferences.shared.value.output
+            r.existing = prefs.conflict
+            switch prefs.location {
+            case 1: r.subfolder = ""
+            case 2:
+                guard let parent = UserDefaults.standard.string(forKey: "export.customParent"),
+                      FileManager.default.isWritableFile(atPath: parent) else {
+                    problem = L("Choose a writable directory in Settings.", zh: "请先在设置中选择可写入的导出目录。")
+                    return
+                }
+                r.folder = .fixed(path: parent)
+                r.subfolder = ""
+            default: r.subfolder = WorkflowOptions.validFolder(prefs.folder) ? prefs.folder : "_prints"
+            }
+        }
         r.id = UUID()
         recipes.append(r)
         selectedID = r.id
         save()
     }
 
-    func duplicate(_ r: ExportRecipe) {
+    func duplicate(_ r: ExportRecipe, name: String? = nil) {
         var copy = r
         copy.id = UUID()
-        copy.name = r.name + " copy"
+        copy.name = name ?? (r.name + " copy")
         recipes.append(copy)
         selectedID = copy.id
         save()
@@ -831,5 +897,70 @@ final class ExportRecipeStore {
         recipes.remove(at: i)
         if selectedID == r.id { selectedID = recipes.first?.id }
         save()
+    }
+}
+
+/// A retry keeps the original sequence and never requeues a successful or skipped file.
+struct ExportRemainder {
+    private let order: [URL]
+    let number: [URL: Int]
+    private var failures = Set<URL>()
+    private var processed = Set<URL>()
+
+    init(_ urls: [URL] = []) {
+        order = urls
+        number = Dictionary(uniqueKeysWithValues: urls.enumerated().map { ($1, $0 + 1) })
+    }
+
+    var failed: [URL] { order.filter(failures.contains) }
+    var unprocessed: [URL] { order.filter { !processed.contains($0) } }
+
+    mutating func record(_ url: URL, failed: Bool) {
+        processed.insert(url)
+        if failed { failures.insert(url) } else { failures.remove(url) }
+    }
+}
+
+struct ExportInspection: Sendable {
+    var blocked: [URL: String] = [:]
+    var conflicts: [URL] = []
+    var issues: [String] { blocked.values.sorted() }
+
+    static func inspect(urls: [URL], recipe: ExportRecipe, date: Date, project: String,
+                        inspectConflicts: Bool, parameters: (URL) -> FilmParams) -> Self {
+        var result = Self()
+        let fm = FileManager.default
+        var seen = Set<String>()
+        for (i, source) in urls.enumerated() {
+            if Task.isCancelled { break }
+            do {
+                guard fm.isReadableFile(atPath: source.path) else { throw CocoaError(.fileReadNoSuchFile) }
+                let dir = try recipe.checkedDirectory(for: source)
+                let base = fm.fileExists(atPath: dir.path) ? dir : dir.deletingLastPathComponent()
+                var folder: ObjCBool = false
+                guard fm.fileExists(atPath: base.path, isDirectory: &folder), folder.boolValue,
+                      fm.isWritableFile(atPath: base.path) else { throw CocoaError(.fileWriteNoPermission) }
+                if let available = try? base.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+                   available < 1024 * 1024 { throw CocoaError(.fileWriteOutOfSpace) }
+                guard inspectConflicts else { continue }
+                let params = parameters(source)
+                var capture = ""
+                if recipe.naming.isOn(.capture), let src = CGImageSourceCreateWithURL(source as CFURL, nil),
+                   let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                   let day = ShootingData(exif: props[kCGImagePropertyExifDictionary] as? [CFString: Any]).captureDay {
+                    capture = String(format: "%04d%02d%02d", day.year, day.month, day.day)
+                }
+                let context = NamingRule.Context(originalName: source.deletingPathExtension().lastPathComponent,
+                    filmStock: params.filmStock, printStock: params.printStock, pixelSize: .zero,
+                    counter: i + 1, date: date, project: project, capture: capture)
+                let out = recipe.destinationPath(for: source, context: context, stem: recipe.naming.stem(context))
+                if fm.fileExists(atPath: out.path), seen.insert(ExportRecipe.batchKey(out)).inserted {
+                    result.conflicts.append(out)
+                }
+            } catch {
+                result.blocked[source] = source.lastPathComponent + " · " + error.localizedDescription
+            }
+        }
+        return result
     }
 }

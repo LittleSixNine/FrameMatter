@@ -16,24 +16,28 @@ import SwiftUI
 
 struct AgentsSettingsPage: View {
     @AppStorage(AgentAccess.key) private var enabled = false
+    @AppStorage(AgentAccess.denyEdits) private var denyEdits = false
+    @AppStorage(AgentAccess.denyExports) private var denyExports = false
     @State private var install = AgentAccess.installState
     @State private var installError: String?
     @State private var copied: String?
 
     var body: some View {
         SettingsGroup(L(.setAgentsAccess)) {
-            SettingsRows {
+            Group {
                 VStack(alignment: .leading, spacing: 4) {
-                    ToggleRow(label: L(.setAgentsToggle), isOn: $enabled)
-                    caption(L(.setAgentsToggleCaption))
+                    SettingsToggle(label: L(.setAgentsToggle), isOn: $enabled)
+                    caption(L("Allows local tools to read and preview photos. Turning off blocks connected clients too.", zh: "开启后允许本机工具读取与预览照片。关闭后，已连接的工具也会失去访问权限。"))
+                    SettingsToggle(label: L("Allow editing and processing", zh: "允许编辑和显影"), isOn: Binding(get: { !denyEdits }, set: { denyEdits = !$0 })).disabled(!enabled)
+                    SettingsToggle(label: L("Allow exporting and saving previews", zh: "允许导出和另存预览"), isOn: Binding(get: { !denyExports }, set: { denyExports = !$0 })).disabled(!enabled)
                 }
             }
         }
         SettingsGroup(L(.setAgentsCommandLine)) {
-            SettingsRows {
+            Group {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
-                        Text(statusText).font(Theme.Font.caption).foregroundStyle(Theme.text)
+                        Text(statusText).font(.system(size: 13)).foregroundStyle(Theme.text)
                         Spacer(minLength: 0)
                         if install != .absent {
                             action(L(.setAgentsUninstall)) { run(AgentAccess.uninstall) }
@@ -50,24 +54,24 @@ struct AgentsSettingsPage: View {
             }
         }
         SettingsGroup(L(.setAgentsMCP)) {
-            SettingsRows {
+            Group {
                 VStack(alignment: .leading, spacing: 6) {
-                    caption(L(.setAgentsMCPCaption))
+                    caption(L("Use a client with local stdio support. No network address is needed.", zh: "适用于支持本地 stdio 的客户端，无需填写网络地址。"))
                     snippet(L(.setAgentsGenericConfig), AgentAccess.genericMCPConfig)
                     snippet(L(.setAgentsCodex), AgentAccess.codexCommand)
                     snippet(L(.setAgentsClaudeCode), AgentAccess.claudeCodeCommand)
                 }
             }
         }
-        SettingsGroup(L(.setAgentsTools)) {
-            SettingsRows {
+        DisclosureGroup(L(.setAgentsTools)) {
+            Group {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(AgentTools.all, id: \.name) { t in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(t.name).font(.system(size: 10.5 * scale, design: .monospaced))
+                            Text(t.name).font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(Theme.text)
-                                .frame(width: 128 * scale, alignment: .leading)
-                            Text(firstSentence(t.summary)).font(Theme.Font.caption).foregroundStyle(Theme.dim)
+                                .frame(width: 155, alignment: .leading)
+                            Text(firstSentence(t.summary)).font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -76,7 +80,7 @@ struct AgentsSettingsPage: View {
         }
     }
 
-    private var scale: CGFloat { InterfaceScaleStore.shared.scale.factor }
+
 
     private var statusText: String {
         switch install {
@@ -93,13 +97,13 @@ struct AgentsSettingsPage: View {
 
     private func action(_ title: String, _ act: @escaping () -> Void) -> some View {
         Button(title, action: act)
-            .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
+            .buttonStyle(.bordered).font(.system(size: 13))
     }
 
     private func snippet(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(title).font(Theme.Font.label).foregroundStyle(Theme.text)
+                Text(title).font(.system(size: 14)).foregroundStyle(Theme.text)
                 Spacer(minLength: 0)
                 action(copied == title ? L(.setAgentsCopied) : L(.setAgentsCopy)) {
                     NSPasteboard.general.clearContents()
@@ -107,13 +111,18 @@ struct AgentsSettingsPage: View {
                     copied = title
                 }
             }
-            code(text)
+            DisclosureGroup(L("Show configuration", zh: "查看配置")) { code(text) }
+                .task(id: copied) {
+                    guard copied == title else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    if !Task.isCancelled { copied = nil }
+                }
         }
     }
 
     private func code(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 9 * scale, design: .monospaced))
+            .font(.system(size: 12, design: .monospaced))
             .foregroundStyle(Theme.secondaryText)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
@@ -123,7 +132,7 @@ struct AgentsSettingsPage: View {
     }
 
     private func caption(_ text: String) -> Text {
-        Text(text).font(Theme.Font.caption).foregroundStyle(Theme.dim)
+        Text(text).font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
     }
 
     private func firstSentence(_ s: String) -> String {

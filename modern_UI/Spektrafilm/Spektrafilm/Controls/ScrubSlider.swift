@@ -63,6 +63,7 @@ struct SliderMetrics {
     /// `.st13` rounded rectangle at `rx 8.5`, every slider) or as bare text
     /// (the export page's drawing, which has one slider and no pill).
     var valueInPill: Bool = true
+    var exportStyle = false
 }
 
 /// Both directions use the same response around the reset value. Each side
@@ -189,11 +190,17 @@ struct ScrubSlider: View {
     private var track: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let knobW = Theme.Metric.knobSize.width
+            let knobW: CGFloat = m.exportStyle ? 14 : Theme.Metric.knobSize.width
             let x = fraction * (w - knobW) + knobW / 2
             ZStack(alignment: .leading) {
                 Group {
-                    if let g = trackGradient {
+                    if m.exportStyle {
+                        Capsule().fill(Color(hex: 0x585859))
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(Theme.secondaryText)
+                                    .frame(width: max(0, x - knobW / 2))
+                            }
+                    } else if let g = trackGradient {
                         Capsule().fill(LinearGradient(colors: g, startPoint: .leading, endPoint: .trailing))
                     } else {
                         // `surface.control` — the same grey every pill and
@@ -232,9 +239,9 @@ struct ScrubSlider: View {
                 // v3's knob is a 6.13 × 5.07 dot rather than a 10 pt
                 // handle. Ink only — it is never dragged by itself; the
                 // gesture belongs to the track.
-                RoundedRectangle(cornerRadius: Theme.Metric.knobRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: m.exportStyle ? 7 : Theme.Metric.knobRadius, style: .continuous)
                     .fill(Theme.knob)
-                    .frame(width: knobW, height: Theme.Metric.knobSize.height)
+                    .frame(width: knobW, height: m.exportStyle ? knobW : Theme.Metric.knobSize.height)
                     .offset(x: x - knobW / 2)
             }
             .frame(height: geo.size.height)
@@ -284,11 +291,11 @@ struct ScrubSlider: View {
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity)
-        .frame(height: m.valueInPill ? Theme.Metric.controlHeight : nil)
+        .frame(height: m.valueInPill ? (m.exportStyle ? m.rowHeight : Theme.Metric.controlHeight) : nil)
         .background {
             if m.valueInPill {
-                RoundedRectangle(cornerRadius: Theme.Metric.fieldRadius, style: .continuous)
-                    .fill(Theme.pill)
+                RoundedRectangle(cornerRadius: m.exportStyle ? 7 : Theme.Metric.fieldRadius, style: .continuous)
+                    .fill(m.exportStyle ? Theme.exportField : Theme.pill)
             }
         }
     }

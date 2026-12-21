@@ -41,6 +41,25 @@ final class ExportMetadataTests: XCTestCase {
         CGImageMetadataSetValueWithPath(xmp, nil, "xmp:Rating" as CFString, 4 as CFNumber)
         CGImageDestinationAddImageAndMetadata(dest, try image(), xmp, sourceProps as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
+        var privacy = WorkflowOptions.Output()
+        privacy.gps = false
+        privacy.date = false
+        let onlyDate = ExportMetadata(source: source, options: privacy).output(width: 8, height: 8)
+        let values = onlyDate.properties[kCGImagePropertyExifDictionary] as? [CFString:Any]
+        XCTAssertNotNil(values?[kCGImagePropertyExifExposureTime])
+        XCTAssertNil(values?[kCGImagePropertyExifDateTimeOriginal])
+        privacy.exif = false
+        privacy.rights = false
+        let privateExport = directory.appendingPathComponent("redacted.jpg")
+        try Exporter.write(image(), to: privateExport, format: .jpeg, sourceMetadata: ExportMetadata(source: source, options: privacy))
+        let redacted = try properties(privateExport)
+        XCTAssertNil(redacted[kCGImagePropertyGPSDictionary])
+        let camera = redacted[kCGImagePropertyExifDictionary] as? [String:Any]
+        XCTAssertNil(camera?["DateTimeOriginal"])
+        XCTAssertNil(camera?["ISOSpeedRatings"])
+        let authors = redacted[kCGImagePropertyTIFFDictionary] as? [String:Any]
+        XCTAssertNil(authors?["Copyright"])
+        XCTAssertNil(authors?["Artist"])
         let metadata = ExportMetadata(source: source)
         for format in [ExportFormat.jpeg, .tiff, .png] {
             let output = directory.appendingPathComponent("output.\(format.ext)")

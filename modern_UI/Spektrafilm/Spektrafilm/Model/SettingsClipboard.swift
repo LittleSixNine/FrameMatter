@@ -79,6 +79,8 @@ enum ClipboardGroup: String, CaseIterable, Codable, Sendable, Identifiable {
 
     /// Stored fields no group owns, and why.
     static let notCopied: [String: String] = [
+        "params.blueOverride": "Per-photo import policy, preserved on the destination.",
+        "params.cropScaleOverride": "Per-photo import policy, preserved on the destination.",
         "decode.lensCorrection": "a property of the lens, not of the look",
         "geometry": "crop and framing belong to the photograph (PRD §7)",
         "paperBorder": "The final paper framing belongs to the photograph",

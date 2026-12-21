@@ -533,7 +533,11 @@ final class HalfFramePairTests: XCTestCase {
         s.pairLayer = .left
         var p = s.sidecar.params
         p.sceneLatitude.active = true; p.sceneLatitude.highlightRoom = 1.5
+        // Direct exposure retains both placements without sending them to the engine.
+        p.simulateCapture = false
         s.sidecar.params = p
+        XCTAssertEqual(wire()["scene_latitude_highlight_room"], .double(0))
+        s.sidecar.params.simulateCapture = true
         XCTAssertEqual(wire()["scene_latitude_highlight_room"], .double(1.5))
         XCTAssertEqual(wire()["scene_latitude_b_active"], .bool(false))
         XCTAssertEqual(s.pairFitRegion?[0] ?? -1, 0, accuracy: 1e-9)
@@ -550,6 +554,11 @@ final class HalfFramePairTests: XCTestCase {
         XCTAssertEqual(wire()["scene_latitude_b_active"], .bool(true))
         XCTAssertEqual(wire()["scene_latitude_b_shadow_room"], .double(0.75))
         XCTAssertEqual(wire()["scene_latitude_highlight_room"], .double(1.5), "the first frame's curve moved")
+        s.sidecar.params.simulateCapture = false
+        XCTAssertEqual(wire()["scene_latitude_b_active"], .bool(false))
+        XCTAssertEqual(wire()["scene_latitude_b_shadow_room"], .double(0))
+        s.sidecar.params.simulateCapture = true
+        XCTAssertEqual(wire()["scene_latitude_b_shadow_room"], .double(0.75))
         // Swapped, each placement goes with its frame.
         s.swapHoles()
         XCTAssertEqual(wire()["scene_latitude_shadow_room"], .double(0.75))

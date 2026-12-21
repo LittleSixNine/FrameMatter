@@ -3,47 +3,6 @@
 // Applies only to FrameMatter contributions; upstream notices are retained. See COPYRIGHT.txt.
 
 //  SettingsWindow.swift — FrameMatter ▸ Settings… (⌘,).
-//
-//  RFC-016 §6 specifies a diagnostics column and names the controls it needs
-//  to exist. This is that page, plus the two render settings that were
-//  already settable in code and had nowhere to be set from (the preview
-//  resolution, which `Session.setPreviewLongEdge` has always accepted, and
-//  the fast stock preview).
-//
-//  Two rules this page follows, both from the RFC:
-//
-//  - **Every number it shows comes from the same place the log does.** The
-//    memory readout reads `Diagnostics.memory`, which is the `memory` sampler
-//    the log records from — not a second call to `phys_footprint`. §8's "the
-//    memory numbers are the same numbers" is only checkable because there is
-//    one source, and a page that sampled on its own would make that check
-//    pass while the claim it stands for quietly stopped being true.
-//  - **A control that costs something says so where it is.** Per-node GPU
-//    timings give up the batching the engine depends on; the caption under
-//    the checkbox is `Diagnostics.perNodeTimingsNote`, and it is the RFC's
-//    own sentence rather than a paraphrase that could drift from it. These
-//    captions were briefly moved to hover help to make the page more compact;
-//    RFC-016 §5.2 says "the Settings toggle must say so in the same
-//    sentence", and a tooltip only says it to somebody who already suspected
-//    there was something to hover over.
-//
-//  **Pages, since 1.1.1 (RFC-026).** The sections had grown to nine in one
-//  scrolling column, so they are grouped the way Capture One's preferences
-//  are: a toolbar of icon tabs (General, Rendering, Memory, Diagnostics,
-//  Agents), and on each page plain groups — a small title and a hairline, not
-//  collapsible, because a settings page is read, not worked in. The rows
-//  inside are the editor's own: rail rows, pills, toggles and `Theme` tokens.
-//
-//  **Language and Interface are localized, and the diagnostic sections are
-//  not.** That is deliberate and it is written down:
-//  `design/LOCALIZATION-zh-Hans.md`, last section — "本文件是主编辑器文案规格，
-//  不是完整应用语言包；设置、导出页、系统错误的完整本地化留到相应页面工作。"
-//  This page is the *control* for the language and the place a reader who has
-//  just switched into Chinese arrives, so language and type scale have to be
-//  usable in that language; translating the remaining sections (diagnostics, memory
-//  readouts, bundle copy, the log notes) is a page-worth of work with its own
-//  review, and half a page translated reads worse than either whole state.
-
 import AppKit
 import SwiftUI
 
@@ -57,114 +16,305 @@ struct SettingsWindow: View {
     @State private var bundleResult: String?
     @State private var savingBundle = false
     @State private var updateStatus: UpdateCheck.Status = .idle
-    /// The memory readout refreshes while the page is open and stops when it
-    /// closes. A settings page nobody is looking at has no business taking
-    /// samples.
-    @State private var ticker: Timer?
     @AppStorage(Session.decoupleEffectsKey) private var decoupleEffects = false
-
-    /// The page on screen, remembered between openings like the editor's
-    /// own layout.
+    @AppStorage(Session.cropRecalcKey) private var cropRecalc = false
+    @AppStorage("ui2.skipQueueRemovalConfirmation") private var skipRemoval = false
     @AppStorage(Session.uiKey + "settingsPage") private var page: SettingsPage = .general
+    @Environment(\.openWindow) private var openWindow
+    @State private var query = ""
+    @FocusState private var searching: Bool
+    @State private var target: PreferenceSection?
+    @State private var pending: SettingsAction?
+    @State private var positions: [SettingsPage: ScrollPosition] = [:]
+    @State private var cacheMessage: String?
+    @State private var clearing = false
 
-    var body: some View {
-        VStack(spacing: 0) {
-            SettingsTabBar(selection: $page)
-            Hairline()
-            ScrollView {
-                VStack(spacing: Theme.Metric.Settings.groupSpacing) {
-                    switch page {
-                    case .general:
-                        languageSection
-                        appearanceSection
-                        machineSection
-                        relatedToolsSection
-                    case .rendering:
-                        renderingSection
-                    case .memory:
-                        memorySection
-                        diskCacheSection
-                    case .diagnostics:
-                        diagnosticsSection
-                        logsSection
-                        bundleSection
-                    case .covers:
-                        FilmArtworkSettingsPage()
-                    case .agents:
-                        AgentsSettingsPage()
-                    }
-                }
-                .padding(.vertical, Theme.Metric.Settings.verticalInset)
-            }
-            .id(page)
-        }
-        .frame(width: Theme.Metric.Settings.width, height: Theme.Metric.Settings.height)
-        .background(Theme.card)
-        .preferredColorScheme(.dark)
-        .onAppear {
-            diagnostics.refreshMemory()
-            session.refreshDiskCacheUsage()
-            // 2 s: fast enough to watch a render land, slow enough that the
-            // page is not itself a load. The sampler's own records are
-            // written at boundaries, not on this timer.
-            ticker = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-                MainActor.assumeIsolated {
-                    diagnostics.refreshMemory()
-                    session.refreshDiskCacheUsage()
-                }
-            }
-        }
-        .onDisappear { ticker?.invalidate(); ticker = nil }
+    private var results: [PreferenceSection] {
+        PreferenceSection.allCases.filter { $0.matches(query) }
     }
 
-    // MARK: - language
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                Text(page.title).font(.system(size: 22, weight: .semibold))
+                    .padding(.horizontal, 28).padding(.top, 23).padding(.bottom, 8)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 24) {
+                            ForEach(page.sections, id: \.self) { item in
+                                section(item)
+                                    .overlay {
+                                        if target == item {
+                                            RoundedRectangle(cornerRadius: 12).stroke(Theme.accent, lineWidth: 1.5)
+                                                .padding(-5).allowsHitTesting(false)
+                                        }
+                                    }
+                                    .id(item)
+                            }
+                            if page != .about {
+                                HStack {
+                                    Spacer()
+                                    Button(L("Restore page defaults…", zh: "恢复本页默认设置…")) {
+                                        pending = .reset(page)
+                                    }
+                                }
+                            }
+                        }
+                        .scrollTargetLayout()
+                        .padding(.horizontal, 28).padding(.vertical, 18)
+                    }
+                    .scrollPosition(Binding(get: { [page] in positions[page] ?? ScrollPosition(edge: .top) },
+                                            set: { [page] in positions[page] = $0 }))
+                    .task(id: target) {
+                        guard let item = target, item.page == page else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        reader.scrollTo(item, anchor: UnitPoint(x: 0.5, y: 0.04))
+                        try? await Task.sleep(for: .seconds(1.6))
+                        if !Task.isCancelled { withAnimation { target = nil } }
+                    }
+                }
+                .id(page)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(minWidth: 780, idealWidth: Theme.Metric.Settings.width, minHeight: 580, idealHeight: Theme.Metric.Settings.height)
+        .font(.system(size: 14)).foregroundStyle(Theme.text)
+        .background(Color(white: 0.13)).preferredColorScheme(.dark)
+        .tint(Theme.accent)
+        .background {
+            Button("Find") { searching = true }
+                .keyboardShortcut("f").opacity(0).accessibilityHidden(true)
+        }
+        .onChange(of: WorkflowPreferences.shared.value.syncItems) { _, items in session.syncItems = items }
+        .task(id: page) {
+            guard page == .memory else { return }
+            while !Task.isCancelled {
+                diagnostics.refreshMemory()
+                session.refreshDiskCacheUsage()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .alert(pending?.title ?? "", isPresented: Binding(get: { pending != nil },
+               set: { if !$0 { pending = nil } }), presenting: pending) { action in
+            Button(L("Cancel", zh: "取消"), role: .cancel) {}
+            Button(action.confirm, role: .destructive) { perform(action) }
+        } message: { action in
+            Text(action.detail)
+        }
+    }
 
-    /// First on the page, because it is the control for the thing that changes
-    /// every other word on the screen — including the caption under it.
-    ///
-    /// The menu's three labels come from `LanguageSetting.label(in:)` and not
-    /// from `L(_:)`, and the active language is read **once, here, outside the
-    /// closure**: `PillMenu` takes a plain `(T) -> String`, so a closure that
-    /// reached into main-actor state on its own could not be built in a view's
-    /// body without a concurrency error. Reading it outside keeps that closure
-    /// a pure function of a captured value.
+    private var sidebar: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                let searchTitle = L("Search settings", zh: "搜索设置")
+                TextField(searchTitle, text: $query, prompt: Text(searchTitle).foregroundColor(Theme.secondaryText))
+                    .textFieldStyle(.plain).focused($searching)
+                    .onSubmit { if let first = results.first { select(first.page, first) } }
+                    .onExitCommand { query = ""; searching = false }
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel(L("Clear", zh: "清除"))
+                }
+            }
+            .padding(9).background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 8))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    if query.isEmpty {
+                        ForEach(SettingsPage.allCases) { item in
+                            if item == .memory || item == .agents { Divider().padding(.vertical, 9) }
+                            navButton(item, nil)
+                        }
+                    } else {
+                        if results.isEmpty { Text(L("No results", zh: "未找到相关设置")).foregroundStyle(.secondary) }
+                        ForEach(results, id: \.self) { navButton($0.page, $0) }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.top, 20)
+        .frame(width: Theme.Metric.Settings.sidebar).background(.black.opacity(0.15))
+    }
+
+    private func select(_ destination: SettingsPage, _ item: PreferenceSection?) {
+        searching = false
+        query = ""
+        page = destination
+        target = item
+    }
+
+    private func navButton(_ item: SettingsPage, _ result: PreferenceSection?) -> some View {
+        let selected = item == page && result == nil
+        return Button { select(item, result) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: item.symbol).frame(width: 20)
+                    .foregroundStyle(selected ? Theme.accent : Theme.secondaryText)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(result?.title ?? item.title).fontWeight(selected ? .semibold : .regular)
+                    if result != nil { Text(item.title).font(.system(size: 12)).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 10)
+            .background(.white.opacity(selected ? 0.105 : 0), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func section(_ item: PreferenceSection) -> some View {
+        switch item {
+        case .layout, .viewing, .projects, .imports, .editing, .presets, .output, .metadata, .cacheLocation:
+            WorkflowSettings(session: session, item: item)
+        case .shortcuts: ShortcutPreferences()
+        case .storage, .backup, .transfer: StoragePreferences(session: session, section: item)
+        case .startup:
+            SettingsGroup(item.title) {
+                if let library = session.projects {
+                    SettingsToggle(label: L("Reopen last project at launch", zh: "启动时继续上次项目"),
+                                   isOn: Binding(get: { library.resume }, set: { library.resume = $0 }))
+                    Divider()
+                }
+                SettingsToggle(label: L("Confirm removal from queue", zh: "从队列移除照片前询问"),
+                               isOn: Binding(get: { !skipRemoval }, set: { skipRemoval = !$0 }))
+                caption(L("Removing a photo keeps the original on disk.", zh: "移除照片会保留硬盘上的原片。"))
+            }
+        case .language: languageSection
+        case .appearance: appearanceSection
+        case .preview: previewSection
+        case .blue: blueSection
+        case .effects: effectsSection
+        case .memory: memorySection
+        case .disk: diskCacheSection
+        case .diagnostics: diagnosticsSection
+        case .logs: logsSection
+        case .bundle: bundleSection
+        case .machine: machineSection
+        case .updates: updateSection
+        case .related: relatedToolsSection
+        case .covers: FilmArtworkSettingsPage()
+        case .agents: AgentsSettingsPage()
+        case .about:
+            SettingsGroup("FrameMatter") {
+                HStack {
+                    Text("Build \(Diagnostics.bundleInfo.build)")
+                    Spacer()
+                    Button(L("About & licenses…", zh: "关于与开源许可…")) { openWindow(id: "about") }
+                }
+            }
+        }
+    }
+
+    private func perform(_ action: SettingsAction) {
+        switch action {
+        case .cache:
+            clearing = true
+            cacheMessage = nil
+            Task {
+                defer { clearing = false }
+                do {
+                    let released = try await session.clearDiskCacheNow()
+                    cacheMessage = L("Cleared \(bytes(released))", zh: "已清理 \(bytes(released)) 缓存")
+                } catch { cacheMessage = error.localizedDescription }
+            }
+        case .logs: diagnostics.clearLogsNow()
+        case .layout: SectionLayoutStore.resetAllLayout()
+        case .reset(let item):
+            let prefs = WorkflowPreferences.shared
+            switch item {
+            case .projects: prefs.value.imports = .init()
+            case .presets:
+                prefs.value.largePreviews = false
+                prefs.value.presetItems = PresetItem.style
+                prefs.value.syncItems = WorkflowOptions().syncItems
+                session.syncItems = prefs.value.syncItems
+            case .export:
+                prefs.value.output = WorkflowOptions().output
+                UserDefaults.standard.removeObject(forKey: "export.customParent")
+                UserDefaults.standard.removeObject(forKey: "export.lastRecipe")
+            case .storage: UserDefaults.standard.removeObject(forKey: "projects.automaticCopies")
+            case .shortcuts: prefs.value.shortcuts = [:]
+            case .general:
+                session.projects?.resume = false
+                skipRemoval = false
+                Localization.shared.language = .system
+            case .appearance:
+                prefs.value.display = .init()
+                session.filmstripCollapsed = false
+                session.rightCollapsed = false
+                SectionLayoutStore.resetAllLayout()
+                InterfaceScaleStore.shared.scale = .defaultValue
+            case .rendering:
+                decoupleEffects = false
+                prefs.value.editing = .init()
+                if cropRecalc { prefs.value.editing.mapCrop = false }
+                if session.diBlueCompensation { prefs.value.editing.blue = false }
+            case .memory:
+                UserDefaults.standard.removeObject(forKey: "cache.customParent")
+                session.fastStockPreview = false
+                session.setPreviewLongEdge(Session.defaultPreviewEdge)
+                diagnostics.memoryReserveMegabytes = Diagnostics.defaultMemoryReserveMB
+                diagnostics.memoryCapMegabytes = Diagnostics.defaultMemoryCapMB
+                diagnostics.allowOverReserve = false
+                diagnostics.diskCacheCapMegabytes = Diagnostics.defaultDiskCacheCapMB
+            case .diagnostics:
+                diagnostics.includeFileNamesInBundle = false
+                diagnostics.perNodeGPUTimings = false
+                diagnostics.level = .normal
+                diagnostics.writeExportJobLog = false
+                diagnostics.retentionDays = LogRetention.default.days
+                diagnostics.retentionMegabytes = 100
+                diagnostics.retentionFiles = LogRetention.default.maxFiles
+                diagnostics.logDirectory = Diagnostics.defaultLogDirectory
+            case .agents:
+                UserDefaults.standard.set(false, forKey: AgentAccess.key)
+                UserDefaults.standard.removeObject(forKey: AgentAccess.denyEdits)
+                UserDefaults.standard.removeObject(forKey: AgentAccess.denyExports)
+            case .covers:
+                UserDefaults.standard.removeObject(forKey: "filmArtwork.choices")
+                UserDefaults.standard.removeObject(forKey: "filmArtwork.alternate")
+            case .about: break
+            }
+        }
+    }
+
+
     private var languageSection: some View {
         let active = Localization.shared.resolved
         return SettingsGroup(L(.setLanguage)) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    PillMenu(label: L(.setLanguage),
-                             options: LanguageSetting.allCases,
-                             title: { $0.label(in: active) },
-                             selection: Binding(get: { Localization.shared.language },
-                                                set: { Localization.shared.language = $0 }))
-                    caption(L(.setLanguageCaption))
-                }
+            VStack(spacing: 8) {
+                SettingsMenu(label: L(.setLanguage),
+                         options: LanguageSetting.allCases,
+                         title: { $0.label(in: active) },
+                         selection: Binding(get: { Localization.shared.language },
+                                            set: { Localization.shared.language = $0 }))
+                caption(L(.setLanguageCaption))
             }
         }
     }
 
     private var relatedToolsSection: some View {
         SettingsGroup(L("Other photography tools", zh: "其他摄影工具")) {
-            SettingsRows {
-                HStack(alignment: .top, spacing: 10) {
-                    Image("PhotoTrail").resizable().scaledToFit()
-                        .frame(width: 32, height: 32).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L("PhotoTrail", zh: "PhotoTrail · 相迹"))
-                            .font(Theme.Font.label).foregroundStyle(Theme.text)
-                        Text(L("Photo geotagging, metadata editing and batch renaming.", zh: "用于照片定位、元数据编辑与批量重命名。"))
-                            .font(Theme.Font.caption).foregroundStyle(Theme.dim)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button(L("View GitHub project ↗", zh: "查看 GitHub 项目 ↗")) {
-                            if let url = URL(string: AboutWindow.photoTrailURL) {
-                                NSWorkspace.shared.open(url)
-                            }
+            HStack(alignment: .top, spacing: 10) {
+                Image("PhotoTrail").resizable().scaledToFit()
+                    .frame(width: 32, height: 32).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("PhotoTrail", zh: "PhotoTrail · 相迹"))
+                        .font(.system(size: 14)).foregroundStyle(Theme.text)
+                    Text(L("Photo geotagging, metadata editing and batch renaming.", zh: "用于照片定位、元数据编辑与批量重命名。"))
+                        .font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(L("View GitHub project ↗", zh: "查看 GitHub 项目 ↗")) {
+                        if let url = URL(string: AboutWindow.photoTrailURL) {
+                            NSWorkspace.shared.open(url)
                         }
-                        .buttonStyle(.link).font(Theme.Font.caption)
                     }
-                    Spacer(minLength: 0)
+                    .buttonStyle(.link).font(.system(size: 13))
                 }
+                Spacer(minLength: 0)
             }
         }
     }
@@ -173,63 +323,57 @@ struct SettingsWindow: View {
 
     private var appearanceSection: some View {
         SettingsGroup(L(.setInterface)) {
-            SettingsRows {
-                VStack(spacing: Theme.Metric.Settings.rowSpacing) {
-                    PillMenu(label: L(.setScale),
-                             options: InterfaceScale.allCases,
-                             title: { $0.label },
-                             selection: Binding(get: { InterfaceScaleStore.shared.scale },
-                                                set: { InterfaceScaleStore.shared.scale = $0 }))
-                    caption(L(.setScaleCaption))
-                    HStack {
-                        Button(L(.setResetLayout)) { SectionLayoutStore.resetAllLayout() }
-                            .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
-                        Spacer(minLength: 0)
-                    }
-                    caption(L(.setResetLayoutCaption))
+            VStack(spacing: 8) {
+                SettingsMenu(label: L(.setScale),
+                         options: InterfaceScale.allCases,
+                         title: { $0.label },
+                         selection: Binding(get: { InterfaceScaleStore.shared.scale },
+                                            set: { InterfaceScaleStore.shared.scale = $0 }))
+                caption(L("Scales the editor and export page immediately.", zh: "立即调整编辑器和导出页面的字号。设置窗口保持当前字号。"))
+                HStack {
+                    Button(L(.setResetLayout)) { pending = .layout }
+                        .buttonStyle(.bordered).font(.system(size: 13))
+                    Spacer(minLength: 0)
                 }
+                caption(L(.setResetLayoutCaption))
             }
         }
     }
 
-    // MARK: - rendering
-
-    @ViewBuilder private var renderingSection: some View {
+    private var previewSection: some View {
         SettingsGroup(L("Preview", zh: "预览")) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    PillMenu(label: L("Preview", zh: "预览"), options: Session.previewEdgeChoices,
-                             title: { "\($0) px" },
-                             selection: Binding(get: { session.previewLongEdge },
-                                                set: { session.setPreviewLongEdge($0) }))
-                    caption(L("The resolution every interactive edit renders at. The frame's own resolution is rendered separately once an edit settles, so this trades responsiveness while dragging against nothing in the finished picture. The recorded cost of a reprint on a 45 MP frame is 13.7 ms at 2560 px, and rises roughly with the pixels.", zh: "每次交互编辑的渲染分辨率。编辑停下后会另外按照片本身的分辨率渲染，所以这里只是拖动时的流畅度，与最终画面无关。在 4500 万像素的照片上，2560 px 时一次重新印放实测约 13.7 ms，大致随像素数增加。"))
-                    ToggleRow(label: L("Fast stock preview", zh: "快速相纸预览"), isOn: $session.fastStockPreview)
-                    caption(L("When a print stock is picked, show the LUT applied to the negative already on the canvas instead of waiting for the full reprint. It is the same table, so the preview and the print agree.", zh: "选择相纸时，先把查找表套用到画布上已有的负片上显示，而不是等待完整的重新印放。用的是同一张表，所以预览与印放结果一致。"))
-                }
+            VStack(spacing: 8) {
+                SettingsMenu(label: L("Preview", zh: "预览"), options: Session.previewEdgeChoices,
+                         title: { [1080: L("Fast", zh: "流畅"), 1920: L("Balanced", zh: "均衡"), 2560: L("High", zh: "高清"), 3840: L("Ultra", zh: "超高清")][$0, default: ""] + " · \($0) px" },
+                         selection: Binding(get: { session.previewLongEdge },
+                                            set: { session.setPreviewLongEdge($0) }))
+                caption(L("Edits use this preview until full resolution is ready. Export size is unchanged.", zh: "调整时先显示预览，完成后更新为完整分辨率。不影响导出尺寸。"))
+                SettingsToggle(label: L("Fast stock preview", zh: "快速相纸预览"), isOn: $session.fastStockPreview)
+                caption(L("Preview a new paper using the existing negative while the final print renders.", zh: "切换相纸时先用当前底片快速预览，减少等待。"))
             }
         }
+
+    }
+    private var blueSection: some View {
         SettingsGroup(L("Digital Intermediate", zh: "数字中间片")) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    ToggleRow(label: L("Blue compensation", zh: "蓝色补偿"),
-                              isOn: Binding(get: { _ = session.diBlueCompensationRevision
-                                                   return session.diBlueCompensation },
-                                            set: { session.diBlueCompensation = $0 }))
-                    caption(L("Saturated blues drift toward violet in the Digital Intermediate: the colour the camera recorded has to be guessed as a spectrum, and the film's blue layer sees that guess differently from your eye. This corrects the drift after the film, in the blue-to-violet hues only, by an amount the engine measures for each film on its own chain — not for any camera, which could not be calibrated one by one. Greys and every other hue are untouched. Off by default.", zh: "数字中间片里高饱和的蓝会偏向紫色：相机记录的颜色必须先被推测成光谱，而胶片的蓝感光层看这个推测的方式和人眼不同。此项在胶片之后、只在蓝到紫的色相范围内修正这种偏移，修正量由引擎针对每种胶片在它自己的处理链上测得，而不是针对某台相机（相机无法逐台校准）。灰阶和其他色相不受影响。默认关闭。"))
-                }
+            VStack(spacing: 8) {
+                SettingsToggle(label: L("Blue compensation", zh: "蓝紫色偏移修正"),
+                          isOn: Binding(get: { WorkflowPreferences.shared.value.editing.blue ?? session.diBlueCompensation },
+                                        set: { WorkflowPreferences.shared.value.editing.blue = $0 }))
+                caption(L("Corrects saturated blues that shift toward violet in the digital intermediate. New imports only.", zh: "修正数字中间片中高饱和蓝色偏紫的问题。仅影响新导入的照片。"))
             }
         }
+
+    }
+    private var effectsSection: some View {
         SettingsGroup(L("Film effects", zh: "胶片效果")) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    ToggleRow(label: L("Crop re-maps the frame", zh: "裁剪重新映射画幅"),
-                              isOn: Binding(get: { Session.recalculateEffectsAfterCrop },
-                                            set: { Session.recalculateEffectsAfterCrop = $0
-                                                   session.recomputeFilmFormat() }))
-                    caption(L("Whether cropping changes the physical scale of grain, halation and glare. Off — the default, and the physically true answer — the crop shows less of the same negative and its grain is the size it always was. On, the cropped rectangle *is* the frame: the Film section's Side Length now describes the crop, so a smaller crop gets coarser grain and wider halation, as if the whole negative had been the crop. It applies as you drag the crop, and switching it re-develops the open frame at once. The engine's film size tops out at 200 mm, which a crop to about a fifth of a 135 frame's long edge reaches. This is the setting the Film section's Side Length row is measured against.", zh: "裁剪是否改变颗粒、光晕与耀光的物理尺度。关闭（默认，也是物理上正确的做法）时，裁剪只是看到同一张负片的更小部分，颗粒大小不变。打开时，裁剪框就是画幅：胶片画幅中的边长描述的是裁剪后的区域，裁得越小颗粒越粗、光晕越宽，就像整张负片本来就是这么大。拖动裁剪时即时生效，切换此项会立即重新显影当前照片。引擎的胶片尺寸上限为 200 mm，大约相当于把 135 画幅的长边裁到五分之一。胶片画幅中的边长一行以此设置为准。"))
-                    ToggleRow(label: L("Decouple effects", zh: "分离效果强度"), isOn: $decoupleEffects)
-                    caption(L("Show strengths for halation and its scatter, DIR couplers and glare. Grain has its own card on the left rail. Every strength is a multiple of what the chosen film would do, so 1 is always that film as modelled. The strengths belong to the frame: turning this off hides the sliders and changes no picture.", zh: "显示光晕及其散射、DIR 耦合剂和耀光的强度滑块。颗粒参数在左侧独立卡片中调整。强度是所选胶片本身效果的倍数，1 始终代表该胶片的模型原样。强度属于照片本身：关闭此项只会隐藏滑块，不会改变任何画面。"))
-                }
+            VStack(spacing: 8) {
+                SettingsToggle(label: L("Crop re-maps the frame", zh: "裁剪后重新计算颗粒与光晕"),
+                          isOn: Binding(get: { WorkflowPreferences.shared.value.editing.mapCrop ?? cropRecalc },
+                                        set: { WorkflowPreferences.shared.value.editing.mapCrop = $0 }))
+                caption(L("Off keeps grain size unchanged. When on, tighter crops produce coarser grain and wider halation. New imports only.", zh: "关闭时保留颗粒大小。开启后，裁剪越多，颗粒越粗、光晕越宽。仅影响新导入的照片。"))
+                SettingsToggle(label: L("Decouple effects", zh: "显示高级胶片效果控制"), isOn: $decoupleEffects)
+                caption(L("Show halation, scatter, DIR and glare sliders. Hiding them keeps photo settings.", zh: "显示光晕、散射、DIR 耦合剂和耀光强度滑块。隐藏后保留已有调整。"))
             }
         }
     }
@@ -241,27 +385,25 @@ struct SettingsWindow: View {
         // `languageSection` gives.
         let chinese = Localization.shared.resolved == .simplifiedChinese
         return SettingsGroup(L("Diagnostics", zh: "诊断")) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    PillMenu(label: L("Log level", zh: "日志级别"), options: LogLevelSetting.allCases,
-                             title: { [chinese] in chinese ? Self.logLevelZH[$0.label] ?? $0.label : $0.label },
-                             selection: Binding(get: { diagnostics.level },
-                                                set: { diagnostics.level = $0 }))
-                    caption(L(diagnostics.level.detail, zh: Self.zh[diagnostics.level.detail] ?? ""))
-                    ToggleRow(label: L("Per-node GPU timings", zh: "逐节点 GPU 计时"),
-                              isOn: Binding(get: { diagnostics.perNodeGPUTimings },
-                                            set: { diagnostics.perNodeGPUTimings = $0 }))
-                    // Visible, not hover help. RFC-016 §5.2 is specific: "the
-                    // Settings toggle must say so in the same sentence". A
-                    // tooltip is not the toggle saying so — it is the toggle
-                    // saying so to whoever already suspected there was
-                    // something to hover over.
-                    caption(L(Diagnostics.perNodeTimingsNote, zh: Self.zh[Diagnostics.perNodeTimingsNote] ?? ""))
-                    ToggleRow(label: L("Write a job log beside exports", zh: "在导出文件旁写入任务日志"),
-                              isOn: Binding(get: { diagnostics.writeExportJobLog },
-                                            set: { diagnostics.writeExportJobLog = $0 }))
-                    caption(L(Diagnostics.exportJobLogNote, zh: Self.zh[Diagnostics.exportJobLogNote] ?? ""))
-                }
+            VStack(spacing: 8) {
+                SettingsMenu(label: L("Log level", zh: "日志级别"), options: LogLevelSetting.allCases,
+                         title: { [chinese] in chinese ? Self.logLevelZH[$0.label] ?? $0.label : $0.label },
+                         selection: Binding(get: { diagnostics.level },
+                                            set: { diagnostics.level = $0 }))
+                caption(L(diagnostics.level.detail, zh: Self.zh[diagnostics.level.detail] ?? ""))
+                SettingsToggle(label: L("Per-node GPU timings", zh: "逐节点 GPU 计时"),
+                          isOn: Binding(get: { diagnostics.perNodeGPUTimings },
+                                        set: { diagnostics.perNodeGPUTimings = $0 }))
+                // Visible, not hover help. RFC-016 §5.2 is specific: "the
+                // Settings toggle must say so in the same sentence". A
+                // tooltip is not the toggle saying so — it is the toggle
+                // saying so to whoever already suspected there was
+                // something to hover over.
+                caption(L(Diagnostics.perNodeTimingsNote, zh: Self.zh[Diagnostics.perNodeTimingsNote] ?? ""))
+                SettingsToggle(label: L("Write a job log beside exports", zh: "在导出文件旁写入任务日志"),
+                          isOn: Binding(get: { diagnostics.writeExportJobLog },
+                                        set: { diagnostics.writeExportJobLog = $0 }))
+                caption(L(Diagnostics.exportJobLogNote, zh: Self.zh[Diagnostics.exportJobLogNote] ?? ""))
             }
         }
     }
@@ -274,111 +416,98 @@ struct SettingsWindow: View {
     /// where it is visible and revocable.
     private var memorySection: some View {
         SettingsGroup(L("Memory", zh: "内存")) {
-            SettingsRows {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let m = diagnostics.memory {
-                        readout(L("Footprint", zh: "占用"), bytes(m.footprintBytes))
-                        readout(L("Session peak", zh: "本次峰值"), bytes(m.peakBytes))
-                        readout(L("Free", zh: "可用"), bytes(m.freeBytes))
-                    } else {
-                        readout(L("Footprint", zh: "占用"), L("not sampled yet", zh: "尚未采样"))
-                    }
-                    Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
-                    // A setting, not a readout — so it lives outside the
-                    // `memory` branch above. Inside it, the control would
-                    // disappear until the first sample landed, which is
-                    // exactly when someone setting up a small machine would
-                    // go looking for it.
-                    intRow(L("Reserve", zh: "预留"), diagnostics.memoryReserveMegabytes, "MB",
-                           Diagnostics.memoryReserveRange) {
-                        diagnostics.memoryReserveMegabytes = $0
-                    }
-                    caption(L(Diagnostics.memoryReserveNote, zh: Self.zh[Diagnostics.memoryReserveNote] ?? ""))
-                    intRow(L("Working-set cap", zh: "工作集上限"),
-                           diagnostics.memoryCapIsUnlimited
-                               ? Diagnostics.defaultMemoryCapMB
-                               : diagnostics.memoryCapMegabytes,
-                           "MB", Diagnostics.memoryCapRange) {
-                        diagnostics.memoryCapMegabytes = $0
-                    }
-                    .disabled(diagnostics.memoryCapIsUnlimited)
-                    ToggleRow(label: L("Unlimited", zh: "不限制"),
-                              isOn: Binding(get: { diagnostics.memoryCapIsUnlimited },
-                                            set: { diagnostics.memoryCapIsUnlimited = $0 }))
-                    caption(L(Diagnostics.memoryCapNote, zh: Self.zh[Diagnostics.memoryCapNote] ?? ""))
-                    Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
-                    readout(L("Held by FrameMatter", zh: "FrameMatter 占用"),
-                            bytes(UInt64(max(0, diagnostics.arena.totalBytes))),
-                            help: arenaBreakdown())
-                    readout(L("Evictable", zh: "可释放"),
-                            bytes(UInt64(max(0, diagnostics.arena.evictableBytes))))
-                    Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
-                    ToggleRow(label: L("Allow exceeding the reserve", zh: "允许超出预留"),
-                              isOn: Binding(get: { diagnostics.allowOverReserve },
-                                            set: { diagnostics.allowOverReserve = $0 }))
-                    caption(L("A frame whose projected peak does not leave the reserve free gets a warning you can override. Nothing is ever blocked; this is the standing answer to that warning, and turning it off makes the app ask again.", zh: "预计峰值会挤占预留内存的照片会收到一条可以忽略的警告。任何操作都不会被阻止；这一项是对该警告的长期回答，关闭后会重新询问。"))
+            VStack(alignment: .leading, spacing: 7) {
+                if let m = diagnostics.memory {
+                    readout(L("Footprint", zh: "应用总占用"), bytes(m.footprintBytes))
+                    readout(L("Session peak", zh: "本次峰值"), bytes(m.peakBytes))
+                    readout(L("Free", zh: "系统可用"), bytes(m.freeBytes))
+                } else {
+                    readout(L("Footprint", zh: "应用总占用"), L("not sampled yet", zh: "尚未采样"))
                 }
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+                // A setting, not a readout — so it lives outside the
+                // `memory` branch above. Inside it, the control would
+                // disappear until the first sample landed, which is
+                // exactly when someone setting up a small machine would
+                // go looking for it.
+                intRow(L("Reserve", zh: "为其他应用预留"), diagnostics.memoryReserveMegabytes, "GB",
+                       Diagnostics.memoryReserveRange, inGB: true) {
+                    diagnostics.memoryReserveMegabytes = $0
+                }
+                caption(L("Warn when an edit may use this reserve. You can still continue.", zh: Self.zh[Diagnostics.memoryReserveNote] ?? ""))
+                intRow(L("Working-set cap", zh: "缓存与临时内存上限"),
+                       diagnostics.memoryCapIsUnlimited
+                           ? Diagnostics.defaultMemoryCapMB
+                           : diagnostics.memoryCapMegabytes,
+                       "GB", Diagnostics.memoryCapRange, inGB: true) {
+                    diagnostics.memoryCapMegabytes = $0
+                }
+                .disabled(diagnostics.memoryCapIsUnlimited)
+                SettingsToggle(label: L("Unlimited", zh: "不限制"),
+                          isOn: Binding(get: { diagnostics.memoryCapIsUnlimited },
+                                        set: { diagnostics.memoryCapIsUnlimited = $0 }))
+                caption(L("Applies to caches and temporary buffers. The open photo stays in memory and total use can be higher.", zh: Self.zh[Diagnostics.memoryCapNote] ?? ""))
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+                readout(L("Held by FrameMatter", zh: "缓存与缓冲区占用"),
+                        bytes(UInt64(max(0, diagnostics.arena.totalBytes))),
+                        help: arenaBreakdown())
+                readout(L("Evictable", zh: "可释放"),
+                        bytes(UInt64(max(0, diagnostics.arena.evictableBytes))))
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+                SettingsToggle(label: L("Allow exceeding the reserve", zh: "跳过预留内存不足提醒"),
+                          isOn: Binding(get: { diagnostics.allowOverReserve },
+                                        set: { diagnostics.allowOverReserve = $0 }))
+                caption(L("Turn off to show the warning again.", zh: "关闭此项可恢复内存不足提醒。"))
             }
         }
     }
 
     // MARK: - disk cache
 
-    /// The disk half of what the app holds, and until now the half nobody
-    /// could see. `DiskCacheStore` has always evicted — against a 16 GB
-    /// constant compiled into it, which is not the same as being managed: no
-    /// readout, no control, and no line in the session record. This section is
-    /// the readout and the control; `Diagnostics.diskCacheCapMegabytes` is the
-    /// line in the record.
-    ///
-    /// It sits under Memory rather than under Logs because it answers the same
-    /// question — what is FrameMatter holding, and what may it hold — for the
-    /// other kind of storage. The unit differs and so does the consequence:
-    /// over the memory cap the app evicts to keep working, over this one it
-    /// evicts to stop growing.
     private var diskCacheSection: some View {
         SettingsGroup(L("Disk cache", zh: "磁盘缓存")) {
-            SettingsRows {
-                VStack(alignment: .leading, spacing: 3) {
-                    if session.hasDiskCache {
-                        readout(L("In use", zh: "已用"), "\(bytes(session.diskCacheBytes))" + L(" of ", zh: " / ")
-                                          + "\(bytes(diagnostics.diskCacheCapBytes))")
-                    } else {
-                        readout(L("In use", zh: "已用"), L("the cache could not be opened", zh: "无法打开缓存"))
-                    }
-                    intRow(L("Limit", zh: "上限"), diagnostics.diskCacheCapMegabytes / 1_000, "GB",
-                           Diagnostics.diskCacheCapGigabyteRange) {
-                        diagnostics.diskCacheCapMegabytes = $0 * 1_000
-                    }
-                    caption(L(Diagnostics.diskCacheCapNote, zh: Self.zh[Diagnostics.diskCacheCapNote] ?? ""))
-                    Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
-                    labelled(L("Location", zh: "位置")) {
-                        Text(Session.diskCacheRoot.path)
-                            .font(Theme.Font.caption).foregroundStyle(Theme.text)
-                            // A path in full, wrapping; never "…/FrameMatter".
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .frame(minHeight: 16)
-                            .background(Theme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    HStack(spacing: 10) {
-                        Button(L("Reveal in Finder", zh: "在访达中显示")) {
-                            NSWorkspace.shared.activateFileViewerSelecting([Session.diskCacheRoot])
-                        }
-                        .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
-                        Button(L("Empty cache now", zh: "立即清空缓存")) {
-                            session.clearDiskCacheNow()
-                        }
-                        .buttonStyle(.plain).font(Theme.Font.caption)
-                        .foregroundStyle(session.hasDiskCache ? Theme.accent : Theme.dim)
-                        .disabled(!session.hasDiskCache)
-                        .help(L("Deletes every cached decode and print. Nothing of yours is in it.", zh: "删除所有缓存的解码与印放结果。其中没有任何你的作品。"))
-                        Spacer()
-                    }
-                    .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 7) {
+                if session.hasDiskCache {
+                    readout(L("In use", zh: "已用"), "\(bytes(session.diskCacheBytes))" + L(" of ", zh: " / ")
+                                      + "\(bytes(diagnostics.diskCacheCapBytes))")
+                } else {
+                    readout(L("In use", zh: "已用"), L("the cache could not be opened", zh: "无法打开缓存"))
                 }
+                if session.hasDiskCache {
+                    ProgressView(value: min(1, Double(session.diskCacheBytes) / Double(max(1, diagnostics.diskCacheCapBytes))))
+                }
+                intRow(L("Limit", zh: "上限"), diagnostics.diskCacheCapMegabytes / 1_000, "GB",
+                       Diagnostics.diskCacheCapGigabyteRange) {
+                    diagnostics.diskCacheCapMegabytes = $0 * 1_000
+                }
+                caption(L("Speeds up reopening photos. Cleared entries rebuild on demand. Originals and edits are kept.", zh: Self.zh[Diagnostics.diskCacheCapNote] ?? ""))
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+                labelled(L("Location", zh: "位置")) {
+                    Text(Session.diskCacheRoot.path)
+                        .font(.system(size: 13)).foregroundStyle(Theme.text)
+                        // A path in full, wrapping; never "…/FrameMatter".
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .frame(minHeight: 16)
+                        .background(Theme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                HStack(spacing: 10) {
+                    Button(L("Reveal in Finder", zh: "在访达中显示")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([Session.diskCacheRoot])
+                    }
+                    .buttonStyle(.bordered).font(.system(size: 13))
+                    Button(L("Empty cache…", zh: "清空缓存…"), role: .destructive) {
+                        pending = .cache(session.diskCacheBytes)
+                    }
+                    .buttonStyle(.bordered).font(.system(size: 13))
+                    .disabled(!session.hasDiskCache || clearing || session.diskCacheBytes == 0)
+                    .help(L("Deletes every cached decode and print. Nothing of yours is in it.", zh: "删除所有缓存的解码与印放结果。其中没有任何你的作品。"))
+                    Spacer()
+                }
+                .padding(.top, 2)
+                if let cacheMessage { caption(cacheMessage) }
             }
         }
     }
@@ -387,45 +516,43 @@ struct SettingsWindow: View {
 
     private var logsSection: some View {
         SettingsGroup(L("Logs", zh: "日志")) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    intRow(L("Keep for", zh: "保留时长"), diagnostics.retentionDays, L("days", zh: "天"), 1...365) {
-                        diagnostics.retentionDays = $0
-                    }
-                    intRow(L("Keep at most", zh: "最多保留"), diagnostics.retentionMegabytes, "MB", 10...10_000) {
-                        diagnostics.retentionMegabytes = $0
-                    }
-                    intRow(L("Keep at most", zh: "最多保留"), diagnostics.retentionFiles, L("files", zh: "个文件"), 1...500) {
-                        diagnostics.retentionFiles = $0
-                    }
-                    caption(L("Whichever limit is reached first wins, oldest file first. Cleaning runs at launch, never during a render.", zh: "先达到哪个上限就按哪个清理，最旧的文件先删。清理在启动时进行，不会在渲染时进行。"))
-                    Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
-                    labelled(L("Destination", zh: "存放位置")) {
-                        Text(diagnostics.logDirectory.path)
-                            .font(Theme.Font.caption).foregroundStyle(Theme.text)
-                            // A path in full, wrapping; never "…/FrameMatter".
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .frame(minHeight: 16)
-                            .background(Theme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        Button(L("Choose…", zh: "选择…")) { chooseLogDirectory() }
-                            .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
-                    }
-                    caption(L(Diagnostics.logDirectoryNote, zh: Self.zh[Diagnostics.logDirectoryNote] ?? ""))
-                    if let f = diagnostics.cleanupFailure { warning(f) }
-                    if let f = diagnostics.writeFailure { warning(f) }
-                    HStack(spacing: 10) {
-                        Button(L("Reveal in Finder", zh: "在访达中显示")) { diagnostics.revealLogsInFinder() }
-                            .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
-                        Button(L("Clear logs now", zh: "立即清空日志")) { diagnostics.clearLogsNow() }
-                            .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
-                            .help(L("Deletes every log file except this session's.", zh: "删除除本次会话以外的所有日志文件。"))
-                        Spacer()
-                    }
-                    .padding(.top, 2)
+            VStack(spacing: 8) {
+                intRow(L("Keep for", zh: "保留时长"), diagnostics.retentionDays, L("days", zh: "天"), 1...365) {
+                    diagnostics.retentionDays = $0
                 }
+                intRow(L("Keep at most", zh: "最多保留"), diagnostics.retentionMegabytes, "MB", 10...10_000) {
+                    diagnostics.retentionMegabytes = $0
+                }
+                intRow(L("Keep at most", zh: "最多保留"), diagnostics.retentionFiles, L("files", zh: "个文件"), 1...500) {
+                    diagnostics.retentionFiles = $0
+                }
+                caption(L("Whichever limit is reached first wins, oldest file first. Cleaning runs at launch, never during a render.", zh: "先达到哪个上限就按哪个清理，最旧的文件先删。清理在启动时进行，不会在渲染时进行。"))
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+                labelled(L("Destination", zh: "存放位置")) {
+                    Text(diagnostics.logDirectory.path)
+                        .font(.system(size: 13)).foregroundStyle(Theme.text)
+                        // A path in full, wrapping; never "…/FrameMatter".
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .frame(minHeight: 16)
+                        .background(Theme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Button(L("Choose…", zh: "选择…")) { chooseLogDirectory() }
+                        .buttonStyle(.bordered).font(.system(size: 13))
+                }
+                caption(L(Diagnostics.logDirectoryNote, zh: Self.zh[Diagnostics.logDirectoryNote] ?? ""))
+                if let f = diagnostics.cleanupFailure { warning(f) }
+                if let f = diagnostics.writeFailure { warning(f) }
+                HStack(spacing: 10) {
+                    Button(L("Reveal in Finder", zh: "在访达中显示")) { diagnostics.revealLogsInFinder() }
+                        .buttonStyle(.bordered).font(.system(size: 13))
+                    Button(L("Clear logs…", zh: "清空日志…"), role: .destructive) { pending = .logs }
+                        .buttonStyle(.bordered).font(.system(size: 13))
+                        .help(L("Deletes every log file except this session's.", zh: "删除除本次会话以外的所有日志文件。"))
+                    Spacer()
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -434,22 +561,20 @@ struct SettingsWindow: View {
 
     private var bundleSection: some View {
         SettingsGroup(L("Diagnostic bundle", zh: "诊断包")) {
-            SettingsRows {
-                VStack(spacing: 4) {
-                    ToggleRow(label: L("Include image file names", zh: "包含图像文件名"),
-                              isOn: Binding(get: { diagnostics.includeFileNamesInBundle },
-                                            set: { diagnostics.includeFileNamesInBundle = $0 }))
-                    caption(L(DiagnosticBundle.fileNamesNote, zh: Self.zh[DiagnosticBundle.fileNamesNote] ?? ""))
-                    HStack(spacing: 10) {
-                        Button(savingBundle ? L("Saving…", zh: "正在保存…") : L("Save diagnostic bundle…", zh: "保存诊断包…")) { saveBundle() }
-                            .buttonStyle(.plain).font(Theme.Font.caption)
-                            .foregroundStyle(savingBundle ? Theme.dim : Theme.accent)
-                            .disabled(savingBundle)
-                        Spacer()
-                    }
-                    caption(L("One zip: the recent log files, the engine's capabilities, the app and engine versions, this machine, the current settings and the last error. Nothing is transmitted — it is written where you choose.", zh: "一个 zip 文件：最近的日志、引擎能力、应用与引擎版本、本机信息、当前设置和最近一次错误。不会上传任何内容，只写到你选择的位置。"))
-                    if let bundleResult { caption(bundleResult) }
+            VStack(spacing: 8) {
+                SettingsToggle(label: L("Include image file names", zh: "包含图像文件名"),
+                          isOn: Binding(get: { diagnostics.includeFileNamesInBundle },
+                                        set: { diagnostics.includeFileNamesInBundle = $0 }))
+                caption(L("Off hides photo names, paths and error details in the bundle.", zh: "关闭时，诊断包会隐藏照片文件名、路径和错误详情。"))
+                HStack(spacing: 10) {
+                    Button(savingBundle ? L("Saving…", zh: "正在保存…") : L("Save diagnostic bundle…", zh: "保存诊断包…")) { saveBundle() }
+                        .buttonStyle(.bordered).font(.system(size: 13))
+                        .foregroundStyle(savingBundle ? Theme.secondaryText : Theme.accent)
+                        .disabled(savingBundle)
+                    Spacer()
                 }
+                caption(L("Saves logs, settings, version and device information locally without uploading.", zh: "将日志、设置、版本、错误和设备信息保存到本地，不会自动上传。"))
+                if let bundleResult { caption(bundleResult) }
             }
         }
     }
@@ -463,48 +588,54 @@ struct SettingsWindow: View {
     /// would.
     private var machineSection: some View {
         SettingsGroup(L("This session", zh: "本次会话")) {
-            SettingsRows {
-                VStack(alignment: .leading, spacing: 3) {
-                    readout(L("App", zh: "应用"), "Build \(Diagnostics.bundleInfo.build)")
-                    readout(L("Engine", zh: "引擎"), diagnostics.engineVersion ?? L("not reported yet", zh: "尚未报告"))
-                    readout(L("Render core", zh: "渲染核心"), session.renderCore ?? L("not reported yet", zh: "尚未报告"))
-                    readout(L("Log file", zh: "日志文件"), diagnostics.currentLogFile?.lastPathComponent ?? L("none", zh: "无"))
-                    Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
-                    HStack(spacing: 10) {
-                        Button(updateStatus == .checking ? L("Checking…", zh: "正在检查…") : L("Check for updates", zh: "检查更新")) {
-                            checkForUpdates()
+            VStack(alignment: .leading, spacing: 7) {
+                readout(L("App", zh: "应用"), "Build \(Diagnostics.bundleInfo.build)")
+                readout(L("Engine", zh: "引擎"), diagnostics.engineVersion ?? L("not reported yet", zh: "尚未报告"))
+                readout(L("Render core", zh: "渲染核心"), session.renderCore ?? L("not reported yet", zh: "尚未报告"))
+                readout(L("Log file", zh: "日志文件"), diagnostics.currentLogFile?.lastPathComponent ?? L("none", zh: "无"))
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+
+                if diagnostics.previousSessionChecked {
+                    if let p = diagnostics.previousSession {
+                        readout(L("Last session", zh: "上次会话"), p.endedCleanly
+                                ? L("ended cleanly", zh: "正常结束")
+                                : L("did not end cleanly (\(p.file))", zh: "未正常结束（\(p.file)）"))
+                        if !p.endedCleanly {
+                            caption(L("That log has no session-end record, which is how a hang, an out-of-memory kill or a crash shows up — the app never got to write one. The file is in the log folder and the diagnostic bundle includes it.", zh: "该日志没有会话结束记录——卡死、内存不足被终止或崩溃都会这样，应用没来得及写下它。文件在日志文件夹中，诊断包也会包含它。"))
                         }
-                        .buttonStyle(.plain).font(Theme.Font.caption)
-                        .foregroundStyle(updateStatus == .checking ? Theme.dim : Theme.accent)
-                        .disabled(updateStatus == .checking)
-                        Text(updateSummary)
-                            .font(Theme.Font.caption).foregroundStyle(Theme.dim)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
+                    } else {
+                        readout(L("Last session", zh: "上次会话"), L("no earlier log", zh: "没有更早的日志"))
                     }
-                    if case .updateAvailable(_, let release) = updateStatus {
-                        Button(L("Open release page", zh: "打开发布页面")) { NSWorkspace.shared.open(release) }
-                            .buttonStyle(.plain).font(Theme.Font.caption)
-                            .foregroundStyle(Theme.accent)
-                    }
-                    if case .failed(let reason) = updateStatus {
-                        warning(L("Could not check: \(reason)", zh: "无法检查：\(reason)"))
-                    }
-                    caption(L("One unauthenticated request to GitHub's public FrameMatter release API, only when you press this. It sends no identifier and no app version.", zh: "仅在你按下时，向 GitHub 公开的 FrameMatter 发布接口发送一次匿名请求。不发送任何标识符或应用版本。"))
-                    if diagnostics.previousSessionChecked {
-                        if let p = diagnostics.previousSession {
-                            readout(L("Last session", zh: "上次会话"), p.endedCleanly
-                                    ? L("ended cleanly", zh: "正常结束")
-                                    : L("did not end cleanly (\(p.file))", zh: "未正常结束（\(p.file)）"))
-                            if !p.endedCleanly {
-                                caption(L("That log has no session-end record, which is how a hang, an out-of-memory kill or a crash shows up — the app never got to write one. The file is in the log folder and the diagnostic bundle includes it.", zh: "该日志没有会话结束记录——卡死、内存不足被终止或崩溃都会这样，应用没来得及写下它。文件在日志文件夹中，诊断包也会包含它。"))
-                            }
-                        } else {
-                            readout(L("Last session", zh: "上次会话"), L("no earlier log", zh: "没有更早的日志"))
-                        }
-                    }
-                    if let e = diagnostics.lastError { warning(L("Last error — ", zh: "最近一次错误 — ") + e) }
                 }
+                if let e = diagnostics.lastError { warning(L("Last error — ", zh: "最近一次错误 — ") + e) }
+            }
+        }
+    }
+
+    private var updateSection: some View {
+        SettingsGroup(L("Updates", zh: "软件更新")) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Button(updateStatus == .checking ? L("Checking…", zh: "正在检查…") : L("Check for updates", zh: "检查更新")) {
+                        checkForUpdates()
+                    }
+                    .buttonStyle(.bordered).font(.system(size: 13))
+                    .foregroundStyle(updateStatus == .checking ? Theme.secondaryText : Theme.accent)
+                    .disabled(updateStatus == .checking)
+                    Text(updateSummary)
+                        .font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                if case .updateAvailable(_, let release) = updateStatus {
+                    Button(L("Open release page", zh: "打开发布页面")) { NSWorkspace.shared.open(release) }
+                        .buttonStyle(.bordered).font(.system(size: 13))
+                        .foregroundStyle(Theme.accent)
+                }
+                if case .failed(let reason) = updateStatus {
+                    warning(L("Could not check: \(reason)", zh: "无法检查：\(reason)"))
+                }
+                caption(L("Only checks GitHub when requested.", zh: "仅在点击时访问 GitHub 检查更新。"))
             }
         }
     }
@@ -519,15 +650,15 @@ struct SettingsWindow: View {
         Diagnostics.exportJobLogNote:
             "在每个导出文件旁写入一个 .joblog.jsonl：配方、引擎版本、耗时和实际应用的曝光。无论是否打开，会话日志都会记录每次导出。",
         Diagnostics.memoryReserveNote:
-            "FrameMatter 为其他程序留出的空闲内存。预计峰值放不进这一预留的照片会收到一条可以忽略的警告，绝不会被拒绝。下方的选项只会关掉警告，不会影响释放。",
+            "预计会占用这部分内存时提示，仍可继续处理照片。",
         Diagnostics.memoryCapNote:
-            "FrameMatter 可在缓存和临时缓冲区中占用的内存。正在查看的照片永远不会被释放，无论此处如何设置。可用内存由本机的其他应用决定；这里是 FrameMatter 自己能决定的部分。",
+            "只限制缓存与临时缓冲区。当前照片会保留，应用总占用可能超过此值。",
         Diagnostics.diskCacheCapNote:
-            "FrameMatter 用于存放解码后的照片和完成的印放的磁盘空间，这样重新打开照片时不必再次解码。这里没有任何你的作品——每一项都能从原始文件重新生成，清空的唯一代价是下次打开这些照片时要多等一会儿。价值最低的条目先被清除，依据是使用频率与生成成本。",
+            "缓存可以加快再次打开照片的速度。清理后会按需重建，原片和编辑记录都会保留。",
         Diagnostics.logDirectoryNote:
             "会话日志的写入位置。更改在下次启动时生效；本次会话继续写入已打开的文件。",
         DiagnosticBundle.fileNamesNote:
-            "诊断包会包含你处理过的图像的文件名。取消勾选后会全部替换为占位符，日志其余内容不变。",
+            "诊断包会包含你处理过的图像的文件名。取消勾选后会隐藏照片文件名、路径和错误详情。",
         LogLevelSetting.normal.detail: "日常记录：打开、渲染、导出、内存与错误。",
         LogLevelSetting.detailed.detail: "增加画布与引擎每一步的记录。下次启动时恢复为“普通”。",
         LogLevelSetting.verbose.detail: "记录全部内容，包括逐节点跟踪。会降低渲染速度，下次启动时恢复为“普通”。",
@@ -541,10 +672,10 @@ struct SettingsWindow: View {
 
     private func readout(_ label: String, _ value: String, help: String? = nil) -> some View {
         HStack(spacing: 0) {
-            Text(label).font(Theme.Font.caption).foregroundStyle(Theme.dim)
-                .fixedSize().padding(.trailing, 6)
-                .frame(minWidth: 96, alignment: .leading)
-            Text(value).font(Theme.Font.caption).foregroundStyle(Theme.text)
+            Text(label).font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
+                .padding(.trailing, 6)
+                .frame(width: 135, alignment: .leading)
+            Text(value).font(.system(size: 13)).foregroundStyle(Theme.text)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -559,29 +690,13 @@ struct SettingsWindow: View {
                              : parts.joined(separator: "\n")
     }
 
-    /// An integer field with its unit beside it. A stepper rather than a
-    /// slider: these are typed numbers with meaningful exact values, and the
-    /// clamping lives in `Diagnostics` so a typed value cannot get out of
-    /// range from here.
     private func intRow(_ label: String, _ value: Int, _ unit: String,
-                        _ range: ClosedRange<Int>, _ set: @escaping (Int) -> Void) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(Theme.Font.label).foregroundStyle(Theme.text)
-                .fixedSize().padding(.trailing, 6)
-                .frame(minWidth: Theme.Metric.sliderLabelWidth, alignment: .leading)
-            Stepper(value: Binding(get: { value }, set: set), in: range) {
-                Text("\(value)").font(Theme.Font.value).foregroundStyle(Theme.text)
-                    .frame(minWidth: 40, alignment: .trailing)
-            }
-            Text(unit).font(Theme.Font.caption).foregroundStyle(Theme.dim)
-            Spacer()
-        }
-        .frame(height: Theme.Metric.rowHeight)
+                        _ range: ClosedRange<Int>, inGB: Bool = false, _ set: @escaping (Int) -> Void) -> some View {
+        return SettingsNumber(label: label, value: value, unit: unit, range: range, set: set, inGB: inGB)
     }
-
     private func labelled<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
         HStack(spacing: 4) {
-            Text(label).font(Theme.Font.label).foregroundStyle(Theme.text)
+            Text(label).font(.system(size: 14)).foregroundStyle(Theme.text)
                 .fixedSize().padding(.trailing, 6)
                 .frame(minWidth: Theme.Metric.sliderLabelWidth, alignment: .leading)
             content()
@@ -592,7 +707,7 @@ struct SettingsWindow: View {
 
     private func caption(_ text: String) -> some View {
         Text(text)
-            .font(Theme.Font.caption).foregroundStyle(Theme.dim)
+            .font(.system(size: 13)).foregroundStyle(Theme.secondaryText).lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 2)
@@ -600,7 +715,7 @@ struct SettingsWindow: View {
 
     private func warning(_ text: String) -> some View {
         Text(text)
-            .font(Theme.Font.caption).foregroundStyle(Theme.accent)
+            .font(.system(size: 13)).foregroundStyle(Theme.accent)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 2)
@@ -636,8 +751,8 @@ struct SettingsWindow: View {
         // is the same sentence the checkbox above carries, so what the user
         // agreed to and what the bundle contains cannot differ.
         panel.message = diagnostics.includeFileNamesInBundle
-            ? DiagnosticBundle.fileNamesNote
-            : L("Image file names will be replaced with placeholders throughout.", zh: "图像文件名将全部替换为占位符。")
+            ? L(DiagnosticBundle.fileNamesNote, zh: Self.zh[DiagnosticBundle.fileNamesNote] ?? "")
+            : L("Image names, paths and error details will be hidden.", zh: "将隐藏图像文件名、路径和错误详情。")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         savingBundle = true
         bundleResult = nil
@@ -676,109 +791,222 @@ struct SettingsWindow: View {
     }
 }
 
-/// Settings content sits directly on the rail, like the editor's controls.
-/// Keeping the inset and spacing in `Theme` prevents this window from growing
-/// a parallel preferences-page visual system.
-struct SettingsRows<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        content()
-            .padding(.horizontal, Theme.Metric.rowInset)
-            .padding(.vertical, Theme.Metric.Settings.rowSpacing)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - pages, tabs and groups (Capture One's preferences, RFC-026)
-
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, rendering, memory, diagnostics, agents, covers
+    case general, appearance, projects, rendering, covers, presets, export, memory, storage, shortcuts, agents, diagnostics, about
     var id: String { rawValue }
 
     @MainActor var title: String {
         switch self {
+        case .projects: L("Projects & Import", zh: "项目与导入")
+        case .presets: L("Presets & Sync", zh: "预设与同步")
+        case .export: L("Export", zh: "导出")
+        case .storage: L("Storage & Data", zh: "存储与数据")
+        case .shortcuts: L("Shortcuts", zh: "快捷键")
         case .general: L(.setTabGeneral)
-        case .rendering: L(.setTabRendering)
-        case .memory: L(.setTabMemory)
-        case .diagnostics: L(.setTabDiagnostics)
+        case .appearance: L("Interface & Layout", zh: "界面与布局")
+        case .rendering: L("Editing & Film", zh: "编辑与显影")
         case .covers: L("Film Covers", zh: "胶片封面")
-        case .agents: L(.setTabAgents)
+        case .memory: L("Performance & Cache", zh: "性能与缓存")
+        case .agents: L("Automation & Agents", zh: "自动化与智能体")
+        case .diagnostics: L("Diagnostics & Logs", zh: "诊断与日志")
+        case .about: L("About", zh: "关于")
         }
     }
 
-    var systemImage: String {
+    var symbol: String {
         switch self {
+        case .projects: "folder"
+        case .presets: "slider.horizontal.2.square"
+        case .export: "square.and.arrow.up"
+        case .storage: "externaldrive"
+        case .shortcuts: "keyboard"
         case .general: "gearshape"
+        case .appearance: "rectangle.split.3x1"
         case .rendering: "slider.horizontal.3"
         case .memory: "memorychip"
         case .diagnostics: "stethoscope"
-        case .covers: "square.grid.3x3"
+        case .covers: "square.grid.2x2"
         case .agents: "terminal"
+        case .about: "info.circle"
+        }
+    }
+
+    var sections: [PreferenceSection] {
+        PreferenceSection.allCases.filter { $0.page == self }
+    }
+}
+
+enum PreferenceSection: CaseIterable {
+    case startup, language, updates, appearance, layout, viewing, projects, imports, editing, effects, blue
+    case covers, presets, output, metadata, preview, memory, disk, cacheLocation, backup, storage, transfer, shortcuts
+    case agents, bundle, machine, diagnostics, logs, about, related
+
+    private var content: (SettingsPage, String, String, String) {
+        switch self {
+        case .layout: (.appearance,"Panels","编辑器布局","间距 密度 工具提示 缩略图 队列 面板 展开 density thumbnails")
+        case .viewing: (.appearance,"Canvas","画布与查看","背景 灰度 缩放 滚轮 处理提示 浮窗 曝光 文件名 zoom hud wheel")
+        case .projects: (.projects,"Projects","项目管理","封面 自动保存 间隔 排序 上次编辑 save order")
+        case .imports: (.projects,"Photo import","照片导入","重复 子文件夹 丢失 选中 排序 duplicates recursive")
+        case .editing: (.rendering,"New photos","新照片默认设置","模拟拍摄 输入 曝光直通 胶片 相纸 自动应用预设 default preset film")
+        case .presets: (.presets,"Selection defaults","默认勾选范围","预设 导入 导出 同步 preset sync scope")
+        case .output: (.export,"Export behavior","导出行为","配方 目录 文件名 冲突 覆盖 失败 访达 recipe folder")
+        case .metadata: (.export,"Metadata","元数据与隐私","GPS EXIF 版权 拍摄时间 copyright")
+        case .cacheLocation: (.memory,"Cache folder","缓存目录","外置 硬盘 cache location")
+        case .backup: (.storage,"Project backup","项目备份","自动备份 恢复 副本 丢失 原片 重新关联 backup restore relink")
+        case .storage: (.storage,"Local storage","本机数据","数据 路径 数据完整性 迁移 migration local")
+        case .transfer: (.storage,"Workflow preferences","工作偏好设置","导入偏好 导出偏好 workflow preferences")
+        case .shortcuts: (.shortcuts,"Shortcuts","快捷键","按键 键盘 keyboard")
+        case .startup: (.general,"Startup & confirmation","启动与确认","继续上次项目 首页 移除照片 删除 队列 询问 不再显示 reopen last project remove queue")
+        case .language: (.general,"Language","语言","系统 中文 英文 Chinese English")
+        case .updates: (.general,"Updates","软件更新","检查更新 版本 GitHub check version")
+        case .appearance: (.appearance,"Interface & layout","界面与布局","缩放 字体 字号 大小 重置 恢复布局 面板 scale font reset layout")
+        case .effects: (.rendering,"Film effects","胶片效果","裁剪 颗粒 光晕 耀光 画幅 显示高级胶片效果控制 高级 grain halation crop glare DIR")
+        case .blue: (.rendering,"Digital intermediate","数字中间片","蓝紫色偏移修正 蓝紫色偏移修正 DI blue compensation")
+        case .covers: (.covers,"Cover selection","封面选择","第二版 默认 自定义 品牌 artwork alternate")
+        case .preview: (.memory,"Interactive preview","交互预览","快速相纸预览 分辨率 渲染 画质 清晰度 fast stock resolution")
+        case .memory: (.memory,"Memory","内存","占用 可用 工作集上限 预留 允许超出预留 不限制 RAM reserve unlimited")
+        case .disk: (.memory,"Disk cache","磁盘缓存","空间 硬盘 清空缓存 清理 位置 容量 上限 storage clear limit")
+        case .agents: (.agents,"Agent access","智能体访问","访问权限 编辑权限 导出权限 命令行 安装 自动化 Codex Claude MCP CLI tools")
+        case .bundle: (.diagnostics,"Diagnostic bundle","诊断包","保存诊断包 包含图像文件名 隐私 privacy filename")
+        case .machine: (.diagnostics,"Session","本次会话","引擎 渲染核心 日志文件 上次会话 错误 engine error")
+        case .diagnostics: (.diagnostics,"Logging & timings","日志与计时","日志级别 GPU 计时 导出 任务日志 log level export timing")
+        case .logs: (.diagnostics,"Log storage","日志存储","存放位置 保留时长 最多保留 清空日志 清理 路径 directory retention clear")
+        case .about: (.about,"About FrameMatter","关于 FrameMatter","版本 开源 许可 署名 license version")
+        case .related: (.about,"Other photography tools","其他摄影工具","PhotoTrail 相迹")
+        }
+    }
+    var page: SettingsPage { content.0 }
+    @MainActor var title: String { L(content.1, zh: content.2) }
+    @MainActor func matches(_ query: String) -> Bool {
+        let text = [page.title, content.1, content.2, content.3].joined(separator: " ")
+        return query.split(whereSeparator: \.isWhitespace).allSatisfy { text.localizedCaseInsensitiveContains(String($0)) }
+    }
+}
+
+@MainActor private enum SettingsAction {
+    case cache(UInt64), logs, layout, reset(SettingsPage)
+    var title: String {
+        switch self {
+        case .cache: L("Clear disk cache?", zh: "清空磁盘缓存？")
+        case .logs: L("Clear previous logs?", zh: "清空历史日志？")
+        case .layout: L("Reset panel layout?", zh: "恢复默认面板布局？")
+        case .reset(let page): L("Reset \(page.title)?", zh: "恢复「\(page.title)」的默认设置？")
+        }
+    }
+    var confirm: String {
+        switch self {
+        case .cache, .logs: L("Clear", zh: "清空")
+        default: L("Restore", zh: "恢复")
+        }
+    }
+    var detail: String {
+        switch self {
+        case .cache(let size):
+            let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file)
+            return L("Cache size: \(amount). Originals, projects and presets are kept. Previews will rebuild on demand.",
+                     zh: "当前缓存约 \(amount)。原片、项目、预设和编辑记录都会保留。下次打开可能需要重新计算。")
+        case .logs: return L("Only the current log will be kept.", zh: "仅保留本次运行的日志。")
+        case .layout: return L("Restores panel sizes and expansion states.", zh: "将恢复面板尺寸和展开状态，保留界面缩放。")
+        case .reset(.appearance): return L("Restores panel sizes and expansion states. Resetting the entire page also resets scale.", zh: "恢复面板尺寸和展开状态。恢复整页时也会重置界面缩放。")
+        case .reset(.covers): return L("All custom cover selections will be removed.", zh: "所有自定义封面选择都会恢复为默认值，不影响显影效果。")
+        case .reset(.agents): return L("Turns off agent access. Installed commands remain.", zh: "关闭外部工具访问权限，保留已安装的命令行工具。")
+        case .reset(.storage): return L("Stops automatic backups. Existing backups are kept.", zh: "关闭自动备份，保留已有备份文件。")
+        case .reset(.rendering): return L("Reset defaults for new imports.", zh: "将恢复新照片的显影默认值，保留已有照片的调整。")
+        default: return L("Only this page changes. Projects, photos and presets are kept.", zh: "只恢复本页设置，保留项目、照片和预设。")
         }
     }
 }
 
-/// The toolbar: an icon over its name per page, the chosen one on a plate
-/// with its icon in the accent, as Capture One draws it.
-struct SettingsTabBar: View {
-    @Binding var selection: SettingsPage
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(SettingsPage.allCases) { page in
-                let on = page == selection
-                Button { selection = page } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: page.systemImage)
-                            .font(.system(size: 16 * InterfaceScaleStore.shared.scale.factor))
-                            .foregroundStyle(on ? Theme.accent : Theme.secondaryText)
-                            .frame(height: 20 * InterfaceScaleStore.shared.scale.factor)
-                        Text(page.title)
-                            .font(Theme.Font.caption)
-                            .foregroundStyle(on ? Theme.text : Theme.dim)
-                            .fixedSize()
-                    }
-                    .frame(minWidth: Theme.Metric.Settings.tabWidth)
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 4)
-                    .background(on ? Theme.ground : .clear,
-                                in: RoundedRectangle(cornerRadius: Theme.Metric.Settings.tabRadius))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(on ? .isSelected : [])
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-    }
-}
-
-/// One group on a page: a small grey title, a hairline, and its rows. Not
-/// collapsible — the page is short enough to read whole, which is the point
-/// of having pages.
 struct SettingsGroup<Content: View>: View {
     let title: String
-    @ViewBuilder var content: () -> Content
-
-    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+    @ViewBuilder let content: Content
+    init(_ title: String, @ViewBuilder content: () -> Content) {
         self.title = title
-        self.content = content
+        self.content = content()
     }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(Theme.Font.caption.weight(.semibold))
-                    .foregroundStyle(Theme.dim)
-                    .fixedSize()
-                Hairline()
-            }
-            .padding(.horizontal, Theme.Metric.rowInset)
-            .padding(.top, 4)
-            content()
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.system(size: 15, weight: .semibold))
+            VStack(alignment: .leading, spacing: 8) { content }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
         }
+    }
+}
+
+struct SettingsToggle: View {
+    let label: String
+    @Binding var isOn: Bool
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            Text(label).font(.system(size: 14)).frame(maxWidth: .infinity, alignment: .leading)
+        }.toggleStyle(.switch).controlSize(.small).frame(minHeight: 30)
+    }
+}
+
+private struct SettingsMenu<T: Hashable>: View {
+    let label: String
+    let options: [T]
+    let title: (T) -> String
+    @Binding var selection: T
+    var body: some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Picker(label, selection: $selection) {
+                ForEach(options, id: \.self) { Text(title($0)).tag($0) }
+            }.labelsHidden().frame(width: 210)
+        }.frame(minHeight: 30)
+    }
+}
+
+enum SettingsInput {
+    static func storedValue(_ draft: String, range: ClosedRange<Int>, inGB: Bool,
+                            locale: Locale = .current) -> Int? {
+        guard let number = try? Double(draft, format: .number.locale(locale), lenient: false),
+              number.isFinite else { return nil }
+        let scaled = number * (inGB ? 1000 : 1)
+        return Int(min(Double(range.upperBound), max(Double(range.lowerBound), scaled.rounded())))
+    }
+}
+
+private struct SettingsNumber: View {
+    let label: String
+    let value: Int
+    let unit: String
+    let range: ClosedRange<Int>
+    let set: (Int) -> Void
+    let inGB: Bool
+    @FocusState private var focused: Bool
+    @State private var draft = ""
+    private var step: Int { inGB ? 250 : 1 }
+    private var display: String {
+        inGB ? (Double(value) / 1000).formatted(.number.precision(.fractionLength(0...3))) : String(value)
+    }
+    private func commit() {
+        guard draft != display else { return }
+        if let number = SettingsInput.storedValue(draft, range: range, inGB: inGB) {
+            set(number)
+        }
+    }
+    var body: some View {
+        HStack {
+            Text(label)
+            Spacer()
+            TextField(label, text: $draft)
+                .focused($focused).multilineTextAlignment(.trailing).monospacedDigit()
+                .frame(width: 85)
+                .onAppear { draft = display }
+                .onChange(of: value) { if !focused { draft = display } }
+                .onChange(of: focused) { _, editing in
+                    if !editing { commit(); draft = display }
+                }
+                .onSubmit { focused = false }
+                .onExitCommand { draft = display; focused = false }
+            Stepper(label, value: Binding(get: { value }, set: { set($0) }), in: range, step: step)
+                .labelsHidden()
+            Text(unit).foregroundStyle(.secondary).frame(minWidth: 55, alignment: .leading)
+        }.frame(minHeight: 32)
     }
 }

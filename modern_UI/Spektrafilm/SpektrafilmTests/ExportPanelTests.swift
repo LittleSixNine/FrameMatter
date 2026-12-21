@@ -41,8 +41,7 @@ final class ExportPanelTests: XCTestCase {
         try await super.tearDown()
     }
 
-    /// Host the page in a window and hand back the **pill's** leading edge, in
-    /// window coordinates so two hosts can be compared.
+    /// Measure inward from the right window edge to the visible pill.
     ///
     /// The pill, not the band: the band is deliberately offset seven points
     /// outward so it can be reached from the panel side as well as the canvas
@@ -75,17 +74,17 @@ final class ExportPanelTests: XCTestCase {
         XCTAssertEqual(found.count, 1, "one band — only the settings card folds")
         let band = try XCTUnwrap(found.first)
         XCTAssertGreaterThan(band.bounds.height, 0)
-        return band.convert(band.pillRect, to: nil).minX
+        return frame.width - band.convert(band.pillRect, to: nil).maxX
     }
 
-    /// The tab is on the settings card's trailing edge, so moving that edge
+    /// The tab is on the settings card's leading edge, so moving that edge
     /// moves the tab by the same amount. A tab positioned off `leftWidth`
     /// would not move at all, and this is the assertion that says so.
     func testTheCollapseTabFollowsTheSettingsCardEdge() throws {
         let standard = try pillX(width: Theme.Metric.Export.leftWidth)
         let wide = try pillX(width: Theme.Metric.Export.leftWidth + 120)
         XCTAssertEqual(wide - standard, 120, accuracy: 1,
-                       "the tab should track the card's trailing edge, not a constant")
+                       "the tab should track the card's leading edge, not a constant")
     }
 
     /// And it holds at both bounds, which is where a wrong constant would be
@@ -101,7 +100,7 @@ final class ExportPanelTests: XCTestCase {
     }
 
     /// Folded, the card is out of the layout entirely, so the canvas — and the
-    /// tab hung off it — is at the window's leading edge. This is the case the
+    /// tab hung off it — is at the window's trailing edge. This is the case the
     /// editor got wrong once, when the band belonged to a row that could fold.
     func testTheTabIsAtTheWindowEdgeWhenTheCardIsFolded() throws {
         let x = try pillX(width: Theme.Metric.Export.leftWidth, folded: true)
@@ -139,8 +138,8 @@ final class ExportPanelTests: XCTestCase {
 
         let page = ExportPage(session: session)
         let host = NSHostingView(rootView: page.stripPanel
-            .frame(width: 180, height: 800))
-        host.frame = CGRect(x: 0, y: 0, width: 180, height: 800)
+            .frame(width: 680, height: 186))
+        host.frame = CGRect(x: 0, y: 0, width: 680, height: 186)
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
             XCTFail("Hosting view produced no bitmap; the cell count cannot run")
@@ -161,9 +160,12 @@ final class ExportPanelTests: XCTestCase {
             var bright = 0
             for x in 0..<image.width {
                 let i = (y * image.width + x) * 4
-                if bytes[i] >= 225 && bytes[i + 1] >= 220 && bytes[i + 2] >= 210 { bright += 1 }
+                if bytes[i] >= 225 && bytes[i + 1] >= 220 && bytes[i + 2] >= 210 {
+                    bright += 1
+                    if bright >= image.width / 5 { return true }
+                } else { bright = 0 }
             }
-            return bright >= image.width / 2
+            return false
         }
         var runs = 0
         for (index, y) in bands.enumerated() where index == 0 || y > bands[index - 1] + 1 {
@@ -174,11 +176,28 @@ final class ExportPanelTests: XCTestCase {
         XCTAssertEqual(runs, 2, "only the previewed cell should produce two long outline bands, got \(runs), image \(image.width)x\(image.height), max=\(maximum)")
     }
 
-    /// A portrait preview must be outlined at the fitted image bounds, not at
-    /// the strip cell's nearly-square layout box. The image is generated in
-    /// the test and inserted into the thumbnail cache, so this exercises the
-    /// production cell with real pixel dimensions without adding a fixture.
-    func testTheExportStripPortraitFrameHugsTheDisplayedImage() async throws {
+    func testExportMarkHasRoundedSquareCornersAndDistinctStates() throws {
+        for selected in [true, false] {
+            let view = NSHostingView(rootView: ExportMark(checked: selected, thumbnail: true).background(Color.black))
+            view.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let image = try XCTUnwrap(bitmap.cgImage)
+            let bytes = rgbaBytes(of: image)
+            func orange(_ x: Int, _ y: Int) -> Bool {
+                let i = (image.width * y + x) * 4
+                return bytes[i] > 180 && bytes[i+1] > 100 && bytes[i+2] < 140
+            }
+            let inset = image.width / 6
+            XCTAssertEqual(orange(inset, inset), selected)
+            XCTAssertFalse(orange(0, 0))
+            let center = image.width / 2
+            XCTAssertTrue((center-2...center+2).contains { !orange(center, $0) })
+        }
+    }
+
+    func testPortraitFitsInsideUniformPreviewFrame() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appending(path: "spk-export-portrait-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -198,13 +217,13 @@ final class ExportPanelTests: XCTestCase {
                                  bitsPerComponent: 8, bytesPerRow: 0,
                                  space: CGColorSpaceCreateDeviceRGB(),
                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        portrait.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.08, alpha: 1))
+        portrait.setFillColor(CGColor(red: 0.9, green: 0.08, blue: 0.08, alpha: 1))
         portrait.fill(CGRect(x: 0, y: 0, width: 100, height: 200))
         ThumbnailCache.shared.store(try XCTUnwrap(portrait.makeImage()), for: frameURL)
 
         let host = NSHostingView(rootView: ExportPage(session: session).stripPanel
-            .frame(width: 240, height: 260))
-        host.frame = CGRect(x: 0, y: 0, width: 240, height: 260)
+            .frame(width: 240, height: 186))
+        host.frame = CGRect(x: 0, y: 0, width: 240, height: 186)
         host.layoutSubtreeIfNeeded()
         for _ in 0..<12 {
             host.layoutSubtreeIfNeeded()
@@ -219,28 +238,24 @@ final class ExportPanelTests: XCTestCase {
         let image = try XCTUnwrap(rep.cgImage)
         let bytes = rgbaBytes(of: image)
 
-        // The generated portrait fits to roughly 100 × 200 in the strip's
-        // 205 × 185.6 box. A mistaken cell-box stroke would be nearly the
-        // full 205 px wide; the actual frame is substantially narrower.
-        let brightRows = (0..<image.height).map { y -> (Int, Int, Int) in
+        // The white border follows the tile. The portrait inside it must keep its aspect.
+        var red = CGRect.null
+        var longestWhite = 0
+        for y in 0..<image.height {
             var count = 0
-            var first = image.width
-            var last = -1
             for x in 0..<image.width {
                 let i = (y * image.width + x) * 4
-                if bytes[i] >= 225 && bytes[i + 1] >= 220 && bytes[i + 2] >= 210 {
-                    count += 1
-                    first = min(first, x)
-                    last = x
+                if bytes[i] > 175 && bytes[i+1] < 80 && bytes[i+2] < 80 {
+                    red = red.union(CGRect(x: x, y: y, width: 1, height: 1))
                 }
+                if bytes[i] >= 225 && bytes[i+1] >= 220 && bytes[i+2] >= 210 { count += 1 }
             }
-            return (count, first, last)
+            longestWhite = max(count, longestWhite)
         }
-        let row = try XCTUnwrap(brightRows.max { $0.0 < $1.0 })
-        XCTAssertGreaterThan(row.0, image.width / 4,
-                             "the portrait outline should have a long bright edge")
-        XCTAssertLessThan(row.2 - row.1 + 1, Int(Double(image.width) * 0.7),
-                          "the portrait outline should hug the fitted image, not the cell box")
+        let scale = CGFloat(image.width) / 240
+        XCTAssertEqual(CGFloat(longestWhite) / scale, 192, accuracy: 14)
+        XCTAssertEqual(red.width / scale, 49, accuracy: 3)
+        XCTAssertEqual(red.height / scale, 98, accuracy: 3)
     }
 
     /// Read the renderer into a stable RGBA buffer, independent of its source

@@ -426,3 +426,26 @@ final class AdaptiveSessionTests: XCTestCase {
     }
 
 }
+
+extension AdaptiveSessionTests {
+    func testProjectRestoresDevelopedPhotoWithoutCachedPrint() async throws {
+        let url = try image(gradient: true)
+        let root = url.deletingLastPathComponent()
+        let projects = ProjectLibrary(root: root.appending(path: "Projects"))
+        let first = Session(diskCache: try DiskCacheStore(root: root.appending(path: "Cache1"), capBytes: 100_000_000))
+        first.projects = projects
+        first.createProject([url])
+        first.manualInput.exposure = 1
+        let sid = await first.ensureDeveloped()
+        XCTAssertNotNil(sid)
+        try await wait { first.sidecar.state == .processed }
+        XCTAssertTrue(first.leaveProject())
+        let second = Session(diskCache: try DiskCacheStore(root: root.appending(path: "Cache2"), capBytes: 100_000_000))
+        second.projects = projects
+        second.enterProject(try XCTUnwrap(projects.recent.first))
+        try await wait { second.decoded != nil && !second.working }
+        XCTAssertEqual(second.manualInput.exposure, 1)
+        XCTAssertGreaterThan(second.rendersLanded, 0)
+        XCTAssertTrue(second.leaveProject())
+    }
+}

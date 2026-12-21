@@ -47,6 +47,19 @@ are missing.
 
 ---
 
+## Settings and project portability
+
+The macOS settings window (⌘,) uses a sidebar. ⌘F searches both Chinese and English labels. Editor shortcuts are listed in Settings → Shortcuts. The command menu reads the same bindings.
+
+- **Projects & Import** controls new queues. A drop on Home creates a project. A drop in the editor appends unique photos and preserves the current selection during a batch. A single new photo can open automatically.
+- **Editing & Film** seeds new project photos at import. Existing project edits and imported legacy sidecars have priority. The automatic preset overrides only the fields in its saved scope. The optional per-photo crop and digital intermediate flags preserve the previous behavior when absent.
+- **Presets & Sync** stores separate default selections. Preset bundles and workflow preferences are separate JSON exports. Move both to retain custom looks. Machine-specific cache and output paths, access permissions and diagnostics settings stay local.
+- **Export** sets the initial recipe and defaults for newly created recipes. Existing recipes retain their paths and conflict policies. Interactive prompts apply to manual runs. Metadata options apply to JPEG, TIFF and PNG. GPS is omitted by default. Descriptive text may still identify a place.
+- **Storage & Data** can back up one or all projects to a versioned .fmbackup file. It contains references to originals, project state, edits and half-frame definitions. Back up original image files and linked assets separately. Restoring writes new project IDs and rebases pairs. Optional backups on project close are stored under Application Support/FrameMatter/ProjectBackups. Retention is per project. Automatic rotation first verifies a restore in a temporary directory. Missing or invalid required edits block replacement. The manifest records saved edit URLs separately from the queue. Archives containing retained edits for removed photos use version 2 and require an updated reader. Re-adding a removed photo to a restored project recovers its saved edit. Checking project files reads the saved state without updating project recency.
+- **Project recovery** checks file size and the recorded first 64 KiB digest when available. If a source at the same path changed, recover the matching original before opening the project. Offline files keep their references and the editor can fall back to a visible online frame.
+- **Histogram** samples the cropped and oriented print using the export geometry mapping. The graph is sampled at reduced resolution for large frames.
+- **Performance & Cache** can redirect the rebuildable cache on the next launch. The previous cache stays in place. **Automation & Agents** requires master access for local reads and previews, and offers separate controls for edits and writing output files.
+
 ## 1. Editor layout
 
 The toolbar spans the window. The filmstrip sits below the canvas beside the full-height inspector.
@@ -129,8 +142,8 @@ Settings toggle, off by default.
 select(frame)
   ├─ Core Image decode (CIRAWFilter, boost 0, no gamut map, WB from the sidecar)
   │    ├─ preview texture, Display P3, 1600 px   → canvas immediately, "preview" badge
-  │    └─ half-float linear ProPhoto TIFF        → ~/Library/Caches/com.hanze.spektrafilm/linear/<key>-<wb>.tif
-  ├─ service.open(tiff, full params)             → live-tier negative (film side)
+  │    └─ linear engine input                   → shared MTLBuffer
+  ├─ service.open(frame, full params)             → live-tier negative (film side)
   ├─ service.solve(exposure)                     → the auto-exposure baseline, per Metering
   └─ service.reprint(output: rgba16)             → raw 16-bit RGBA → texture → canvas, badge clears
 
@@ -138,16 +151,11 @@ zoom ≥ 100 % / ≥ 200 %
   └─ service.reprint(tier: preview|full)         → a bigger texture for the same frame, swapped in when it lands
 ```
 
-Opening a *folder* or several files stops at the Browse grid instead: no
-decode, no TIFF, no service call until a frame is chosen. One file is a handoff
-and goes straight to Print. The cache is bounded at 4 GB LRU
-(`Import/LinearCache.swift`); the TIFF is written only after a decode has
-settled, never by a superseded white-balance value.
-
-The service detects the half-float TIFF as linear ProPhoto (verified:
-`detected_input.input_color_space == "ProPhoto RGB"`, `input_cctf_decoding ==
-false`, asserted by `ServiceIntegrationTests`). RAW decode is therefore
-Apple's, not LibRaw's; the sidecar records `decoder: coreimage`.
+Opening a *folder* or several files populates the filmstrip with no
+decode or service call until a frame is chosen. One file opens directly.
+The decoder supplies pixels in memory. Display decodes and finished prints
+use the indexed store under ~/Library/Caches/FrameMatter/store/ with the
+limit selected in Settings.
 
 **Colour rule, stated once.** Textures hold Display P3 *encoded* values (the
 engine's `output_cctf_encoding`; the decoder preview is rendered into P3). The
@@ -280,6 +288,10 @@ in Color Balance scales all wheels together without changing their settings.
 ---
 
 ## 5. Export
+
+Choose Current, Selection or All in the export window. Click a photo to preview it and use the checkmark to change the export list. Changes to a recipe stay in this window until Update or Save As. Metadata switches start from Settings and apply locally. The footer shows the destination and actual photo count. Retry failed photos or continue pending photos before dismissing the result.
+
+Fit uses a reduced display copy. Actual Pixels maps one output pixel to one screen pixel. Shift-Command-P switches between the edit view (Display P3 at original size without output sharpening) and output simulation. JPEG preview simulates compression at the current preview resolution. Use Actual Pixels for detail checks.
 
 `Export/Exporter.swift`, `⌘E`, into `<source dir>/_prints/<name>_<film>_<paper>.<ext>`:
 
@@ -466,11 +478,17 @@ Two habits that made the last rework cheap and are worth keeping:
   exports need `grain_seed` in the shoot layer — a service change.
 - Crop is a one-shot drag; no handles, aspect lock or thirds overlay.
 - Masks (dodge and burn) are not built; the sidecar has no field for them yet.
-- Drops and Import append to the filmstrip. File → Open replaces the queue.
-  Intentional, recorded so it is not reported as a bug.
-- Sidecars are written next to the source files (`<name>.spektra.json`).
-  Opening a folder litters it with them. Fine for a personal tool; worth a
-  sentence in any README aimed at anyone else.
+- The macOS home screen lists local projects. Open or drop files to start one.
+  In the editor, ⌘O and drops append to the queue, ⌘N starts another project,
+  and ⇧⌘P returns home. Right-click a thumbnail to set the project cover.
+  The home background uses a fixed-seed Metal kernel in Resources/ProjectEmulsion.msl.
+  Its 5120 × 2560 sRGB image is generated once on first use and reused across resizes.
+- Per-project sidecars, pair files and queue metadata live in Application Support
+  (`FrameMatter/Projects/<UUID>`). Originals stay in place. The CLI and MCP retain
+  the per-photo store in `FrameMatter/Sidecars`. Importing an edited photo seeds
+  a private copy of its settings. Export recipes live in `FrameMatter/export-recipes.json`.
+  The disk cache uses `~/Library/Caches/FrameMatter/store/` and sessions log
+  to `~/Library/Logs/FrameMatter/` by default.
 - The zoom pill's `Fit · N %` and the histogram are correct only once a print
   has landed; before that the decode preview is on screen.
 - Interactive gestures (slider scrub, curve drag, wheels) are exercised by

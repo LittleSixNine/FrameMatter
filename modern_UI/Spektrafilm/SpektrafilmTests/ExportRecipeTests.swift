@@ -15,6 +15,16 @@ import XCTest
 
 final class ExportRecipeTests: XCTestCase {
 
+    func testInvalidSubfolderHasNoDestination() throws {
+        var recipe = ExportRecipe()
+        for name in ["..", "../outside", "/outside", "nested/dir", "a:b", String(repeating: "a", count: 256)] {
+            recipe.subfolder = name
+            XCTAssertNil(recipe.destination(for: source, context: context()))
+        }
+        recipe.subfolder = ""
+        XCTAssertNotNil(recipe.destination(for: source, context: context()))
+    }
+
     private let source = URL(fileURLWithPath: "/tmp/spk-recipes/_DSC4037.NEF")
 
     private func context(_ name: String = "_DSC4037", counter: Int = 1) -> NamingRule.Context {
@@ -25,31 +35,77 @@ final class ExportRecipeTests: XCTestCase {
 
     // MARK: - naming
 
-    func testTheDefaultRuleIsTheNamingTheAppAlreadyHad() {
-        XCTAssertEqual(NamingRule().stem(context()), "_DSC4037_portra400_endura")
+    func testDefaultNamesUseOriginalAndFilmOnly() {
+        XCTAssertEqual(NamingRule().stem(context()), "_DSC4037_portra400")
+        for recipe in ExportRecipe.defaults {
+            XCTAssertEqual(recipe.naming.chosen, [.originalName, .filmStock], recipe.name)
+        }
+    }
+
+    func testSavedPaperTokenIsPreserved() throws {
+        let data = Data(#"{"tokens":["originalName","filmStock","printStock"]}"#.utf8)
+        let saved = try JSONDecoder().decode(NamingRule.self, from: data)
+        XCTAssertEqual(saved.stem(context()), "_DSC4037_portra400_endura")
     }
 
     func testTokenOrderAndSeparatorAreHonoured() {
         var rule = NamingRule()
-        rule.toggle(.printStock)                     // two tokens left
         rule.move(.filmStock, before: .originalName)
         rule.separator = "-"
         XCTAssertEqual(rule.stem(context()), "portra400-_DSC4037")
     }
 
-    /// `notes.md` is the authority on how many there are: "Four Naming options,
-    /// Original Name, Film, Print, Date are provided and user can only choose
-    /// between these four". Two more used to exist, and a test that only
-    /// checked the ones it knew about would not have noticed them staying.
-    func testThereAreExactlyFourNamingTokens() {
+    func testOriginalTokensKeepOrderBeforeNewTokens() {
         XCTAssertEqual(NameToken.allCases.map(\.rawValue),
-                       ["originalName", "filmStock", "printStock", "date"])
-        XCTAssertEqual(NamingRule().chips.count, 4)
+                       ["originalName", "filmStock", "printStock", "date", "project", "custom", "capture", "number"])
+        XCTAssertEqual(NamingRule().chips.count, 8)
+    }
+
+    func testAdditionalTokensAndRetrySequence() throws {
+        var rule = NamingRule()
+        for t in [NameToken.project, .custom, .capture, .number] { rule.toggle(t) }
+        for t in [NameToken.originalName, .filmStock] { rule.toggle(t) }
+        rule.text = "A/B"
+        rule.start = 9
+        rule.digits = 4
+        var c = context(counter: 3)
+        c.project = "Travel"
+        c.capture = "20261220"
+        XCTAssertEqual(rule.stem(c), "Travel_A-B_20261220_0011")
+        XCTAssertEqual(try JSONDecoder().decode(NamingRule.self, from: JSONEncoder().encode(rule)), rule)
+        let urls = (1...4).map { source.appendingPathExtension(String($0)) }
+        var run = ExportRemainder(urls)
+        run.record(urls[0], failed: false)
+        run.record(urls[1], failed: true)
+        XCTAssertEqual(run.failed, [urls[1]])
+        XCTAssertEqual(run.unprocessed, Array(urls.suffix(2)))
+        run.record(urls[1], failed: false)
+        XCTAssertEqual(run.number[urls[2]], 3)
+        XCTAssertTrue(run.failed.isEmpty)
+        XCTAssertEqual(run.unprocessed, Array(urls.suffix(2)))
+    }
+
+    func testInspectionFindsExistingAndMissingWithoutWriting() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "image.png")
+        let missing = root.appending(path: "missing.png")
+        let out = root.appending(path: "image.jpg")
+        try Data().write(to: url)
+        try Data([1]).write(to: out)
+        var recipe = ExportRecipe(subfolder: "")
+        recipe.naming.toggle(.filmStock)
+        let check = ExportInspection.inspect(urls: [url, missing], recipe: recipe, date: Date(), project: "", inspectConflicts: true) { _ in .default }
+        XCTAssertEqual(check.conflicts, [out])
+        XCTAssertNotNil(check.blocked[missing])
+        XCTAssertEqual(try Data(contentsOf: out), Data([1]))
     }
 
     func testDateRenders() {
         var rule = NamingRule()
-        rule.toggle(.date)                                  // on
+        rule.toggle(.printStock)
+        rule.toggle(.date)
         rule.toggle(.originalName)
         rule.toggle(.filmStock)
         XCTAssertEqual(rule.chosen, [.printStock, .date])
@@ -79,7 +135,6 @@ final class ExportRecipeTests: XCTestCase {
     func testTheLastSelectedTokenCannotBeSwitchedOff() {
         var rule = NamingRule()
         rule.toggle(.filmStock)
-        rule.toggle(.printStock)
         XCTAssertEqual(rule.chosen, [.originalName])
         rule.toggle(.originalName)
         XCTAssertEqual(rule.chosen, [.originalName], "the last token on must stay on")
@@ -92,6 +147,7 @@ final class ExportRecipeTests: XCTestCase {
     /// `order` and `tokens` are separate lists.
     func testDraggingATokenReordersTheFilename() {
         var rule = NamingRule()
+        rule.toggle(.printStock)
         XCTAssertEqual(rule.stem(context()), "_DSC4037_portra400_endura")
         rule.move(.printStock, before: .originalName)
         XCTAssertEqual(rule.chips.first, .printStock)
@@ -100,19 +156,18 @@ final class ExportRecipeTests: XCTestCase {
         // short, which is the off-by-one when the target's index shifts as
         // the dragged token leaves the list.
         rule.resetOrder()
-        XCTAssertEqual(rule.chips, [.originalName, .filmStock, .printStock, .date])
+        XCTAssertEqual(rule.chips, NameToken.allCases)
         rule.move(.date, before: .filmStock)
-        XCTAssertEqual(rule.chips, [.originalName, .date, .filmStock, .printStock])
+        XCTAssertEqual(rule.chips, [.originalName, .date, .filmStock, .printStock, .project, .custom, .capture, .number])
         // And a token already immediately before its target does not move.
         rule.move(.date, before: .filmStock)
-        XCTAssertEqual(rule.chips, [.originalName, .date, .filmStock, .printStock])
+        XCTAssertEqual(rule.chips, [.originalName, .date, .filmStock, .printStock, .project, .custom, .capture, .number])
     }
 
     /// A stock name with a slash in it would otherwise become a directory.
     func testAFilenameCannotCarryAPathSeparator() {
         var rule = NamingRule()
         rule.toggle(.originalName)
-        rule.toggle(.printStock)
         let nasty = NamingRule.Context(originalName: "f", filmStock: "kodak/portra:400",
                                        printStock: "p", pixelSize: .zero, counter: 1, date: Date())
         let stem = rule.stem(nasty)
@@ -208,6 +263,31 @@ final class ExportRecipeTests: XCTestCase {
     /// The three existing-file policies, against a directory that really has
     /// the file in it — the whole point of the policy is what it does when
     /// the file is there, so a test on an empty directory checks nothing.
+    func testBatchNeverOverwritesEarlierFilesAndRejectsLinkedChild() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        var recipe = ExportRecipe()
+        recipe.format = .tiff
+        recipe.folder = .fixed(path: dir.path)
+        recipe.subfolder = "link"
+        try fm.createSymbolicLink(at: dir.appending(path: "link"), withDestinationURL: dir.deletingLastPathComponent())
+        XCTAssertThrowsError(try recipe.checkedDirectory(for: source))
+        recipe.subfolder = ""
+        let first = try XCTUnwrap(recipe.destination(for: source, context: context()))
+        try Data([1]).write(to: first)
+        let second = try XCTUnwrap(recipe.destination(for: source, context: context(), written: [ExportRecipe.batchKey(first)]))
+        try Data([2]).write(to: second)
+        for policy in ExistingFilePolicy.allCases {
+            recipe.existing = policy
+            let next = try XCTUnwrap(recipe.destination(for: source, context: context(), written: [ExportRecipe.batchKey(first)]))
+            XCTAssertTrue(next.lastPathComponent.hasSuffix("-2.tif"))
+        }
+        XCTAssertEqual(try Data(contentsOf: first), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: second), Data([2]))
+    }
+
     func testTheExistingFilePolicies() throws {
         let dir = FileManager.default.temporaryDirectory
             .appending(path: "spk-recipe-\(UUID().uuidString)")
@@ -220,7 +300,7 @@ final class ExportRecipeTests: XCTestCase {
         r.subfolder = ""
         let ctx = context()
         let first = try XCTUnwrap(r.destination(for: source, context: ctx))
-        XCTAssertEqual(first.lastPathComponent, "_DSC4037_portra400_endura.tif")
+        XCTAssertEqual(first.lastPathComponent, "_DSC4037_portra400.tif")
 
         // Nothing on disk yet: every policy gives the plain name.
         for policy in ExistingFilePolicy.allCases {
@@ -239,11 +319,11 @@ final class ExportRecipeTests: XCTestCase {
 
         r.existing = .addSuffix
         let second = try XCTUnwrap(r.destination(for: source, context: ctx))
-        XCTAssertEqual(second.lastPathComponent, "_DSC4037_portra400_endura-1.tif")
+        XCTAssertEqual(second.lastPathComponent, "_DSC4037_portra400-1.tif")
         // And it keeps counting rather than settling on -1 forever.
         try Data("x".utf8).write(to: second)
         let third = try XCTUnwrap(r.destination(for: source, context: ctx))
-        XCTAssertEqual(third.lastPathComponent, "_DSC4037_portra400_endura-2.tif")
+        XCTAssertEqual(third.lastPathComponent, "_DSC4037_portra400-2.tif")
     }
 
     /// `directory(for:)` must not create anything. The export creates it, so
@@ -382,9 +462,9 @@ final class ExportRecipeTests: XCTestCase {
         XCTAssertEqual(r.folder, .fixed(path: "/tmp/old"))
         XCTAssertEqual(r.existing, .overwrite)
         // The two tokens that no longer exist are dropped; the one that does
-        // survives, and the row is the four it always is.
+        // survives, and new tokens remain off.
         XCTAssertEqual(r.naming.chosen, [.filmStock])
-        XCTAssertEqual(r.naming.chips.count, 4)
+        XCTAssertEqual(r.naming.chips, NameToken.allCases)
         // And the fields it predates take their defaults rather than throwing.
         XCTAssertEqual(r.outputSize, .original)
         XCTAssertNil(r.openWith)

@@ -3,7 +3,7 @@ import XCTest
 final class DiskCacheStoreTests: XCTestCase {
     private func root() -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appending(path: "spektralab-disk-cache-\(UUID().uuidString)")
+            .appending(path: "FrameMatter-disk-cache-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
@@ -201,5 +201,113 @@ final class DiskCacheStoreTests: XCTestCase {
         try await store.garbageCollect()
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
+    }
+}
+
+extension DiskCacheStoreTests {
+    func testCacheMigrationPreservesIndexedBytesAfterCollection() async throws {
+        let paths = FrameMatterPaths(library: root())
+        let key = key("migrated")
+        let data = Data((0..<8).map(UInt8.init))
+        do {
+            let old = try DiskCacheStore(root: paths.legacyCache.appending(path: "store"))
+            try await old.store(key: key, data: data, width: 1, height: 1, format: "rgba16Unorm", costMs: 2)
+        }
+        try paths.migrate()
+        let new = try DiskCacheStore(root: paths.cache.appending(path: "store"))
+        try await new.garbageCollect()
+        let loaded = try await new.load(key)
+        XCTAssertEqual(loaded?.data, data)
+        try paths.migrate()
+        let reopened = try DiskCacheStore(root: paths.cache.appending(path: "store"))
+        let second = try await reopened.load(key)
+        XCTAssertEqual(second?.hits, 2)
+    }
+
+    func testMigratesSidecarsPairKeysOrderAndLogsOnce() throws {
+        let paths = FrameMatterPaths(library: root())
+        let fm = FileManager.default
+        let old = paths.legacySupport.appending(path: "Sidecars")
+        let new = paths.support.appending(path: "Sidecars")
+        let pair = old.appending(path: "Pairs/a.spektrapair")
+        let target = new.appending(path: "Pairs/a.spektrapair")
+        try HalfFramePair(folder: paths.library.path).save(to: pair)
+        var edit = Sidecar.newPhoto
+        edit.adjustments.exposure = 1
+        try edit.save(for: pair, destination: old.appending(path: Sidecar.key(for: pair)))
+        let file = paths.library.appending(path: "a.jpg")
+        try edit.save(for: file, destination: old.appending(path: Sidecar.key(for: file)))
+        func put(_ url: URL, _ text: String) throws {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url)
+        }
+        try put(old.appending(path: "Order/a.order.json"), "saved-order")
+        try put(paths.legacyLogs.appending(path: "spektralab-1.jsonl"), "old log")
+        try put(paths.legacyLogs.appending(path: "other.txt"), "unrelated")
+        try put(paths.legacySupport.appending(path: "export-recipes.json"), "old recipes")
+        try put(paths.support.appending(path: "export-recipes.json"), "new recipes")
+        try paths.migrate()
+        XCTAssertEqual(try Data(contentsOf: paths.support.appending(path: "export-recipes.json")), Data("new recipes".utf8))
+        XCTAssertEqual(try Data(contentsOf: new.appending(path: "Order/a.order.json")), Data("saved-order".utf8))
+        XCTAssertEqual(LogCleanup.logFiles(in: paths.logs).map(\.lastPathComponent), ["FrameMatter-1.jsonl"])
+        XCTAssertFalse(fm.fileExists(atPath: paths.logs.appending(path: "other.txt").path))
+        XCTAssertNotNil(HalfFramePair.load(target))
+        let moved = try JSONDecoder().decode(Sidecar.self, from: Data(contentsOf: new.appending(path: Sidecar.key(for: target))))
+        XCTAssertEqual(moved.adjustments.exposure, 1)
+        XCTAssertEqual(moved.source?.path, target.standardizedFileURL.path)
+        let setting = new.appending(path: Sidecar.key(for: file))
+        XCTAssertTrue(fm.contentsEqual(atPath: setting.path, andPath: old.appending(path: Sidecar.key(for: file)).path))
+        try fm.removeItem(at: setting)
+        try paths.migrate()
+        XCTAssertFalse(fm.fileExists(atPath: setting.path))
+    }
+
+    @MainActor func testCustomLogDestinationIsPreserved() throws {
+        let suite = "FrameMatter-logs-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(FrameMatterPaths.current.legacyLogs.path, forKey: "diag.logDirectory")
+        XCTAssertEqual(Diagnostics(defaults: defaults).logDirectory.path, FrameMatterPaths.current.logs.path)
+        defaults.set("/tmp/custom-diagnostics", forKey: "diag.logDirectory")
+        XCTAssertEqual(Diagnostics(defaults: defaults).logDirectory.path, "/tmp/custom-diagnostics")
+        XCTAssertEqual(LogCleanup.sessionPrefix, "FrameMatter-")
+        XCTAssertTrue(ExportRecipeStore.url.path.hasSuffix("/FrameMatter/export-recipes.json"))
+    }
+}
+
+extension DiskCacheStoreTests {
+    func testMigrationProgressAndRetryKeepFinishedFiles() throws {
+        let fm = FileManager.default
+        let paths = FrameMatterPaths(library: root())
+        let from = paths.legacySupport.appending(path: "Sidecars")
+        let to = paths.support.appending(path: "Sidecars")
+        try fm.createDirectory(at: from, withIntermediateDirectories: true)
+        try fm.createDirectory(at: paths.support, withIntermediateDirectories: true)
+        try Data("recipe".utf8).write(to: paths.legacySupport.appending(path: "export-recipes.json"))
+        for i in 1...3 {
+            try Data("edit".utf8).write(to: from.appending(path: "\(i).spektra.json"))
+        }
+        // A file blocking creation of the directory is a recoverable user error.
+        try Data().write(to: to)
+        var events: [MigrationProgress] = []
+        XCTAssertThrowsError(try paths.migrate { events.append($0) })
+        XCTAssertEqual(events.last?.stage, .edits)
+        XCTAssertEqual(events.last?.completed, 1)
+        try fm.removeItem(at: to)
+        let recipe = paths.support.appending(path: "export-recipes.json")
+        try Data("keep".utf8).write(to: recipe)
+        events = []
+        try paths.migrate { events.append($0) }
+        XCTAssertEqual(events.first?.stage, .checking)
+        XCTAssertEqual(events.filter { $0.stage == .edits }.map(\.completed), [0, 1, 2])
+        XCTAssertEqual(events.last?.completed, events.last?.total)
+        XCTAssertEqual(try Data(contentsOf: recipe), Data("keep".utf8))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: to.path).count, 3)
+        try paths.migrate { _ in XCTFail("Completed migrations should not run again") }
+    }
+
+    func testFreshInstallDoesNotShowMigration() throws {
+        let paths = FrameMatterPaths(library: root())
+        try paths.migrate { _ in XCTFail("No previous data") }
     }
 }

@@ -12,7 +12,9 @@ struct ExportMetadata: @unchecked Sendable {
     private let properties: [CFString: Any]
     private let metadata: CGImageMetadata?
 
-    init(source: URL?, fallbackEXIF: [CFString: Any]? = nil) {
+    private let options: WorkflowOptions.Output
+    init(source: URL?, fallbackEXIF: [CFString: Any]? = nil, options: WorkflowOptions.Output = .init()) {
+        self.options = options
         let image = source.flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
         var props = image.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:]
         var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? fallbackEXIF ?? [:]
@@ -26,6 +28,13 @@ struct ExportMetadata: @unchecked Sendable {
 
     func output(width: Int, height: Int) -> (properties: [CFString: Any], xmp: CGImageMetadata) {
         let result = CGImageMetadataCreateMutable()
+        func keeps(_ key: String) -> Bool {
+            let name = key.lowercased()
+            if !options.gps && name.contains("gps") { return false }
+            if !options.date && (name.contains("date") || name.hasPrefix("time") || name.hasPrefix("offsettime") || name.hasPrefix("subsec") || name == "releasetime" || name == "expirationtime") { return false }
+            if !options.rights && ["artist","copyright","rights","creator","byline","by-line","author","credit","contact","ciadr","ciemail","citel","ciurl"].contains(where: name.contains) { return false }
+            return true
+        }
         // Copy descriptive XMP, never old processing instructions, dimensions or HDR references.
         if let metadata, let tags = CGImageMetadataCopyTags(metadata) as? [CGImageMetadataTag] {
             let descriptive: [String: Set<String>] = [
@@ -40,7 +49,7 @@ struct ExportMetadata: @unchecked Sendable {
             for tag in tags {
                 guard let prefix = CGImageMetadataTagCopyPrefix(tag) as String?,
                       let name = CGImageMetadataTagCopyName(tag) as String?,
-                      descriptive[prefix]?.contains(name) == true,
+                      keeps(name), descriptive[prefix]?.contains(name) == true,
                       let namespace = CGImageMetadataTagCopyNamespace(tag) else { continue }
                 CGImageMetadataRegisterNamespaceForPrefix(result, namespace, prefix as CFString, nil)
                 if prefix == "exif", let value = CGImageMetadataTagCopyValue(tag) as? String {
@@ -53,7 +62,7 @@ struct ExportMetadata: @unchecked Sendable {
         }
         // ImageIO drops these standard EXIF undefined fields even when supplied in GPS.
         // Keep a readable source value in XMP rather than silently losing it.
-        if let gps = properties[kCGImagePropertyGPSDictionary] as? [String: Any] {
+        if options.gps, let gps = properties[kCGImagePropertyGPSDictionary] as? [String: Any] {
             for name in ["ProcessingMethod", "AreaInformation"] {
                 if let value = gps[name] as? String {
                     CGImageMetadataRegisterNamespaceForPrefix(result, "urn:framematter:source-metadata:1.0" as CFString, "fm" as CFString, nil)
@@ -75,10 +84,17 @@ struct ExportMetadata: @unchecked Sendable {
                                     "PixelXDimension", "PixelYDimension", "MakerNote", "MakerNoteUnknownText"]
         var output: [CFString: Any] = [:]
         for (group, allowed) in groups {
+            if group == kCGImagePropertyGPSDictionary && !options.gps { continue }
+            if group == kCGImagePropertyExifAuxDictionary && !options.exif { continue }
             guard let entries = properties[group] as? [CFString: Any] else { continue }
             var kept: [CFString: Any] = [:]
             for (key, value) in entries {
                 let name = key as String
+                guard keeps(name) else { continue }
+                if !options.exif {
+                    if group == kCGImagePropertyExifDictionary && !["DateTime","OffsetTime","SubsecTime"].contains(where: name.hasPrefix) { continue }
+                    if group == kCGImagePropertyTIFFDictionary && ["Make","Model"].contains(name) { continue }
+                }
                 if let allowed, !allowed.contains(name) { continue }
                 if group == kCGImagePropertyExifDictionary && omitted.contains(name) { continue }
                 kept[key] = value

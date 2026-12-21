@@ -10,12 +10,26 @@ struct EditorWindow: View {
     /// the request on without either of them owning the other.
     @Environment(\.openWindow) private var openWindow
 
+    @Environment(\.dismissWindow) private var dismissWindow
+
     var body: some View {
-        // One layout. The window used to switch to a `BrowseView` worklist
-        // whenever a folder was open and no frame chosen; that page is gone
-        // and the filmstrip is the only list. Opening a folder still develops
-        // nothing until a frame is picked — see `Session.unloadSelection()`.
-        printLayout
+        Group {
+            if let projects = session.projects, projects.active == nil {
+                ProjectHome(session: session, library: projects)
+            } else {
+                printLayout
+            }
+        }
+        .alert(L("Project notice", zh: "项目提示"), isPresented: Binding(
+            get: { session.projects?.message != nil },
+            set: { if !$0 { session.projects?.message = nil } })) {
+            Button(L("OK", zh: "知道了")) { session.projects?.message = nil }
+        } message: { Text(session.projects?.message ?? "") }
+        .sheet(isPresented: Binding(
+            get: { session.syncFailure != nil },
+            set: { if !$0 { session.syncFailure = nil } })) {
+            SyncFailureSheet(session: session)
+        }
         // A batch export writes whatever frame is open, with whatever it is
         // set to (`Session.batchExporting`): the editor is look-only until the
         // run finishes, so a slider or a click cannot land mid-file.
@@ -30,9 +44,19 @@ struct EditorWindow: View {
                                   leading: Theme.Metric.trafficLightLeading)
                 .frame(width: 0, height: 0)
         )
+        .onAppear {
+            let display = WorkflowPreferences.shared.value.display
+            session.rightCollapsed = display.remember ? UserDefaults.standard.bool(forKey: "layout.rightCollapsed") : !display.inspector
+            if !display.remember { session.filmstripCollapsed = !display.strip }
+        }
+        .onChange(of: WorkflowPreferences.shared.value.display.gray, initial: true) { _, gray in
+            session.renderer.canvasGray = CanvasGround.encodedGray(gray)
+            session.renderer.needsDraw?()
+        }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .onExitCommand {
+            if let projects = session.projects, projects.active == nil { return }
             if session.pointPickerActive || session.showPointRange { session.endPointPreview() }
             else if session.tool == .crop { session.cancelCrop() }
             else if CanvasArea.showsLatitude(for: session), session.latitude.collapseOverlay() { return }
@@ -41,12 +65,14 @@ struct EditorWindow: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            let project = session.projects?.active?.id
             Task { @MainActor in
                 var urls: [URL] = []
                 for p in providers {
                     if let u = try? await p.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? Data,
                        let url = URL(dataRepresentation: u, relativeTo: nil) { urls.append(url) }
                 }
+                guard project == session.projects?.active?.id else { return }
                 session.dropped(files: urls)
             }
             return true
@@ -58,6 +84,9 @@ struct EditorWindow: View {
         // still means "an export was asked for" — it is now consumed here
         // rather than presented, so ⌘E, the editor's menu item and the
         // toolbar's button all keep working without knowing the page moved.
+        .onChange(of: session.projects?.active?.id) { old, _ in
+            if old != nil { dismissWindow(id: ExportWindowID.scene) }
+        }
         .onChange(of: session.showExport) { _, wanted in
             guard wanted else { return }
             session.showExport = false
@@ -81,7 +110,7 @@ struct EditorWindow: View {
                     Hairline(tier: .region)
                     Filmstrip(session: session)
                         .frame(height: session.filmstripCollapsed ? Theme.Metric.filmstripControlsHeight
-                                                                  : Theme.Metric.filmstripHeight)
+                                                                  : (Theme.Metric.filmstripControlsHeight + CGFloat(WorkflowPreferences.shared.value.display.thumb) + 10))
                 }
                 RightPanel(session: session)
                     .environment(\.colorBalanceWidth, ColorBalanceLayout.interior(panelWidth: width))
@@ -321,13 +350,24 @@ struct CanvasArea: View {
                                 .blur(radius: 10)
                         }
                 }
+                if let notice = session.importNotice {
+                    badge(notice).task(id: notice) {
+                        try? await Task.sleep(for: .seconds(4))
+                        if !Task.isCancelled { session.importNotice = nil }
+                    }
+                }
+                if WorkflowPreferences.shared.value.display.info, let file = session.selection {
+                    let size = session.decoded?.pixelSize ?? .zero
+                    badge(file.lastPathComponent + "  " + String(Int(size.width)) + " × " + String(Int(size.height)))
+                }
                 ForEach(session.canvasBadges, id: \.self) { badge($0) }
             }
             .padding(CanvasBadges.inset)
             .allowsHitTesting(false)
         }
         .overlay {
-            if !snapshotMode {
+            let prefs = WorkflowPreferences.shared.value.display
+            if !snapshotMode && prefs.hud && (prefs.exposureHUD || session.canvasStage != .exposure) {
                 CanvasProcessingHUD(stage: session.canvasStage, adjusting: adjusting)
                     .id(session.selection)
                     .allowsHitTesting(false)
@@ -536,6 +576,37 @@ struct WindowDragHandle: NSViewRepresentable {
         override var mouseDownCanMoveWindow: Bool { true }
         override func mouseDown(with event: NSEvent) {
             if event.clickCount == 2 { window?.performZoom(nil) } else { window?.performDrag(with: event) }
+        }
+    }
+}
+
+private struct SyncFailureSheet: View {
+    @Bindable var session: Session
+
+    var body: some View {
+        if let failure = session.syncFailure {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(L("Could not sync \(failure.errors.count) photos", zh: "\(failure.errors.count) 张照片同步失败"))
+                    .font(.title2.bold())
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(failure.errors.keys.sorted(by: { $0.path < $1.path }), id: \.self) { url in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(url.lastPathComponent).bold()
+                                Text(url.deletingLastPathComponent().path).foregroundStyle(.secondary)
+                                Text(failure.errors[url] ?? "")
+                            }.textSelection(.enabled)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 280)
+                HStack {
+                    Spacer()
+                    Button(L("Close", zh: "关闭")) { session.syncFailure = nil }.keyboardShortcut(.cancelAction)
+                    Button(L("Retry failed photos", zh: "仅重试失败照片")) { session.retryFailedSync() }
+                        .disabled(session.batchExporting || failure.source != session.selection)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }.padding(24).frame(width: 510)
         }
     }
 }

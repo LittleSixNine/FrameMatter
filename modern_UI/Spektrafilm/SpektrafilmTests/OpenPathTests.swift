@@ -486,6 +486,16 @@ final class OpenPathTests: XCTestCase {
     /// the solve is asked for while the first reopen is mid-decode (about two
     /// seconds of work) and the second reopen fires 350 ms later, so the
     /// racy interleaving is the deterministic one here, not a coin flip.
+    func testOverlappingRenderCompletionsDoNotClearNewWork() {
+        let session = Session()
+        session.scheduler.onBusy?(true)
+        session.scheduler.onBusy?(true)
+        session.scheduler.onBusy?(false)
+        XCTAssertTrue(session.busy)
+        session.scheduler.onBusy?(false)
+        XCTAssertFalse(session.busy)
+    }
+
     func testSolveDuringASecondReopenLandsOnTheFinalSession() async throws {
         let url = try rawFrame()
         var captured = Sidecar.newPhoto

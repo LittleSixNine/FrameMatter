@@ -487,6 +487,7 @@ struct EffectStrengths: Codable, Equatable, Sendable {
 
 struct FilmParams: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
+        case cropScaleOverride, blueOverride
         case filmStock, printStock, exposureCompensationEV, autoExposureMethod, autoExposure, simulateCapture
         case filmFormatMM, filmFrame, filmSide, sideLengthMM, grainActive, halationActive
         case printBrightnessStops, yFilterShift, mFilterShift, glareActive, scanFilm
@@ -521,6 +522,8 @@ struct FilmParams: Codable, Equatable, Sendable {
         return value
     }
     // Sidecars without this field predate direct exposure and retain their old behaviour.
+    var cropScaleOverride: Bool?
+    var blueOverride: Bool?
     var simulateCapture = true
     var needsFaceEvidence: Bool { simulateCapture && autoExposure && autoExposureMethod == "adaptive" }
 
@@ -744,6 +747,8 @@ struct FilmParams: Codable, Equatable, Sendable {
         printStock = try c.decode(String.self, forKey: .printStock)
         exposureCompensationEV = try c.decode(Double.self, forKey: .exposureCompensationEV)
         autoExposureMethod = try c.decodeIfPresent(String.self, forKey: .autoExposureMethod)
+        cropScaleOverride = try c.decodeIfPresent(Bool.self, forKey: .cropScaleOverride)
+        blueOverride = try c.decodeIfPresent(Bool.self, forKey: .blueOverride)
         simulateCapture = try c.decodeIfPresent(Bool.self, forKey: .simulateCapture) ?? true
         autoExposure = try c.decode(Bool.self, forKey: .autoExposure)
         filmFormatMM = try c.decode(Double.self, forKey: .filmFormatMM)
@@ -886,7 +891,7 @@ struct FilmParams: Codable, Equatable, Sendable {
             // so the Settings switch cannot move any other frame's stamp.
             ("digital_intermediate", .bool(digitalIntermediate), .print),
             ("digital_intermediate_blue_compensation",
-             .bool(digitalIntermediate && FilmParams.diBlueCompensation), .print),
+             .bool(digitalIntermediate && (blueOverride ?? FilmParams.diBlueCompensation)), .print),
         ]
         // RFC-032/031 (API-SPEC §13). The two switches always, the rest only
         // while each is on (`FilmEdgeSettings.wire`).

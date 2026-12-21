@@ -278,7 +278,7 @@ struct HalfFramePair: Codable, Equatable, Sendable {
 
     /// A file for a new pair in `folder`: "Half-Frame Pair 3.spektrapair",
     /// the first number no pair of that folder has.
-    nonisolated static func newURL(in folder: URL) -> URL {
+    nonisolated static func newURL(in folder: URL, storeDirectory: URL = HalfFramePair.storeDirectory) -> URL {
         let tag = String(format: "%06x", abs(folder.standardizedFileURL.path.hashValueStable) % 0xFFFFFF)
         var n = 1
         while true {

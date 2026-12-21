@@ -668,6 +668,23 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertTrue(logged.contains("frame-0001.ARW"), "the placeholder is not the RFC's shape: \(logged)")
     }
 
+    func testBundleHidesPathsAndErrorsEvenWhenNamesContainQuotes() throws {
+        let dir = try configure()
+        let marker = "private-marker-\(UUID().uuidString)"
+        let path = "/tmp/\(marker)/photo-\"\(marker).ARW"
+        log.warn(.open, "decode", [.init("frame", path), .init("directory", marker), .init("error", path)])
+        log.flushNow()
+        for include in [false, true] {
+            let target = dir.appending(path: "privacy-\(include).zip")
+            try DiagnosticBundle.assemble(to: target, includeFileNames: include,
+                inputs: .init(logDirectory: dir, capabilitiesJSON: #"{"nested":[{"path":"\#(marker).ARW"}]}"#,
+                              lastError: marker, settings: ["folder": marker]))
+            let contents = try run("/usr/bin/unzip", ["-p", target.path])
+            XCTAssertEqual(contents.contains(marker), include)
+            XCTAssertTrue(try run("/usr/bin/unzip", ["-l", target.path]).contains("summary.json"))
+        }
+    }
+
     private func run(_ tool: String, _ arguments: [String]) throws -> String {
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: tool), "\(tool) is not available")
         let process = Process()
@@ -1407,5 +1424,43 @@ private final class AdmissionResults: @unchecked Sendable {
 
     var admittedCount: Int {
         lock.withLock { handles.compactMap { $0 }.count }
+    }
+}
+
+extension DiagnosticsTests {
+    func testSettingsFilenamePrivacyDefaultAndExplicitChoice() {
+        let name = "settings.privacy." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let prefs = Diagnostics(defaults: defaults)
+        XCTAssertFalse(prefs.includeFileNamesInBundle)
+        prefs.includeFileNamesInBundle = true
+        XCTAssertTrue(Diagnostics(defaults: defaults).includeFileNamesInBundle)
+    }
+
+    func testSettingsInputUnitsAndBounds() {
+        func megabytes(_ text: String) -> Int? {
+            SettingsInput.storedValue(text, range: Diagnostics.memoryReserveRange,
+                                      inGB: true, locale: Locale(identifier: "zh_CN"))
+        }
+        XCTAssertEqual(megabytes("3.25"), 3250)
+        XCTAssertEqual(megabytes("6.871"), 6871)
+        XCTAssertNil(megabytes("invalid"))
+        XCTAssertEqual(megabytes("999"), Diagnostics.memoryReserveRange.upperBound)
+        XCTAssertEqual(SettingsInput.storedValue("8", range: 1...512, inGB: false), 8)
+    }
+
+    func testSettingsNavigationAndSearch() {
+        for page in SettingsPage.allCases {
+            XCTAssertFalse(page.sections.isEmpty)
+        }
+        XCTAssertEqual(SettingsPage(rawValue: "memory")?.sections, [.preview, .memory, .disk, .cacheLocation])
+        XCTAssertEqual(PreferenceSection.allCases.first { $0.matches("备份") }, .backup)
+        XCTAssertTrue(PreferenceSection.disk.matches("硬盘"))
+        XCTAssertTrue(PreferenceSection.effects.matches("颗粒"))
+        XCTAssertTrue(PreferenceSection.startup.matches("移除"))
+        XCTAssertTrue(PreferenceSection.agents.matches("codex"))
+        XCTAssertTrue(PreferenceSection.preview.matches("相纸"))
+        XCTAssertFalse(PreferenceSection.memory.matches("胶片"))
     }
 }

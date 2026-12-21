@@ -1,0 +1,84 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Independent, aperiodic shot locations. The cells are a spatial index only.
+uint hash32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+uint key(int2 p,uint s) {return hash32(uint(p.x)*0x98765abdu + uint(p.y)*0xa32bdc9bu + s*0x72e31acdu);}
+float rnd(uint h) {return float(h >> 8) * (1.0f/16777216.0f);}
+float field(float2 p, uint seed) {
+    int2 ij=int2(floor(p)); float2 f=fract(p);
+    f=f*f*(3.f-2.f*f);
+    float a=mix(rnd(key(ij,seed)),rnd(key(ij+int2(1,0),seed)),f.x);
+    float b=mix(rnd(key(ij+int2(0,1),seed)),rnd(key(ij+int2(1,1),seed)),f.x);
+    return (mix(a,b,f.y)-0.5f)*4.5f;
+}
+float2 rotateField(float2 p) {return float2(0.8f*p.x+0.6f*p.y,-0.6f*p.x+0.8f*p.y);}
+
+// Sum signed density fluctuations through a mix of small optical footprints.
+// Each scattered deposit has an independent diameter, dye content and density.
+float3 clouds(float2 p, uint seed) {
+    int2 ij=int2(floor(p)); float2 f=fract(p);
+    float3 sum=0;
+    for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i){
+        int2 cell=int2(i,j);
+        uint h=key(ij+cell,seed);
+        uint b=hash32(h+163u), c=hash32(b+397u), d=hash32(c+727u);
+        float2 q=float2(cell)+float2(rnd(h),rnd(b))-f;
+        float radius=0.24f+0.23f*rnd(c);
+        float w=fast::exp(-0.5f*dot(q,q)/(radius*radius));
+        float density=(rnd(d)+rnd(hash32(h+821u))-1.f)*3.46f;
+        float3 dye=float3(rnd(hash32(h+11u)),rnd(hash32(h+12u)),rnd(hash32(h+13u)))-0.5f;
+        sum+=w*(density+1.72f*dye);
+    }
+    return sum;
+}
+
+// Normalized abscissae, crest heights and derivatives measured in C's space.
+constant float3 anchors[]={
+    float3(0,831,101),float3(.085,842,119),float3(.16,852,106),
+    float3(.238,857.5,0),float3(.30,856,-45),float3(.40,846,-90),
+    float3(.55,825,-120),float3(.73,800,-149),float3(.90,774,-157),
+    float3(1,759,-133)
+};
+float boundary(float x) {
+    int i=0;
+    while(i<8 && x>anchors[i+1].x)++i;
+    float3 a=anchors[i], b=anchors[i+1]; float w=b.x-a.x, t=(x-a.x)/w;
+    return mix(a.y,b.y,t*t*(3.f-2.f*t))+w*t*(1.f-t)*mix(a.z,-b.z,t);
+}
+kernel void expose(device uchar4 *out [[buffer(0)]],constant uint2 &size [[buffer(1)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    if(any(gid>=size)) return;
+    float2 p=float2(gid)+0.5f;
+    float2 uv=p/float2(size);
+    float2 r=rotateField(p);
+    float x=uv.x;
+    float crest=boundary(x);
+    float slow=field(r/216.f,190u);
+    float clump=field(p/27.f,385u);
+    float modulation=clamp(1.f+0.085f*slow+0.10f*clump+0.09f*field(r/8.f,82u),0.58f,1.52f);
+    float depth=(uv.y*887.f-crest)+0.55f*field(p/91.f,131u)+0.48f*field(r/26.f,57u)
+              +0.57f*field(p/7.3f,47u)+0.36f*field(r/2.4f,83u);
+    float edge=smoothstep(-26.f,17.f,depth);
+    float intensity=73.f+19.f*smoothstep(.28f,1.f,x);
+    float above=depth/(17.6f+3.8f*x);
+    float below=max(depth,0.f)/(887.f-crest);
+    float light=depth<0.f ? fast::exp(-0.5f*above*above) : fast::exp(-2.35f*pow(below,1.50f));
+    float3 dark=float3(1.6f,15.6f,13.55f)+float3(.18f,.46f,.40f)*slow;
+    float3 base=mix(dark,float3(21.5f,5.f,5.5f),edge);
+    base.r+=light*(intensity-mix(dark.r,21.5f,edge));
+    base.g+=3.4f*light*(1.f-edge)-1.1f*light*edge;
+    float3 grains=0.77f*clouds(p/1.18f,18u)+0.53f*clouds(r/1.93f,220u)
+                 +0.27f*clouds(rotateField(r)/3.32f,34u);
+    uint h=key(int2(gid),451u);
+    float fine=(rnd(h)+rnd(hash32(h))-1.f)*2.45f;
+    grains+=fine*0.44f;
+    float3 amplitude=float3(1.23f,2.20f,2.08f)+float3(9.2f,1.25f,1.10f)*sqrt(light)
+                     +float3(2.7f,-0.85f,-0.73f)*edge;
+    float3 color=base+grains*amplitude*modulation;
+    out[gid.x+gid.y*size.x]=uchar4(uchar3(clamp(round(color),0.f,255.f)),255);
+}

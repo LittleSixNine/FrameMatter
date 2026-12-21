@@ -49,8 +49,8 @@ they stay put; new material goes in new subsections.
 - **The engine returns pixels, never files.** `Exporter.swift` writes every
   file through ImageIO (§8.8).
 - **Three front doors, one implementation.** The window, `FrameMatter cli`
-  and `FrameMatter mcp` drive the same `Session` and save to the same sidecar
-  (§7.9).
+  and `FrameMatter mcp` drive the same `Session`. The interactive window uses
+  project-local edits. CLI and MCP share the legacy per-file store (§7.9).
 
 **Who owns what.** `CONTRACT-frontend-backend.md` §1 governs the wire: a field
 name, tier name, file layout or version number is a wire change even when it
@@ -190,7 +190,7 @@ highlights; changing it changes the picture.
   registers every large holding with an evict closure against two settings:
   a reserve left for the machine and a working-set cap for the app.
 - **A disk cache below RAM** (RFC-019 §8). `DiskCacheStore` keeps decodes and
-  finished prints under `~/Library/Caches/com.hanze.spektralab/store/`: payload
+  finished prints under `~/Library/Caches/FrameMatter/store/`: payload
   files in hashed folders, one SQLite index (`index.sqlite`, system
   `libsqlite3`) ranking entries GDSF-style by recompute cost, hits and age.
   The file is complete before its row is written; a row without a file is
@@ -492,11 +492,35 @@ cache configuration omits the new field and retains its historical bytes.
 
 | what | where | survives |
 |---|---|---|
-| a frame's edits (params, adjustments, geometry, state) | one sidecar per frame in `~/Library/Application Support/SpektraLab/Sidecars/`, named `<file>-<sha256(path)[:16]>.spektra.json`; a moved or renamed file is recognised by a stored fingerprint. Old sidecars beside the image are migrated there on first read | everything |
+| interactive project | `~/Library/Application Support/FrameMatter/Projects/<UUID>/project.json` references originals, selection, order, filter, sort and cover. `Edits/` and `Pairs/` hold independent settings and half-frame definitions | relaunch and cache eviction |
+| legacy and agent edits | one sidecar per frame in `~/Library/Application Support/FrameMatter/Sidecars/`, named `<file>-<sha256(path)[:16]>.spektra.json`. Import snapshots existing edits into the project | independent of project changes |
 | app settings, layout, interface scale | `UserDefaults` (`ui2.*`, `diag.*`) | everything |
 | decodes and finished prints | the disk cache (§4) | until evicted; deleting it costs speed, never work |
-| the session log | `~/Library/Logs/SpektraLab/` (RFC-016), settable | its retention settings |
+| the session log | `~/Library/Logs/FrameMatter/` (RFC-016), settable | its retention settings |
 | an export's job log | `<file>.joblog.jsonl` beside it — **opt-in** since 2026-09-26 (Settings ▸ Diagnostics) | — |
+
+Before the window, CLI or MCP opens its stores, FrameMatter copies missing
+legacy sidecars, pair definitions, ordering, export recipes and session logs
+to the new locations. It rekeys pair edits and keeps the originals as backups.
+An import marker prevents restoring intentionally deleted edits on later launches.
+A custom log directory stays selected. When no new cache store exists, the
+old store moves as a unit. SQLite payload paths are rebased on open before
+garbage collection. An existing new store takes precedence.
+
+On macOS the boot window starts migration off the main actor before constructing
+`Session`, opening diagnostics, or restoring a project. The bar counts completed
+operations, including each file and the final storage marker. A failed attempt
+keeps the window open for Retry or Quit. Retry inventories the remaining work.
+Finder opens are queued until success. Only engine warm-up has a 20-second
+handover deadline. Headless entry points report migration errors on stderr.
+
+The interactive app installs a `ProjectLibrary` on its session. The manifest
+and each sidecar are written atomically. Changing projects flushes pending
+edits, clears selection, history and in-memory textures, and switches the
+sidecar watcher. Duplicating a project remaps pair URLs into the new directory.
+Deleting a project moves only that directory to Trash. A missing original
+keeps its place until relinked. A processed frame without a cached print is
+developed again when opened.
 
 Ordinary single-frame finished prints use the `single-print-3` namespace:
 source file identity, effective decode (as-shot readout numbers excluded),
@@ -542,7 +566,9 @@ surface applies the geometry itself.
   including missing fields in older recipes) or uncompressed (1). Both use
   the same pixels, metadata, preview-page and atomic writer. DI stays on its
   existing dedicated route. CLI/MCP use the saved recipe by name.
-- **Batch is a loop, one frame at a time** (`ExportPage.run`): select →
+- **Export window.** The right rail edits per-recipe drafts until Update or Save As. The scope and exclusions are local. The horizontal strip, grid and batch all use filmstrip sort order. Fit bounds the display copy. Actual Pixels asks for the full proof and divides pixel dimensions by display scale. Optional JPEG simulation uses an in-memory ImageIO round trip on that copy.
+- **Preflight and recovery.** `ExportInspection` checks inputs and destinations on a worker. Overwrite applies only to discovered conflicts. `ExportRemainder` retains original indices for failed and pending jobs within the results sheet. The original batch date and reserved paths survive retries.
+- **Batch is a loop, one frame at a time** (`ExportPage.perform`): select →
   `ensureDeveloped` → `Exporter.export` → next. No queue, no parallelism, no
   database: one full render's peak, not N.
 - **The batch holds the frame.** The exporter writes *whatever frame is open*,
@@ -578,7 +604,8 @@ FrameMatter mcp       a Model Context Protocol server on stdio
 
 - **Parity by construction.** All three run `Session` in the same binary:
   open is `Session.open`, process is `solveNow`, export is `Exporter.export`,
-  edits land in the same sidecar. There is no second implementation to drift.
+  and the editor uses the same sidecar format in its own project directory.
+  Agent changes to the legacy store don't rewrite existing projects.
 - **`AgentTools` is the one table** of tools, arguments and commands; the CLI
   and MCP are two encodings of it.
 - **Off by default.** Every tool is refused until Settings ▸ Agents turns

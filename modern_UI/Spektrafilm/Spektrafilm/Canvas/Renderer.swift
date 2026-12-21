@@ -58,12 +58,13 @@ import QuartzCore
 /// it never changes, and a uniform that cannot change is a uniform that can
 /// disagree with the one place it is used.
 enum CanvasGround {
-    static let value: Float = {
-        let encoded = 0x5F / 255.0
+    static let value = encodedGray(95)
+    static func encodedGray(_ gray: Int) -> Float {
+        let encoded = Double(gray) / 255.0
         let linear = encoded <= 0.040449936 ? encoded / 12.92
                                             : pow((encoded + 0.055) / 1.055, 2.4)
         return Float(linear < 1.0 / 512.0 ? linear * 16 : pow(linear, 1.0 / 1.8))
-    }()
+    }
 }
 
 struct CanvasUniforms {
@@ -252,6 +253,8 @@ final class Renderer: NSObject {
     }
 
     var viewport = ViewportState()
+    var nextView: (CGFloat?, CGPoint?)?
+    var canvasGray = CanvasGround.value
     var showPointRange = false { didSet {
         if oldValue != showPointRange { layer2Dirty = true; needsDraw?() }
     } }
@@ -287,6 +290,7 @@ final class Renderer: NSObject {
     var geometry = Geometry.default {
         didSet {
             guard oldValue != geometry else { return }
+            histogramSource = nil
             // The re-pivot rule lives at this assignment because it is the
             // one write every angle change goes through: the panel's slider
             // and menu hand `session.geometry` a new value, the canvas
@@ -525,6 +529,18 @@ final class Renderer: NSObject {
         else if sourceSize == nil, let texture { sourceSize = CGSize(width: texture.width, height: texture.height) }
         else if let texture, let previous { conformSourceSize(to: texture, previous: previous) }
         refreshLogicalSize()
+        if texture != nil, logical != nil, let (zoom, center) = nextView {
+            nextView = nil
+            viewport.fit()
+            if let zoom {
+                viewport.scale = zoom * viewport.hundredScale
+                let point = center ?? CGPoint(x: 0.5, y: 0.5)
+                viewport.offset = CGPoint(x: viewport.viewport.width / 2 - point.x * viewport.image.width * viewport.scale,
+                                          y: viewport.viewport.height / 2 - point.y * viewport.image.height * viewport.scale)
+                viewport.clamp()
+            }
+            onViewportChanged?()
+        }
         needsDraw?()
     }
 
@@ -774,7 +790,28 @@ final class Renderer: NSObject {
         return dst
     }
 
-    private func encodeHistogram(_ cb: MTLCommandBuffer, src: MTLTexture) {
+    private func encodeHistogram(_ cb: MTLCommandBuffer, src input: MTLTexture) {
+        // Reuse export's geometry mapping on this command buffer. Keep the
+        // intermediate near the histogram's sample budget, even for a full RAW.
+        var src = input
+        if !geometry.isIdentity {
+            let size = CGSize(width: input.width, height: input.height)
+            let output = geometry.outputSize(for: size)
+            let step = max(1, ceil(sqrt(output.width * output.height / 200_000)))
+            let w = max(1, Int(ceil(output.width / step)))
+            let h = max(1, Int(ceil(output.height / step)))
+            guard let mapped = store.makeWritable(width: w, height: h),
+                  let pass = cb.makeComputeCommandEncoder() else { return }
+            var uniform = geometry.uniform(for: size)
+            pass.setComputePipelineState(geometryPipeline)
+            pass.setTexture(input, index: 0)
+            pass.setTexture(mapped, index: 1)
+            pass.setBytes(&uniform, length: MemoryLayout<Geometry.Uniform>.stride, index: 0)
+            pass.dispatchThreadgroups(MTLSize(width: (w+15)/16, height: (h+15)/16, depth: 1),
+                                      threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            pass.endEncoding()
+            src = mapped
+        }
         guard let blit = cb.makeBlitCommandEncoder() else { return }
         blit.fill(buffer: histogramBuffer, range: 0..<histogramBuffer.length, value: 0)
         blit.endEncoding()
@@ -905,6 +942,7 @@ final class Renderer: NSObject {
 
     private func canvasUniforms(shown: MTLTexture?, viewportSize: CGSize, backingScale: CGFloat) -> CanvasUniforms {
         var u = CanvasUniforms()
+        u.surroundGray = canvasGray
         u.viewportSize = SIMD2(Float(viewportSize.width), Float(viewportSize.height))
         guard let shown else { return u }
         // The viewport is in *output* logical pixels, so the sampling

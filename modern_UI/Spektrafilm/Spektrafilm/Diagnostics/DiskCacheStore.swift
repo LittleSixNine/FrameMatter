@@ -97,6 +97,20 @@ actor DiskCacheStore {
         try Self.execute(on: db, """
             INSERT OR IGNORE INTO meta(key, value) VALUES('clock', 0);
         """)
+        // Rebase before garbageCollect sees a missing old path. This also
+        // handles an interruption between moving the store and opening it.
+        let paths = FrameMatterPaths(library: root.deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent())
+        if root.path == paths.cache.appending(path: "store").path {
+            let old = paths.legacyCache.appending(path: "store").path + "/"
+            try Self.execute(on: db, """
+                UPDATE entries SET path = ?1 || substr(path, length(?2) + 1)
+                WHERE substr(path, 1, length(?2)) = ?2
+                """) { statement in
+                sqlite3_bind_text(statement, 1, root.path + "/", -1, sqliteTransient)
+                sqlite3_bind_text(statement, 2, old, -1, sqliteTransient)
+            }
+        }
     }
 
     deinit {

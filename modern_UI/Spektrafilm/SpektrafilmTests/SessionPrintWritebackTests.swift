@@ -91,7 +91,8 @@ final class SessionPrintWritebackTests: XCTestCase {
         XCTAssertEqual(restored.rgba16Bytes(), bytes)
         XCTAssertEqual(second.decodeCount, 0,
                        "the restored print decoded a frame before it was needed")
-        second.decode.inputBalance = BalanceShift(warmth: 30, tint: -10)
+        XCTAssertFalse(second.simulatesCapture)
+        second.manualInput.balance = BalanceShift(warmth: 30, tint: -10)
         try await waitUntil("a new film print after input white balance", timeout: 20) {
             guard let current = second.renderer.store.print(for: firstURL) else { return false }
             return current !== restored && second.serviceSessionIDForExport != nil && !second.busy

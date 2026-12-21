@@ -6,6 +6,7 @@ import SwiftUI
 import AppKit
 
 struct ExportRunStatus {
+    var started = Date()
     var total = 0
     var processed = 0
     var written = 0
@@ -16,6 +17,7 @@ struct ExportRunStatus {
     var detail = ""
     var finished = false
     var cancelled = false
+    var stoppedOnError = false
     var hasWarning = false
 
     enum Phase { case working, success, attention, failure, cancelled }
@@ -27,13 +29,16 @@ struct ExportRunStatus {
         return .success
     }
     @MainActor var title: String {
-        switch phase {
+        if finished && stoppedOnError {
+            return L("Stopped after an error", zh: "导出因错误中止")
+        }
+        return switch phase {
         case .working: L("Exporting…", zh: "正在导出…")
         case .success: L("Export succeeded", zh: "导出成功")
         case .attention: written > 0 ? L("Export finished with notices", zh: "导出完成，请查看提示")
                                     : L("No new files exported", zh: "未导出新文件")
         case .failure: L("Export failed", zh: "导出失败")
-        case .cancelled: L("Export stopped", zh: "导出已停止")
+        case .cancelled: L("Export cancelled", zh: "已手动停止导出")
         }
     }
 }
@@ -42,6 +47,10 @@ struct ExportProgressSheet: View {
     let status: ExportRunStatus
     let stop: () -> Void
     let done: () -> Void
+    let failures: Int
+    let remaining: Int
+    let retry: () -> Void
+    let resume: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -60,6 +69,11 @@ struct ExportProgressSheet: View {
                 }
                 Text(L("\(status.processed) of \(status.total) images finished", zh: "已处理 \(status.processed) / \(status.total) 张"))
                     .font(Theme.Font.label)
+                HStack {
+                    Text(L("Elapsed", zh: "已用时"))
+                    Text(status.started, style: .timer).monospacedDigit()
+                    Text("\(100 * status.processed / max(1, status.total))%")
+                }
                 Text(status.currentFile).font(Theme.Font.caption).lineLimit(2).textSelection(.enabled)
                 Text(L("Rendering and writing the file. Stop takes effect between images.",
                        zh: "正在处理并写入文件；停止会在当前图像处理完成后生效。"))
@@ -75,6 +89,16 @@ struct ExportProgressSheet: View {
                 if let folder = status.files.first?.deletingLastPathComponent() {
                     Text(folder.path).font(Theme.Font.caption).foregroundStyle(Theme.Ink.secondary)
                         .textSelection(.enabled).lineLimit(3)
+                }
+            }
+            if status.finished {
+                HStack {
+                    if failures > 0 {
+                        Button(L("Retry \(failures) failed", zh: "重试失败的 \(failures) 张"), action: retry)
+                    }
+                    if remaining > 0 {
+                        Button(L("Continue \(remaining) pending", zh: "继续导出剩余 \(remaining) 张"), action: resume)
+                    }
                 }
             }
             HStack {

@@ -49,16 +49,18 @@ enum AgentCLI {
             let (name, args, previewOut) = try parse(argv)
             // Before the workspace: a refused call should not boot the engine.
             guard AgentAccess.enabled else { throw AgentError.refused(AgentAccess.refusal) }
-            let result = try await AgentTools.call(name, args, in: AgentWorkspace())
+            guard AgentAccess.permits(name, writesPreview: previewOut != nil) else {
+                throw AgentError.refused("This operation is disabled in Automation & Agents.")
+            }
+            let workspace = AgentWorkspace()
+            let result = try await AgentTools.call(name, args, in: workspace)
             var body = result.body.object ?? ["result": result.body]
             if let p = result.preview, name != "preview_image" {
                 // Asked for with --preview: keep it where the caller said.
+                defer { try? FileManager.default.removeItem(at: p) }
                 if let out = previewOut {
-                    try? FileManager.default.removeItem(at: out)
-                    try FileManager.default.moveItem(at: p, to: out)
+                    try workspace.savePreview(p, to: out)
                     body["preview"] = .string(out.path)
-                } else {
-                    try? FileManager.default.removeItem(at: p)
                 }
             }
             body["ok"] = true

@@ -243,6 +243,13 @@ struct Filmstrip: View {
                                 }
                                 .contextMenu {
                                     let targets = session.removalTargets(for: frame.id)
+                                    if let projects = session.projects, projects.active != nil {
+                                        Button(L("Set as Project Cover", zh: "设为项目封面")) {
+                                            projects.active?.cover = frame.id
+                                            session.saveProject()
+                                        }
+                                        Divider()
+                                    }
                                     Button(targets.count > 1
                                            ? L("Remove \(targets.count) selected photos from queue", zh: "从队列移除选中的 \(targets.count) 张照片")
                                            : L("Remove from queue", zh: "从队列移除")) {
@@ -262,13 +269,13 @@ struct Filmstrip: View {
                                     }
                                     Button(L(.helpResetDefaults)) {
                                         if frame.id == session.selection { session.resetParams(); session.resetAdjustments() }
-                                        else { Sidecar.remove(for: frame.id); session.refreshState(for: frame.id) }
+                                        else { session.removeEdit(for: frame.id); session.refreshState(for: frame.id) }
                                     }
                                 }
                         }
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: Theme.Metric.filmstripThumbnailRowHeight)
+                    .frame(height: (CGFloat(WorkflowPreferences.shared.value.display.thumb) + 10))
                 }
                 .onChange(of: session.selection, initial: true) { _, new in
                     if let new { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(new, anchor: .center) } }
@@ -305,7 +312,7 @@ struct Filmstrip: View {
     private func edgeButton(_ name: String, title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text)
-                .frame(width: 18, height: Theme.Metric.filmstripThumbnailRowHeight).contentShape(Rectangle())
+                .frame(width: 18, height: (CGFloat(WorkflowPreferences.shared.value.display.thumb) + 10)).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -331,6 +338,7 @@ private struct FrameReorder: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         if session.draggedFrame != nil { session.frameOrderChanged(); return true }
+        let project = session.projects?.active?.id
         let providers = info.itemProviders(for: [.fileURL])
         Task { @MainActor in
             var urls: [URL] = []
@@ -338,6 +346,7 @@ private struct FrameReorder: DropDelegate {
                 if let u = try? await p.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? Data,
                    let url = URL(dataRepresentation: u, relativeTo: nil) { urls.append(url) }
             }
+            guard session.projects?.active?.id == project else { return }
             session.dropped(files: urls)
         }
         return true
@@ -372,7 +381,7 @@ struct FilmstripCell: View {
                         .overlay(Image(systemName: "photo").foregroundStyle(Theme.dim))
                 }
             }
-            .frame(height: Theme.Metric.thumbHeight)
+            .frame(height: CGFloat(WorkflowPreferences.shared.value.display.thumb))
             .overlay(RoundedRectangle(cornerRadius: 2)
                 .stroke(Theme.selectionFrame, lineWidth: framing.lineWidth)
                 .opacity(framing.opacity))

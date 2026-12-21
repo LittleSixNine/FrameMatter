@@ -320,7 +320,7 @@ final class FrontendPolicyTests: XCTestCase {
         // asserting on `storeDirectory` here would only be asserting that the
         // redirect works.
         let real = Sidecar.defaultStoreDirectory.path
-        XCTAssertTrue(real.hasSuffix("/Library/Application Support/SpektraLab/Sidecars"), real)
+        XCTAssertTrue(real.hasSuffix("/Library/Application Support/FrameMatter/Sidecars"), real)
         XCTAssertFalse(real.contains(".app/"), "a sidecar must never be written into the bundle")
         let url = Sidecar.url(for: URL(fileURLWithPath: "/tmp/photos/a.NEF"))
         XCTAssertFalse(url.path.hasPrefix("/tmp/photos"), "a sidecar must not be written beside the image")

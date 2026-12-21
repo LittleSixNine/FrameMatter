@@ -499,12 +499,15 @@ final class FilmEdgeSessionTests: XCTestCase {
             var images: [[UInt16]] = []
             var size = CGSize.zero
             for on in [false, true] {
+                let before = session.rendersLanded
                 edit(session) { $0.dateBack.active = true; $0.dateBack.customText = on ? "'88 8 8" : " "; $0.dateBack.brightnessEV = 8 }
                 if session.geometry != geometry { session.geometry = geometry }
-                // An edit may or may not develop (the first pass changes
-                // nothing); either way the canvas is settled after this.
-                try await Task.sleep(for: .seconds(3))
-                try await waitUntil("\(what): idle, date \(on)", timeout: 120) { !session.busy }
+                // A fixed sleep can sample the previous crop between two
+                // renders. Require the requested frame, even on a busy GPU.
+                try await waitUntil("\(what): idle, date \(on)", timeout: 120) {
+                    session.rendersLanded > before && !session.busy && !session.scheduler.pending &&
+                        session.scheduler.sent == session.params
+                }
                 session.renderer.hideFullRender()
                 session.renderer.viewport.resize(viewport: CGSize(width: 900, height: 900),
                                                  image: session.renderer.viewport.image)

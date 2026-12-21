@@ -10,7 +10,7 @@
 import CryptoKit
 import Foundation
 
-enum FilmstripFilter: CaseIterable {
+enum FilmstripFilter: String, Codable, CaseIterable {
     case all, processed, pending
 
     func includes(_ state: FrameState) -> Bool {
@@ -22,7 +22,7 @@ enum FilmstripFilter: CaseIterable {
     }
 }
 
-enum FilmstripSort: CaseIterable {
+enum FilmstripSort: String, Codable, CaseIterable {
     case fileName, fileNameDescending, manual
 
     func applied(to frames: [Frame]) -> [Frame] {

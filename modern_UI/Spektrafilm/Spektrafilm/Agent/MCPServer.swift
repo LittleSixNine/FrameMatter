@@ -39,7 +39,9 @@ final class MCPServer {
             FileHandle.standardError.write(Data("framematter mcp: \(error)\n".utf8))
             return 1
         }
-        workspace.session.flushSave()
+        if AgentAccess.enabled, AgentAccess.permits("edit_image", writesPreview: false) {
+            workspace.session.flushSave()
+        }
         return 0
     }
 

@@ -4,28 +4,15 @@
 
 //  BootWindow.swift — the small window the app shows while the engine starts.
 //
-//  Photoshop and Capture One both do this, and the reason is not decoration:
-//  a photo application has a fixed, unavoidable amount of setup — here the
-//  Python interpreter, numpy/MLX imports, the Metal device, and the pipeline
-//  for one film/paper pair — and doing it silently behind an empty editor
-//  makes a working app look broken.
-//
-//  **The rule.** This window covers work the app has to do anyway. Nothing in
-//  it sleeps and nothing is padded; if the engine is already warm it is on
-//  screen for a few frames. It is a place to *report* the wait, not a way to
-//  manufacture one.
-//
-//  It also reports which engine started, which is the one thing an earlier
-//  session most needed and did not have (HANDOFF-GPU-WIRING §0): a whole day's
-//  work landed against a backend nobody was running, and the only symptom was
-//  that things felt slow.
+//  Migration runs before any editor store opens. The engine warm-up
+//  deadline starts only once migration succeeds.
 
 import AppKit
 import SwiftUI
 
 struct BootWindow: View {
     @Environment(\.openWindow) private var openWindow
-    @Bindable var session: Session
+    let controller: BootWindowController
 
     var body: some View {
         VStack(spacing: 0) {
@@ -40,28 +27,84 @@ struct BootWindow: View {
                 .padding(.top, 2)
             Spacer(minLength: 0)
 
-            // The progress line. `.failed` is deliberately not a dead end —
-            // the editor's blocking panel (contract §2) is where a service
-            // problem is explained and where the restart button is, so boot
-            // hands over rather than trapping the user here.
-            HStack(spacing: 7) {
-                if case .failed = session.bootPhase {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 10)).foregroundStyle(Theme.accent)
+            Group {
+                if let failure = controller.failure {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(L("Migration failed", zh: "旧数据迁移未完成"), systemImage: "exclamationmark.triangle")
+                            .font(.headline).foregroundStyle(Theme.accent)
+                        Text(failure).font(.system(size: 11)).lineLimit(2).help(failure)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Button(L("Quit", zh: "退出")) { NSApp.terminate(nil) }
+                            Spacer()
+                            Button { controller.retry() } label: {
+                                Text(L("Retry", zh: "重试")).font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.black).frame(width: 68, height: 24)
+                                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L("Retry", zh: "重试"))
+                                .keyboardShortcut(.defaultAction)
+                                .accessibilityIdentifier("migration.retry")
+                        }
+                    }
+                    .padding(10)
+                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                } else if let progress = controller.progress {
+                    VStack(spacing: 7) {
+                        HStack {
+                            Text(progress.stage.title)
+                            Spacer()
+                            if progress.total > 0 {
+                                Text("\(progress.completed) / \(progress.total)").monospacedDigit()
+                                Text("\(progress.completed * 100 / progress.total)%")
+                                    .monospacedDigit().foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        if progress.total > 0 {
+                            GeometryReader { proxy in
+                                Capsule().fill(.white.opacity(0.18))
+                                    .overlay(alignment: .leading) {
+                                        Capsule().fill(Theme.accent)
+                                            .frame(width: proxy.size.width * CGFloat(progress.completed) / CGFloat(progress.total))
+                                    }
+                            }
+                            .frame(height: 5)
+                            .accessibilityElement()
+                            .accessibilityLabel(progress.stage.title)
+                            .accessibilityValue("\(progress.completed * 100 / progress.total)%")
+                            .accessibilityIdentifier("migration.progress")
+                        } else {
+                            ProgressView().progressViewStyle(.linear)
+                        }
+                    }
+                    .padding(10)
+                    .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                } else if let session = controller.session {
+                    HStack(spacing: 7) {
+                        if case .failed = session.bootPhase {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 10)).foregroundStyle(Theme.accent)
+                        } else {
+                            ProgressView().controlSize(.small).scaleEffect(0.55)
+                                .frame(width: 12, height: 12)
+                        }
+                        Text(session.bootPhase.label)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Theme.secondaryText)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if let core = session.renderCore {
+                            Text(core.uppercased())
+                                .font(Theme.Font.caption.monospaced())
+                                .foregroundStyle(core == "metal" ? Theme.accent : Theme.dim)
+                                .help("The executor the render service started with.")
+                        }
+                    }
                 } else {
-                    ProgressView().controlSize(.small).scaleEffect(0.55)
-                        .frame(width: 12, height: 12)
-                }
-                Text(session.bootPhase.label)
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(Theme.secondaryText)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                if let core = session.renderCore {
-                    Text(core.uppercased())
-                        .font(Theme.Font.caption.monospaced())
-                        .foregroundStyle(core == "metal" ? Theme.accent : Theme.dim)
-                        .help("The executor the render service started with.")
+                    ProgressView().controlSize(.small)
                 }
             }
             .padding(.horizontal, 18)
@@ -69,18 +112,33 @@ struct BootWindow: View {
         }
         .frame(width: BootWindowController.size.width, height: BootWindowController.size.height)
         .background {
-            // Crop the 1024 px icon at (128, 320), keeping the red wave below the title.
+            // Overscan the window's transparent title bar on older systems.
             Image("BootBackground")
                 .resizable()
                 .frame(width: 480, height: 480)
                 .offset(x: -60, y: -150)
                 .frame(width: BootWindowController.size.width,
                        height: BootWindowController.size.height, alignment: .topLeading)
-                .clipped()
         }
         .preferredColorScheme(.dark)
         .ignoresSafeArea()
         .onAppear { openWindow(id: "editor") }
+    }
+}
+
+private extension MigrationProgress.Stage {
+    @MainActor var title: String {
+        switch self {
+        case .checking: L("Checking previous data…", zh: "正在检查旧数据…")
+        case .projects: L("Migrating projects…", zh: "正在迁移项目…")
+        case .recipes: L("Migrating export recipes…", zh: "正在迁移导出配方…")
+        case .order: L("Migrating photo order…", zh: "正在迁移照片排序…")
+        case .pairs: L("Migrating half-frame pairs…", zh: "正在迁移半格拼接…")
+        case .edits: L("Migrating photo edits…", zh: "正在迁移照片编辑记录…")
+        case .logs: L("Migrating logs…", zh: "正在迁移日志…")
+        case .cache: L("Migrating cache…", zh: "正在迁移缓存…")
+        case .finishing: L("Finishing migration…", zh: "正在完成迁移…")
+        }
     }
 }
 
@@ -91,10 +149,14 @@ struct BootWindow: View {
 /// that. Hiding it and bringing it forward when boot completes gives the
 /// Photoshop shape — small window, then the real one — without fighting the
 /// scene system.
-@MainActor
+@MainActor @Observable
 final class BootWindowController {
     static let size = CGSize(width: 360, height: 190)
 
+    private(set) var progress: MigrationProgress?
+    private(set) var failure: String?
+    private(set) var session: Session?
+    private var start: (() -> Session)?
     private var window: NSWindow?
     private var observer: Task<Void, Never>?
 
@@ -113,18 +175,8 @@ final class BootWindowController {
     }
 
     /// Show it, hide the editor, and hand over when the session says it is up.
-    func present(session: Session) {
-        // An editor window that never appears is worse than a visible one, so
-        // every path below has a `reveal()`.
-        //
-        // Nothing is cached here. This runs from
-        // `applicationDidFinishLaunching`, and at that point SwiftUI has
-        // created **no windows at all** — measured: `NSApp.windows` is empty,
-        // so the old cache was always nil and the fallback in `reveal()` was
-        // doing all the work by luck. The editor is looked up at `reveal()`
-        // time instead, which is the moment it is wanted and by which it
-        // exists.
-
+    func present(start: @escaping () -> Session) {
+        self.start = start
         let w = NSWindow(contentRect: CGRect(origin: .zero, size: BootWindowController.size),
                          styleMask: [.titled, .fullSizeContentView],
                          backing: .buffered, defer: false)
@@ -136,7 +188,7 @@ final class BootWindowController {
         w.standardWindowButton(.zoomButton)?.isHidden = true
         w.appearance = NSAppearance(named: .darkAqua)
         w.backgroundColor = NSColor(srgbRed: 0x2C / 255.0, green: 0x2D / 255.0, blue: 0x2B / 255.0, alpha: 1)
-        let content = NSHostingView(rootView: BootWindow(session: session))
+        let content = NSHostingView(rootView: BootWindow(controller: self))
         content.sizingOptions = []
         w.contentView = content
         // The full-size content includes the hidden title bar, so size the whole window.
@@ -145,7 +197,46 @@ final class BootWindowController {
         w.makeKeyAndOrderFront(nil)
         window = w
 
+        retry()
+    }
+
+    func hideEditorDuringLaunch() {
+        guard window != nil else { return }
+        editorWindow()?.orderOut(nil)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func retry() {
+        guard observer == nil, let start else { return }
+        failure = nil
+        progress = nil
         observer = Task { @MainActor [weak self] in
+            guard let self else { return }
+            hideEditorDuringLaunch()
+            // Keep only the freshest count while the main actor draws the bar.
+            let events = AsyncThrowingStream<MigrationProgress, Error>(bufferingPolicy: .bufferingNewest(1)) { stream in
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        try FrameMatterPaths.current.migrate { stream.yield($0) }
+                        stream.finish()
+                    } catch { stream.finish(throwing: error) }
+                }
+            }
+            do {
+                for try await step in events { progress = step }
+            } catch {
+                let nsError = error as NSError
+                let reason = nsError.localizedFailureReason ?? nsError.localizedDescription
+                failure = reason
+                observer = nil
+                return
+            }
+            progress = nil
+            self.start = nil
+            let session = start()
+            self.session = session
+            await Task.yield()
+
             // A hard ceiling, because a boot window that never goes away is
             // the worst outcome of the whole feature — worse than no boot
             // window at all. If warm-up is still running at the deadline the
@@ -157,7 +248,7 @@ final class BootWindowController {
                 if case .failed = session.bootPhase { break }
                 try? await Task.sleep(for: .milliseconds(60))
             }
-            self?.reveal()
+            self.reveal()
         }
     }
 
@@ -171,6 +262,7 @@ final class BootWindowController {
         // app stuck on a boot screen with a warmed-up session looked like.
         let target = editorWindow()
         window?.orderOut(nil)
+        window?.contentView = nil
         window = nil
         guard let target else {
             // Nothing to hand over to. Say so rather than leaving a user

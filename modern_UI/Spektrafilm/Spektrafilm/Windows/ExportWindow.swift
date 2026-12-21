@@ -42,7 +42,7 @@ struct ExportWindow: View {
 
     var body: some View {
         ExportPage(session: session, startIn: startIn)
-            .frame(minWidth: minWidth, minHeight: Theme.Metric.minWindow.height)
+            .frame(minWidth: 1100, minHeight: Theme.Metric.minWindow.height)
             .background(Theme.ground)
             // Above the page, so the buttons are re-placed whatever the page
             // does and the observer outlives it. See `TrafficLightAlignment`
@@ -55,11 +55,4 @@ struct ExportWindow: View {
             .ignoresSafeArea()
             .preferredColorScheme(.dark)
     }
-
-    /// The drawing's own window. Its centre pane is the part that gives, so
-    /// this is the size at which the capture can be laid over the drawing.
-    /// The side cards move inside it now (`Controls/PanelResize.swift`), which
-    /// does not change this: a narrower window is a narrower proof, and the
-    /// cards have their own bounds.
-    private var minWidth: CGFloat { Theme.Metric.Export.width }
 }

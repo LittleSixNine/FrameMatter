@@ -33,6 +33,7 @@ struct SectionMetrics {
     /// Air under the content, before the next hairline.
     var wellToHeader: CGFloat = Theme.Metric.sectionBottom
     var titleFont: Font? = nil
+    var exportStyle = false
 }
 
 /// A direct affordance on a section header, beside its menu. v3 draws one on
@@ -70,15 +71,22 @@ struct SectionHeader: View {
     var body: some View {
         HStack(spacing: 0) {
             Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
-                Triangle()
-                    .stroke(Theme.text, style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
-                    .frame(width: Theme.Metric.disclosure.width, height: Theme.Metric.disclosure.height)
+                Group {
+                    if metrics.exportStyle {
+                        Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.secondaryText)
+                    } else {
+                        Triangle()
+                            .stroke(Theme.text, style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
+                            .frame(width: Theme.Metric.disclosure.width, height: Theme.Metric.disclosure.height)
+                    }
+                }
                     .rotationEffect(.degrees(expanded ? 0 : -90))
                     .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.leading, Theme.Metric.headerLeading)
+            .padding(.leading, metrics.exportStyle ? 17 : Theme.Metric.headerLeading)
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.system(size: 13, weight: .regular))
@@ -93,9 +101,15 @@ struct SectionHeader: View {
                 .fixedSize()
             Spacer(minLength: 4)
             if let note {
-                FittingLine(text: note, size: 9, color: Theme.Ink.tertiary, alignment: .trailing)
-                    .padding(.trailing, action == nil && menu == nil && toggle == nil ? Theme.Metric.headerTrailing : 2)
-                    .layoutPriority(1)
+                if metrics.exportStyle {
+                    Text(note).font(Theme.Font.Export.pill).foregroundStyle(Theme.secondaryText)
+                        .lineLimit(1).truncationMode(.tail).help(note)
+                        .padding(.trailing, action == nil && menu == nil && toggle == nil ? 20 : 2)
+                } else {
+                    FittingLine(text: note, size: 9, color: Theme.Ink.tertiary, alignment: .trailing)
+                        .padding(.trailing, action == nil && menu == nil && toggle == nil ? Theme.Metric.headerTrailing : 2)
+                        .layoutPriority(1)
+                }
             }
             if let toggle {
                 // The box's ink sits on the rows' trailing inset, so it lines
@@ -130,7 +144,7 @@ struct SectionHeader: View {
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.trailing, Theme.Metric.headerTrailing - 8)
+                .padding(.trailing, metrics.exportStyle ? 12 : Theme.Metric.headerTrailing - 8)
             }
             // **No menu, no glyph.** There used to be an inert `EllipsisGlyph`
             // here for a section that passes none, because the drawing draws
@@ -142,7 +156,7 @@ struct SectionHeader: View {
             // with nothing to put in a menu is better off saying so by being
             // quiet.
         }
-        .frame(height: metrics.headerHeight)
+        .frame(height: metrics.headerHeight + CGFloat(WorkflowPreferences.shared.value.display.density) * 4)
         .contentShape(Rectangle())
     }
 }
@@ -258,7 +272,7 @@ struct PanelSection<Content: View>: View {
                 content()
                     .padding(.top, metrics.headerToWell)
                     .padding(.bottom, metrics.wellToHeader)
-                    .sectionSized(key, header: metrics.headerHeight) { total in
+                    .sectionSized(key, header: metrics.headerHeight + CGFloat(WorkflowPreferences.shared.value.display.density) * 4) { total in
                         SectionLayoutStore.shared.measured[key] = total
                     }
             }

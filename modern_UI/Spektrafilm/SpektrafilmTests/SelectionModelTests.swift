@@ -436,6 +436,18 @@ final class SelectionModelTests: XCTestCase {
         XCTAssertEqual(Sidecar.load(for: urls[3])?.params.printBrightnessStops, 2)
         XCTAssertEqual(s.status, String(format: L(.clipSyncResult), 2, 1))
         XCTAssertNotNil(s.lastError)
+        XCTAssertEqual(s.syncFailure?.errors.count, 1)
+        XCTAssertFalse(try XCTUnwrap(s.syncFailure?.errors[urls[1]]).isEmpty)
+        try FileManager.default.removeItem(at: Sidecar.url(for: urls[1]))
+        var changed = try XCTUnwrap(Sidecar.load(for: urls[2]))
+        changed.params.printBrightnessStops = 1
+        try changed.save(for: urls[2])
+        s.sidecar.params.printBrightnessStops = 0
+        s.syncItems = []
+        s.retryFailedSync()
+        XCTAssertNil(s.syncFailure)
+        XCTAssertEqual(Sidecar.load(for: urls[1])?.params.printBrightnessStops, 2)
+        XCTAssertEqual(Sidecar.load(for: urls[2])?.params.printBrightnessStops, 1)
     }
 
     // MARK: - helpers

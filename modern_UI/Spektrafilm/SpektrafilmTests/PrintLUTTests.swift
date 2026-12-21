@@ -211,28 +211,24 @@ final class PrintLUTTests: XCTestCase {
         await client.stop()
     }
 
-    /// The filenames the two routes write to, and that the DI package lands in
-    /// a folder of its own rather than sharing one with the finished TIFF of
-    /// the same name.
+    /// The finished TIFF and DI share a folder but have distinct filenames.
     @MainActor
     func testTheExportFilenames() throws {
         var params = FilmParams.default
         params.filmStock = "kodak_portra_400"
         params.printStock = "kodak_portra_endura"
-        let source = URL(fileURLWithPath: "/tmp/spk-names/_DSC2439.NEF")
+        let source = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + "/_DSC2439.NEF")
         let tiff = Exporter.destination(for: source, params: params, format: .tiff)
         XCTAssertEqual(tiff.lastPathComponent,
-                       "_DSC2439_kodak_portra_400_kodak_portra_endura.tif")
+                       "_DSC2439_kodak_portra_400.tif")
         XCTAssertEqual(tiff.deletingLastPathComponent().lastPathComponent, "_prints")
         let di = Exporter.destination(for: source, params: params, format: .di)
         // RFC-028: a Digital Intermediate is `<stem>_DI.tif` beside the
         // recipe's other files — never the finished TIFF's name, and in the
         // same folder so one pair of view LUTs serves every DI in it.
         XCTAssertEqual(di.lastPathComponent,
-                       "_DSC2439_kodak_portra_400_kodak_portra_endura_DI.tif")
+                       "_DSC2439_kodak_portra_400_DI.tif")
         XCTAssertEqual(di.deletingLastPathComponent(), tiff.deletingLastPathComponent())
-        let dir = tiff.deletingLastPathComponent()
-        try? FileManager.default.removeItem(at: dir)
     }
 
     /// The rule, without a frame or a GPU: which recipe writes a preview page.

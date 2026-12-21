@@ -2,6 +2,12 @@
 
 import SwiftUI
 
+private extension View {
+    func toolbarHint(_ text: String) -> some View {
+        help(WorkflowPreferences.shared.value.display.tooltips ? text : "")
+    }
+}
+
 struct TopBar: View {
     @Bindable var session: Session
 
@@ -40,12 +46,41 @@ struct TopBar: View {
     private var titleContent: some View {
         HStack(spacing: 0) {
             Spacer().frame(width: Theme.Metric.barLeadingWithButtons)
-            Image("BootTitle")
+            if let projects = session.projects, let project = projects.active {
+                Button { session.leaveProject() } label: {
+                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                        .frame(width: 26, height: 24)
+                        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canChangeProject)
+                .accessibilityIdentifier("projects.back")
+                .accessibilityLabel(L("All Projects", zh: "返回项目列表"))
+                .toolbarHint(L("All Projects", zh: "返回项目列表"))
+                Text(project.name).lineLimit(1).truncationMode(.middle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(maxWidth: 190, alignment: .leading).padding(.leading, 10)
+                    .toolbarHint(project.name)
+                if !projects.missing.isEmpty {
+                    Menu {
+                        ForEach(projects.missing, id: \.self) { url in
+                            Button(url.lastPathComponent) { session.locatePhoto(url) }
+                                .toolbarHint(url.path)
+                        }
+                    } label: {
+                        Label(L("Missing \(projects.missing.count)", zh: "\(projects.missing.count) 张原片缺失"),
+                              systemImage: "exclamationmark.triangle").foregroundStyle(Theme.accent)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(!session.canChangeProject)
+                }
+            } else {
+                Image("BootTitle")
                 .resizable()
                 .scaledToFit()
                 .frame(width: 132, height: 24)
                 .padding(.leading, 8)
                 .accessibilityLabel("FrameMatter")
+            }
             if session.working {
                 ProgressView().controlSize(.small).scaleEffect(0.7).padding(.leading, 18)
             }
@@ -54,7 +89,7 @@ struct TopBar: View {
                 .foregroundStyle(Theme.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .help(statusText)
+                .toolbarHint(statusText)
                 .padding(.leading, 12)
                 // First call on the bar's spare width, ahead of the drag
                 // surface. Outermost, or the HStack never sees it.
@@ -63,7 +98,7 @@ struct TopBar: View {
                 Button(L(.actionRestart)) { session.restartService() }
                     .buttonStyle(.plain).font(Theme.Font.caption).foregroundStyle(Theme.accent)
                     .padding(.leading, 8)
-                    .help("The render service is not running. Start it again.")
+                    .toolbarHint("The render service is not running. Start it again.")
             }
         }
     }
@@ -82,7 +117,7 @@ struct TopBar: View {
                     }
             }
             .accessibilityIdentifier("toolbar.crop.cancel")
-            .help(L("Cancel Crop", zh: "取消裁剪") + " (Esc)")
+            .toolbarHint(L("Cancel Crop", zh: "取消裁剪") + " (Esc)")
 
             Button { session.commitCrop() } label: {
                 HStack(spacing: 5) {
@@ -95,7 +130,7 @@ struct TopBar: View {
                 .background(Theme.accent, in: RoundedRectangle(cornerRadius: 6))
             }
             .accessibilityIdentifier("toolbar.crop.apply")
-            .help(L("Apply Crop", zh: "确认裁剪") + " (↩)")
+            .toolbarHint(L("Apply Crop", zh: "确认裁剪") + " (↩)")
         }
         .buttonStyle(.plain)
         .font(Theme.Font.body)
@@ -132,12 +167,12 @@ struct TopBar: View {
         .opacity(session.selection == nil ? 0.45 : 1)
         .accessibilityLabel(title)
         .accessibilityIdentifier("toolbar.export")
-        .help(L(.helpExport) + " (⌘E)")
+        .toolbarHint(L(.helpExport) + " (" + (WorkflowPreferences.shared.value.shortcuts["export"] ?? "⌘E") + ")")
         .padding(.trailing, inset)
     }
 }
 
-private struct ExportGlyph: Shape {
+struct ExportGlyph: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
         p.move(to: CGPoint(x: 3.5, y: 13.6))
@@ -164,8 +199,8 @@ struct CanvasZoomControls: View {
     var body: some View {
         HStack(spacing: 3) {
             zoomPill.rowEnabled(!session.zoomLocked)
-            iconButton("minus.magnifyingglass", L(.helpZoomOut) + " (⌘−)", disabled: session.zoomLocked) { session.zoomStep(-1) }
-            iconButton("plus.magnifyingglass", L(.helpZoomIn) + " (⌘+)", disabled: session.zoomLocked) { session.zoomStep(1) }
+            iconButton("minus.magnifyingglass", L(.helpZoomOut) + " (" + (WorkflowPreferences.shared.value.shortcuts["zoomOut"] ?? "⌘−") + ")", disabled: session.zoomLocked) { session.zoomStep(-1) }
+            iconButton("plus.magnifyingglass", L(.helpZoomIn) + " (" + (WorkflowPreferences.shared.value.shortcuts["zoomIn"] ?? "⌘+") + ")", disabled: session.zoomLocked) { session.zoomStep(1) }
             Rectangle().fill(Theme.secondaryText.opacity(0.4)).frame(width: 1, height: 16)
             Button { session.comparing.toggle() } label: {
                 BeforeAfterIcon(color: session.comparing ? Theme.accent : Theme.text)
@@ -178,7 +213,7 @@ struct CanvasZoomControls: View {
             .disabled(!session.canCompare)
             .opacity(session.canCompare ? 1 : 0.4)
             .accessibilityLabel(L(.helpBeforeAfter))
-            .help(L(.helpBeforeAfter) + " (⌥\\)")
+            .toolbarHint(L(.helpBeforeAfter) + " (⌥\\)")
         }
         .padding(.horizontal, 6)
         .frame(height: Self.height)
@@ -217,12 +252,12 @@ struct CanvasZoomControls: View {
                 .contentShape(Capsule())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-        .help(session.isFit ? "Fitted to the window — \(session.zoomPercent) % (⌘0)"
+        .toolbarHint(session.isFit ? "Fitted to the window — \(session.zoomPercent) % (⌘0)"
                             : "Zoom — \(session.zoomPercent) %")
     }
 }
 
-private func iconButton(_ name: String, _ help: String, disabled: Bool = false,
+@MainActor private func iconButton(_ name: String, _ help: String, disabled: Bool = false,
                         action: @escaping () -> Void) -> some View {
     Button(action: action) {
         Image(systemName: name)
@@ -234,6 +269,6 @@ private func iconButton(_ name: String, _ help: String, disabled: Bool = false,
     .buttonStyle(.plain)
     .disabled(disabled)
     .accessibilityLabel(help)
-    .help(help)
+    .toolbarHint(help)
 }
 

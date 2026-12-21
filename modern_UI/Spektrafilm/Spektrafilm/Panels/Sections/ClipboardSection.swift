@@ -173,7 +173,7 @@ struct DevelopPresetsSection: View {
     }
 
     private var presetGrid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: WorkflowPreferences.shared.value.largePreviews ? 1 : 2), spacing: 18) {
             ForEach(visible) { preset in
                 VStack(alignment: .leading, spacing: 6) {
                     Button { session.applyDevelopPreset(preset) } label: {
@@ -264,7 +264,7 @@ struct DevelopPresetsSection: View {
     }
 
     private func newPreset() {
-        editing = DevelopPreset(name: "", source: session.sidecar)
+        editing = DevelopPreset(name: "", source: session.sidecar, items: WorkflowPreferences.shared.value.presetItems)
     }
 
     private func persist(_ preset: DevelopPreset) {
@@ -439,7 +439,7 @@ private struct PresetScopeBadges: View {
     }
 }
 
-private struct AdjustmentScope: View {
+struct AdjustmentScope: View {
     let title: String
     @Binding var selectedItems: Set<PresetItem>
     @State private var openTabs: Set<ParametersTab> = [.film]
@@ -597,7 +597,7 @@ struct SelectionSyncBar: View {
             HStack(spacing: 8) {
                 Button {
                     session.reloadDevelopPresets()
-                    draft = DevelopPreset(name: "", source: session.sidecar, items: session.syncItems)
+                    draft = DevelopPreset(name: "", source: session.sidecar, items: WorkflowPreferences.shared.value.presetItems)
                 } label: {
                     Text(L("Save new preset", zh: "保存新预设"))
                         .frame(maxWidth: .infinity, minHeight: 32)

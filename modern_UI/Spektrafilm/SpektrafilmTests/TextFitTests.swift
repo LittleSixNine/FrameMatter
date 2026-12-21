@@ -59,8 +59,8 @@ final class TextFitTests: XCTestCase {
     /// the top and bottom of their pills.
     func testControlsAreTallerThanTheirText() {
         XCTAssertGreaterThanOrEqual(Theme.Metric.controlHeight, Theme.lineHeight(size: 10.5) + 2)
-        XCTAssertGreaterThanOrEqual(Theme.Metric.Export.rowHeight, Theme.lineHeight(size: 11) + 2)
-        XCTAssertGreaterThanOrEqual(Theme.Metric.Export.chipHeight, Theme.lineHeight(size: 11) + 2)
+        XCTAssertGreaterThanOrEqual(Theme.Metric.Export.rowHeight, Theme.lineHeight(size: 13) + 2)
+        XCTAssertGreaterThanOrEqual(Theme.Metric.Export.chipHeight, Theme.lineHeight(size: 12) + 2)
         // And never shorter than the drawing's own.
         XCTAssertGreaterThanOrEqual(Theme.Metric.controlHeight, Theme.Metric.controlHeightDrawn)
         XCTAssertGreaterThanOrEqual(Theme.Metric.Export.rowHeight, Theme.Metric.Export.rowHeightDrawn)
@@ -79,7 +79,7 @@ final class TextFitTests: XCTestCase {
         let column = ExportPage.labelColumn
         XCTAssertGreaterThanOrEqual(column, Theme.Metric.Export.labelWidth, "narrower than the drawing's column")
         for label in ExportPage.columnLabels {
-            let width = Theme.textWidth(label, size: 11)
+            let width = Theme.textWidth(label, size: 13)
             XCTAssertLessThanOrEqual(width + 10, column + 0.5,
                                      "\"\(label)\" is \(width) pt and would meet its control in a \(column) pt column")
         }

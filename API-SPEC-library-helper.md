@@ -140,7 +140,7 @@ Filter keys: `min_rating`, `max_rating`, `color_tags[]`, `kinds[]` (`raw`, `rast
 ## 5. How the app runs its library on it
 
 The 1.x model, "the folder is the session" (`Import/Library.swift`), with one sidecar per frame in
-`Application Support/SpektraLab/Sidecars`, stays as **Open Folder** for frames outside any library.
+`Application Support/FrameMatter/Sidecars`, stays as **Open Folder** for frames outside any library.
 Everything below is the 2.0 Library.
 
 **Opening a library.**

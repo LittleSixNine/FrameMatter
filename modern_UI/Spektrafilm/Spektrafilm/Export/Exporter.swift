@@ -79,6 +79,80 @@ enum Exporter {
         }
     }
 
+    /// Check existing output by file identity too (case aliases, symlinks and hard links).
+    @MainActor static func validateOutput(_ out: URL, session: Session) throws {
+        let fm = FileManager.default
+        try validateDirectory(out.deletingLastPathComponent(), session: session)
+        guard !out.lastPathComponent.lowercased().hasSuffix(".spektra.json"),
+              (try? fm.destinationOfSymbolicLink(atPath: out.path)) == nil else {
+            throw ExportError.protectedOutput
+        }
+        var directory: ObjCBool = false
+        guard fm.fileExists(atPath: out.path, isDirectory: &directory) else { return }
+        guard !directory.boolValue else { throw CocoaError(.fileWriteFileExists) }
+        let dest = out.resolvingSymlinksInPath().standardizedFileURL
+        let identity = Sidecar.identity(of: dest, includingDigest: false)
+        func protect(_ url: URL?) throws {
+            guard let url else { return }
+            let source = url.resolvingSymlinksInPath().standardizedFileURL
+            if source == dest || identity.matches(Sidecar.identity(of: source, includingDigest: false)) {
+                throw CocoaError(.fileWriteFileExists)
+            }
+        }
+        try protect(session.selection)
+        try protect(session.pair?.left?.url)
+        try protect(session.pair?.right?.url)
+        let second = session.params.doubleExposure.path
+        if !second.isEmpty { try protect(URL(fileURLWithPath: second)) }
+        for frame in session.frames {
+            try protect(frame.id)
+            if HalfFramePair.isPair(frame.id), let pair = HalfFramePair.load(frame.id) {
+                try protect(pair.left?.url)
+                try protect(pair.right?.url)
+            }
+        }
+    }
+
+    @MainActor static func outputMessage(_ error: Error) -> String {
+        guard let export = error as? ExportError else { return error.localizedDescription }
+        return L(export.localizedDescription, zh: export.chineseDescription)
+    }
+
+    @MainActor private static func validateDirectory(_ dir: URL, session: Session) throws {
+        let resolved = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let paths = FrameMatterPaths.current
+        for root in [session.projects?.root, paths.support, paths.legacySupport].compactMap({ $0 }) {
+            let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolved == base || resolved.hasPrefix(base + "/") { throw ExportError.protectedOutput }
+        }
+    }
+
+    enum DocumentKind { case backup, presets, preferences }
+
+    @MainActor static func validateDocument(_ url: URL, kind: DocumentKind, session: Session) throws {
+        try validateOutput(url, session: session)
+        let expected = kind == .backup ? "fmbackup" : "json"
+        guard url.pathExtension.lowercased() == expected else { throw ExportError.protectedOutput }
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.referenceCount] as? NSNumber)?.intValue == 1 else { throw ExportError.protectedOutput }
+        // A user-confirmed overwrite is allowed only for the same document family.
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let decoder = JSONDecoder()
+        switch kind {
+        case .backup:
+            guard (try? Sidecar.projectDecoder.decode(ProjectArchive.self, from: data)) != nil
+            else { throw ExportError.protectedOutput }
+        case .preferences:
+            guard (try? decoder.decode(WorkflowOptions.self, from: data)) != nil
+            else { throw ExportError.protectedOutput }
+        case .presets:
+            guard let list = try? decoder.decode([DevelopPreset].self, from: data), !list.isEmpty
+            else { throw ExportError.protectedOutput }
+        }
+    }
+
     /// The legacy destination: the default recipe's answer.
     ///
     /// Kept because it is the one place the *old* naming is written down, and
@@ -109,8 +183,10 @@ enum Exporter {
     /// evidence of how each one was made, and a failure carries its own
     /// explanation rather than leaving a missing file and a shrug.
     static func export(session: Session, recipe: ExportRecipe,
-                       context: NamingRule.Context, sessionID: String) async throws -> Outcome {
+                       context: NamingRule.Context, sessionID: String, metadataOptions: WorkflowOptions.Output? = nil,
+                       written: Set<String> = []) async throws -> Outcome {
         guard let source = session.selection else { throw ExportError.nothingOpen }
+        _ = try session.checkedProjectEdit(for: source)
         // A pair with an empty hole is not exported (answer B9).
         if let pair = session.pair, !pair.isComplete { throw ExportError.incompletePair }
         let format = recipe.format
@@ -118,13 +194,17 @@ enum Exporter {
         // destination: this is the only place that can tell the user it could
         // not be, and a recipe pointed at an unmounted volume must say so
         // rather than quietly writing somewhere else.
-        let dir = recipe.directory(for: source)
+        let dir = try recipe.checkedDirectory(for: source)
+        try validateDirectory(dir, session: session)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
             throw ExportError.directory(dir, error.localizedDescription)
         }
-        guard let out = recipe.destination(for: source, context: context) else {
+        guard let out = recipe.destination(for: source, context: context, written: written) else {
+            let candidate = recipe.destinationPath(for: source, context: context, stem: recipe.naming.stem(context))
+            guard recipe.existing == .skip, !written.contains(ExportRecipe.batchKey(candidate))
+            else { throw ExportError.write(candidate) }
             // `.skip`, and the file is already there. Recorded, because "why
             // is there no new file" is a question the log should answer.
             session.log.info(.export, "export skipped", [
@@ -140,6 +220,7 @@ enum Exporter {
         // (`ExportRecipe.destinationPath`), so the leaf is created here too,
         // in the same place and for the same reason as `dir`: this is the only
         // site that can tell the user a directory could not be made.
+        try validateOutput(out, session: session)
         let leaf = out.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
@@ -151,7 +232,7 @@ enum Exporter {
         // inside a package the user asked to be one TIFF and one cube. One
         // level up is still "beside" — the same `_prints/` folder every other
         // export's log lands in, under the same name it has today.
-        let sourceMetadata = ExportMetadata(source: session.decoded?.sourceURL ?? source, fallbackEXIF: session.decoded?.sourceEXIF)
+        let sourceMetadata = ExportMetadata(source: session.decoded?.sourceURL ?? source, fallbackEXIF: session.decoded?.sourceEXIF, options: metadataOptions ?? WorkflowPreferences.shared.value.output)
         let logAnchor = out
         // Opt-in since 2026-09-26 (`Diagnostics.writeExportJobLog`). The job
         // is still assembled either way: it costs nothing, and the session
@@ -602,7 +683,7 @@ enum Exporter {
         // leaves a truncated file under the real name — which a `.skip`
         // recipe would then keep forever as "already exists".
         let partial = url.deletingLastPathComponent()
-            .appending(path: ".\(url.lastPathComponent).partial-\(UUID().uuidString.prefix(8))")
+            .appending(path: ".framematter-partial-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: partial) }
         guard let dest = CGImageDestinationCreateWithURL(
             partial as CFURL, format.utType.identifier as CFString, small == nil ? 1 : 2, nil) else {
@@ -715,9 +796,11 @@ enum Exporter {
     }
 
     enum ExportError: Error, LocalizedError {
-        case nothingOpen, noPixels, incompletePair, write(URL), directory(URL, String), colourSpace(String)
+        case protectedOutput, invalidSubfolder, nothingOpen, noPixels, incompletePair, write(URL), directory(URL, String), colourSpace(String)
         var errorDescription: String? {
             switch self {
+            case .protectedOutput: "Protected location or incompatible file. Choose another name or folder."
+            case .invalidSubfolder: "Use one folder name, without paths or symbolic links."
             case .nothingOpen: "Nothing is open."
             case .noPixels: "The render came back empty."
             case .incompletePair: "Fill both holes of the half-frame pair before exporting it."
@@ -730,6 +813,8 @@ enum Exporter {
         /// The same, for the export page in Chinese.
         var chineseDescription: String {
             switch self {
+            case .protectedOutput: "位置受保护或文件类型不匹配，请更换文件名或目录。"
+            case .invalidSubfolder: "请使用单层子文件夹名称，不能包含路径或指向符号链接。"
             case .nothingOpen: "没有打开的图像。"
             case .noPixels: "渲染结果为空。"
             case .incompletePair: "导出半格拼接前，请先填满两格。"

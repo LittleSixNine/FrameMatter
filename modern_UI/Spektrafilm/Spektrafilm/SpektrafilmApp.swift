@@ -22,7 +22,17 @@ import SwiftUI
 enum FrameMatterEntry {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard let door = args.first, door == "cli" || door == "mcp" else {
+        let agent = args.first == "cli" || args.first == "mcp"
+        // Headless callers have no boot window or retry button.
+        let mayMigrate = agent && AgentAccess.enabled && !UserDefaults.standard.bool(forKey: AgentAccess.denyEdits)
+        if mayMigrate || (!agent && SnapshotRequest.parse(CommandLine.arguments) != nil) {
+            do { try FrameMatterPaths.current.migrate() }
+            catch {
+                FileHandle.standardError.write(Data("FrameMatter migration: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+        }
+        guard agent, let door = args.first else {
             SpektrafilmApp.main()
             return
         }
@@ -38,26 +48,37 @@ enum FrameMatterEntry {
     }
 }
 
+@MainActor
+final class AppStartup: ObservableObject {
+    static let shared = AppStartup()
+    @Published var session: Session?
+    var reopenEditor: (() -> Void)?
+}
+
 struct SpektrafilmApp: App {
-    /// One session for the app's lifetime; the delegate reaches it here.
-    @MainActor static let session = Session()
-    private var session: Session { Self.session }
+    @StateObject private var startup = AppStartup.shared
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     private let snapshot = SnapshotRequest.parse(CommandLine.arguments)
 
     var body: some Scene {
         Window("FrameMatter", id: "editor") {
-            EditorWindow(session: session)
-                .id(InterfaceScaleStore.shared.scale)
-                .environment(\.snapshotMode, snapshot != nil)
-                // The capture is of its own window (`runSnapshot`), not this one.
-                .environment(\.snapshotCapture, false)
-                .frame(minWidth: Theme.Metric.minWindow.width, minHeight: Theme.Metric.minWindow.height)
+            if let session = startup.session {
+                EditorWindow(session: session)
+                    .id(InterfaceScaleStore.shared.scale)
+                    .onAppear { startup.reopenEditor = { [openWindow] in openWindow(id: "editor") } }
+                    .environment(\.snapshotMode, snapshot != nil)
+                    // The capture is of its own window (`runSnapshot`), not this one.
+                    .environment(\.snapshotCapture, false)
+                    .frame(minWidth: Theme.Metric.minWindow.width, minHeight: Theme.Metric.minWindow.height)
+            } else {
+                Color.clear.onAppear { delegate.boot.hideEditorDuringLaunch() }
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact)
         .defaultSize(width: 1920, height: 1080)
-        .commands { EditorCommands(session: session) }
+        .commands { if let session = startup.session { EditorCommands(session: session) } }
 
         // Not decoration: two of the three licences the bundle carries
         // require something visible, and CC BY-SA 4.0 names an About screen
@@ -83,10 +104,12 @@ struct SpektrafilmApp: App {
         // which puts it in the same place with the same ⌘, shortcut.
         // `RFC-016 §6` is what the page itself is for.
         Window(Text(L("Settings", zh: "设置")), id: "settings") {
-            SettingsWindow(session: session)
-                .id(InterfaceScaleStore.shared.scale)
+            if let session = startup.session {
+                SettingsWindow(session: session)
+            }
         }
-        .windowResizability(.contentSize)
+        .defaultSize(width: Theme.Metric.Settings.width, height: Theme.Metric.Settings.height)
+        .windowResizability(.contentMinSize)
         .defaultPosition(.center)
 
         // The export page, as a window rather than the sheet it used to be
@@ -94,8 +117,10 @@ struct SpektrafilmApp: App {
         // picture, and it has a minimum of its own — and the editor opens it
         // through `ExportWindowID.scene` when something asks for an export.
         Window(Text(L("Export", zh: "导出")), id: ExportWindowID.scene) {
-            ExportWindow(session: session)
-                .id(InterfaceScaleStore.shared.scale)
+            if let session = startup.session {
+                ExportWindow(session: session)
+                    .id(InterfaceScaleStore.shared.scale)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact)
@@ -125,8 +150,15 @@ struct EditorCommands: Commands {
                 .keyboardShortcut(",", modifiers: .command)
         }
         CommandGroup(replacing: .newItem) {
-            Button(L("Open…", zh: "打开…")) { session.openPanel() }.keyboardShortcut("o")
-            Button(L("Export…", zh: "导出…")) { session.showExport = true }.keyboardShortcut("e").disabled(session.selection == nil)
+            Button(L("New Project…", zh: "新建项目…")) { session.createProject(Library.chooseFilesOrFolder()) }
+                .keyboardShortcut(EditorShortcut.binding("newProject")).disabled(!session.canChangeProject)
+            Button(L("All Projects", zh: "返回项目列表")) { session.leaveProject() }
+                .keyboardShortcut(EditorShortcut.binding("home"))
+                .disabled(session.projects?.active == nil || !session.canChangeProject)
+            Button(session.projects?.active == nil ? L("Open…", zh: "打开…") : L("Add Photos…", zh: "添加照片…")) {
+                session.openPanel()
+            }.keyboardShortcut(EditorShortcut.binding("add")).disabled(!session.canChangeProject)
+            Button(L("Export…", zh: "导出…")) { session.showExport = true }.keyboardShortcut(EditorShortcut.binding("export")).disabled(session.selection == nil)
         }
         CommandGroup(replacing: .undoRedo) {
             Button(L("Undo", zh: "撤销")) { session.undo() }.keyboardShortcut("z").disabled(!session.canUndo)
@@ -144,18 +176,18 @@ struct EditorCommands: Commands {
             // These follow Capture One's Viewer shortcuts: ⌘+ / ⌘− step the
             // magnification, while comma and period are fit and 100%.
             Button(L("Zoom In", zh: "放大")) { session.zoomStep(1) }
-                .keyboardShortcut("+", modifiers: .command).disabled(session.zoomLocked)
+                .keyboardShortcut(EditorShortcut.binding("zoomIn")).disabled(session.zoomLocked)
             Button(L("Zoom Out", zh: "缩小")) { session.zoomStep(-1) }
-                .keyboardShortcut("-", modifiers: .command).disabled(session.zoomLocked)
+                .keyboardShortcut(EditorShortcut.binding("zoomOut")).disabled(session.zoomLocked)
             Button(L("Zoom to Fit", zh: "适合窗口")) { session.zoomToFit() }
-                .keyboardShortcut(",", modifiers: []).disabled(session.zoomLocked)
+                .keyboardShortcut(EditorShortcut.binding("fit")).disabled(session.zoomLocked)
             Button(L("Zoom to 100 %", zh: "缩放到 100%")) { session.zoomTo(fraction: 1) }
-                .keyboardShortcut(".", modifiers: []).disabled(session.zoomLocked)
+                .keyboardShortcut(EditorShortcut.binding("actual")).disabled(session.zoomLocked)
             Divider()
             Button(L("Toggle Inspector", zh: "显示／隐藏侧栏")) {
                 session.toggleInspector(session.inspectorTab)
-            }.keyboardShortcut("b", modifiers: .command)
-            Button(L("Toggle Filmstrip", zh: "显示／隐藏胶片条")) { withAnimation { session.filmstripCollapsed.toggle() } }.keyboardShortcut("f", modifiers: [.command, .shift])
+            }.keyboardShortcut(EditorShortcut.binding("inspector"))
+            Button(L("Toggle Filmstrip", zh: "显示／隐藏胶片条")) { withAnimation { session.filmstripCollapsed.toggle() } }.keyboardShortcut(EditorShortcut.binding("strip"))
             Divider()
             // The only door onto this now — the right rail's dotted-circle glyph
             // is gone, so this label is also the state read-out. It says which
@@ -163,16 +195,16 @@ struct EditorCommands: Commands {
             // bypass you forgot you turned on looks like a broken render.
             Button(session.adjustments.enabled ? L("Bypass Adjustments", zh: "暂时停用调整") : L("Restore Adjustments", zh: "恢复调整")) {
                 var a = session.adjustments; a.enabled.toggle(); session.adjustments = a
-            }.keyboardShortcut("b", modifiers: [.command, .shift])
+            }.keyboardShortcut(EditorShortcut.binding("bypass"))
             // Capture One uses Y for its single Before/After toggle. The
             // split-view mode is a separate affordance in Capture One, but
             // FrameMatter exposes one comparison state, so Y owns that toggle.
             Button(session.comparing ? L("Hide Before / After", zh: "隐藏原图／效果对比") : L("Before / After", zh: "原图／效果对比")) { session.comparing.toggle() }
-                .keyboardShortcut("y", modifiers: [])
+                .keyboardShortcut(EditorShortcut.binding("compare"))
                 .disabled(!session.canCompare)
             Divider()
             Button(L("Restart Render Service", zh: "重新启动渲染引擎")) { session.restartService() }
-                .keyboardShortcut("r", modifiers: [.command, .option])
+                .keyboardShortcut(EditorShortcut.binding("restart"))
                 .disabled(session.selection == nil)
         }
         CommandMenu(L("Frame", zh: "照片")) {
@@ -187,7 +219,7 @@ struct EditorCommands: Commands {
             // Two neighbouring half frames on one piece of film: the picked
             // frames fill its holes (design-proposals/half-frame-pair-2026-10-02).
             Button(L("New Half-Frame Pair", zh: "新建半格拼接")) { session.newPair() }
-                .keyboardShortcut("j", modifiers: .command).disabled(!session.canMakePair)
+                .keyboardShortcut(EditorShortcut.binding("pair")).disabled(!session.canMakePair)
             Divider()
             // These three were the left rail header's "•••" until the
             // 2026-09-17 drawing took the menu off that row. They are frame
@@ -200,11 +232,11 @@ struct EditorCommands: Commands {
                 // The settings live in the app's store, not beside the image,
                 // so this can be asked for a frame that has never been saved.
                 // Show the folder in that case rather than selecting nothing.
-                let sidecar = Sidecar.url(for: u)
+                let sidecar = session.editURL(for: u)
                 if FileManager.default.fileExists(atPath: sidecar.path) {
                     NSWorkspace.shared.activateFileViewerSelecting([sidecar])
                 } else {
-                    NSWorkspace.shared.open(Sidecar.storeDirectory)
+                    NSWorkspace.shared.open(sidecar.deletingLastPathComponent())
                 }
             }
             .disabled(session.selection == nil)
@@ -215,14 +247,14 @@ struct EditorCommands: Commands {
         if FeatureFlags.masks {
             CommandMenu(L("Mask", zh: "蒙版")) {
                 Button(L("Add Linear Gradient", zh: "添加线性渐变")) { session.addMask(.linearGradient) }
-                    .keyboardShortcut("m", modifiers: [.shift])
+                    .keyboardShortcut(EditorShortcut.binding("linear"))
                 Button(L("Add Radial Gradient", zh: "添加径向渐变")) { session.addMask(.radialGradient) }
-                    .keyboardShortcut("m", modifiers: [.shift, .option])
+                    .keyboardShortcut(EditorShortcut.binding("radial"))
                 Button(L("Add Luminance Range", zh: "添加亮度范围")) { session.addMask(.luminanceRange) }
                 Button(L("Add Colour Range", zh: "添加颜色范围")) { session.addMask(.colorRange) }
                 Divider()
                 Button(L("Show Mask Overlay", zh: "显示蒙版叠加")) { session.maskOverlayVisible.toggle() }
-                    .keyboardShortcut("o", modifiers: [.shift])
+                    .keyboardShortcut(EditorShortcut.binding("overlay"))
                 Button(L("Invert Mask", zh: "反转蒙版")) {
                     if var m = session.selectedMask { m.inverted.toggle(); session.selectedMask = m }
                 }.disabled(session.selectedMask == nil)
@@ -233,18 +265,18 @@ struct EditorCommands: Commands {
         }
         CommandMenu(L("Crop", zh: "裁剪")) {
             Button(L("Rotate Left", zh: "向左旋转")) { session.geometry = session.geometry.turned(by: -1) }
-                .keyboardShortcut("[", modifiers: [.command, .option])
+                .keyboardShortcut(EditorShortcut.binding("left"))
             Button(L("Rotate Right", zh: "向右旋转")) { session.geometry = session.geometry.turned(by: 1) }
-                .keyboardShortcut("]", modifiers: [.command, .option])
+                .keyboardShortcut(EditorShortcut.binding("right"))
             Button(L("Flip Horizontally", zh: "水平翻转")) { var g = session.geometry; g.flipH.toggle(); session.geometry = g }
             Button(L("Flip Vertically", zh: "垂直翻转")) { var g = session.geometry; g.flipV.toggle(); session.geometry = g }
             Divider()
             Button(L("Reset Crop", zh: "重置裁剪")) { session.geometry = .default }
         }
         CommandMenu(L("Tool", zh: "工具")) {
-            Button(L("Select", zh: "选择")) { session.tool = .select }.keyboardShortcut("v", modifiers: [])
-            Button(L("Hand", zh: "抓手")) { session.tool = .hand }.keyboardShortcut("h", modifiers: [])
-            Button(L("Crop", zh: "裁剪")) { session.showInspector(.crop) }.keyboardShortcut("c", modifiers: [])
+            Button(L("Select", zh: "选择")) { session.tool = .select }.keyboardShortcut(EditorShortcut.binding("select"))
+            Button(L("Hand", zh: "抓手")) { session.tool = .hand }.keyboardShortcut(EditorShortcut.binding("hand"))
+            Button(L("Crop", zh: "裁剪")) { session.showInspector(.crop) }.keyboardShortcut(EditorShortcut.binding("crop"))
         }
     }
 }
@@ -352,38 +384,45 @@ struct SnapshotRequest {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var session: Session? { SpektrafilmApp.session }
+    var session: Session? { AppStartup.shared.session }
+    private var pendingFiles: [URL] = []
     var snapshot: SnapshotRequest?
-    private let boot = BootWindowController()
+    let boot = BootWindowController()
     /// Typing keys go to the field being typed into, not to the menu's
     /// single-key shortcuts (`TypingKeyGuard`).
     private var typingKeyGuard: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         typingKeyGuard = TypingKeyGuard.install()
-        // First statement, before anything else can want to log: `start()`
-        // opens the session file, and records written before it (the static
-        // session's own warm-up) land in the ring buffer only.
-        Diagnostics.shared.start()
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // Parsed here, not handed over from the scene: this fires before any
-        // view's onAppear.
-        guard let snapshot = SnapshotRequest.parse(CommandLine.arguments) else {
-            openCommandLineArguments()
-            // Not in snapshot mode: `Tools/snapshot.sh` builds its own window
-            // and must not have a second one taking key, and a capture that
-            // photographed a splash screen would be worthless.
-            if let session { boot.present(session: session) }
+        if let snapshot = SnapshotRequest.parse(CommandLine.arguments) {
+            self.snapshot = snapshot
+            Diagnostics.shared.start()
+            AppStartup.shared.session = Session()
+            Task { await runSnapshot(snapshot) }
             return
         }
-        self.snapshot = snapshot
-        Task { await runSnapshot(snapshot) }
+        boot.present { [unowned self] in
+            Diagnostics.shared.start()
+            let session = Session()
+            session.projects = ProjectLibrary()
+            AppStartup.shared.session = session
+            openCommandLineArguments()
+            if !pendingFiles.isEmpty {
+                session.addToQueue(pendingFiles)
+                pendingFiles.removeAll()
+            }
+            if let projects = session.projects, projects.resume, projects.active == nil,
+               let last = projects.recent.first { session.enterProject(last) }
+            return session
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        session?.addToQueue(urls)
+        if let session { session.addToQueue(urls) }
+        else { pendingFiles.append(contentsOf: urls) }
     }
 
     /// A path passed on the command line opens too, so a capture or a script
@@ -397,12 +436,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let session else { return .terminateNow }
+        if session.batchExporting || session.exportProgress != nil {
+            let alert = NSAlert()
+            alert.messageText = L("An export is running", zh: "正在导出照片")
+            alert.informativeText = L("Wait for it to finish or stop it before quitting.",
+                                      zh: "请等待导出完成或先停止导出，再退出应用。")
+            alert.runModal()
+        } else if session.prepareToQuit(onFailure: { issue in
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L("Some changes could not be saved", zh: "部分更改未能保存")
+            alert.informativeText = issue + "\n\n" + L("Quitting without saving loses unsaved changes.",
+                                                        zh: "放弃并退出会丢失尚未保存的更改。")
+            alert.addButton(withTitle: L("Retry", zh: "重试")).keyEquivalent = "\r"
+            alert.addButton(withTitle: L("Cancel Quit", zh: "取消退出")).keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: L("Quit Without Saving", zh: "放弃并退出")).hasDestructiveAction = true
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: return .retry
+            case .alertThirdButtonReturn: return .discard
+            default: return .cancel
+            }
+        }) { return .terminateNow }
+        DispatchQueue.main.async { AppStartup.shared.reopenEditor?() }
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        guard session != nil else { return }
         // The session-end record. Its absence on the next launch is the only
         // evidence a hang, a jetsam kill or a panic leaves (§1.7), so this
         // must come before anything here that could itself fail.
         Diagnostics.shared.finish()
-        session?.flushSave()
         if let c = session?.client { Task { await c.stop() } }
     }
 

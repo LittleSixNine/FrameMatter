@@ -44,6 +44,19 @@ final class EXIFRoundTripTests: XCTestCase {
                         "the overwrite did not replace the stale file with an image")
     }
 
+    func testLongOutputNameCanBeReplacedAtomically() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let name = String(repeating: "a", count: 247) + ".jpg"
+        let output = directory.appending(path: name)
+        try Data("old".utf8).write(to: output)
+        try Exporter.write(image(), to: output, format: .jpeg)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [name])
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(output as CFURL, nil))
+        XCTAssertNotNil(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    }
+
     func testSourceEXIFIsCopiedUnchangedToFinishedExport() throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "spk-exif-(UUID().uuidString)")

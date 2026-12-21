@@ -268,7 +268,7 @@ final class Diagnostics {
         + "Least-valuable entries are evicted first, by how often each is used against what it cost "
         + "to make."
 
-    /// Where sessions are written (§11.4). Default `~/Library/Logs/SpektraLab/`.
+    /// Where sessions are written (§11.4). Default `~/Library/Logs/FrameMatter/`.
     var logDirectory: URL {
         didSet {
             guard logDirectory != oldValue else { return }
@@ -387,19 +387,22 @@ final class Diagnostics {
             ? storedCap : storedCap.clamped(to: Diagnostics.memoryCapRange)
         storedDiskCacheCapMegabytes = ((defaults.object(forKey: Keys.diskCacheCapMegabytes) as? Int)
             ?? Diagnostics.defaultDiskCacheCapMB).clamped(to: Diagnostics.diskCacheCapRange)
+        if let path = defaults.string(forKey: Keys.logDirectory),
+           URL(fileURLWithPath: path).standardizedFileURL.path == FrameMatterPaths.current.legacyLogs.standardizedFileURL.path {
+            defaults.removeObject(forKey: Keys.logDirectory)
+        }
         logDirectory = defaults.string(forKey: Keys.logDirectory)
             .map { URL(fileURLWithPath: $0) } ?? Diagnostics.defaultLogDirectory
-        includeFileNamesInBundle = defaults.object(forKey: Keys.includeFileNames) as? Bool ?? true
+        includeFileNamesInBundle = defaults.bool(forKey: Keys.includeFileNames)
         writeExportJobLog = defaults.bool(forKey: Keys.writeExportJobLog)
         allowOverReserve = defaults.bool(forKey: Keys.allowOverReserve)
         applyMemoryLimits()
     }
 
-    /// `~/Library/Logs/SpektraLab/` (§11.4). Created by `start()`, not here: a
+    /// `~/Library/Logs/FrameMatter/` (§11.4). Created by `start()`, not here: a
     /// model built in a test must not make a directory in the user's home.
     nonisolated static var defaultLogDirectory: URL {
-        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appending(path: "Logs/SpektraLab")
+        FrameMatterPaths.current.logs
     }
 
     private enum Keys {

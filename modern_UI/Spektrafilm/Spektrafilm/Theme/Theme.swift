@@ -217,7 +217,8 @@ enum Theme {
     /// The later drawing wins, as it did when it renamed the accent in the
     /// first place. Kept as its own name rather than deleted so the export
     /// drawing's value stays on the record and one line puts it back.
-    static let exportAccent = accent
+    static let exportAccent = Color(hex: 0xF3AC53)
+    static let exportField = Color(hex: 0x414143)
     /// `.cls-21` — the naming chips' plate on the export page.
     static let exportChip = Color(hex: 0x686969)
     /// The white frame a filmstrip cell is marked with. Still a frame: the
@@ -731,18 +732,11 @@ enum Theme {
         /// guess at a radius.
         static let cardRadius: CGFloat = 15
 
-        /// The Settings window is another rail: the same section stack,
-        /// hairlines, row inset and typography as the editor, at a width that
-        /// leaves diagnostic sentences readable at the default laptop scale.
+        /// Settings stays readable independently of the editor's zoom.
         enum Settings {
-            static let width: CGFloat = 520
-            static let height: CGFloat = 640
-            static let verticalInset: CGFloat = 12
-            static let rowSpacing: CGFloat = 6
-            /// Between two groups on a page (RFC-026's paged Settings).
-            static let groupSpacing: CGFloat = 14
-            static let tabWidth: CGFloat = 64
-            static let tabRadius: CGFloat = 6
+            static let width: CGFloat = 920
+            static let height: CGFloat = 720
+            static let sidebar: CGFloat = 202
         }
 
         /// The export page's own geometry (RFC-018 §6).
@@ -768,194 +762,38 @@ enum Theme {
         /// and x 2543.83 of a 2981.27-wide window, so there is no outer margin
         /// and the only gap is the 6 pt between the bar and the cards.
         enum Export {
-            /// Design window, so a capture can be taken at exactly the size
-            /// the drawing describes.
-            static let width: CGFloat = 1490.65
-            static let height: CGFloat = 989.55
-
-            /// The drawing's own card widths. They are the `standard` of the
-            /// ranges below rather than the only size the cards have: the user
-            /// asked for a tab that is "non-fixed … one narrowest and widest
-            /// for both the collapse tabs", so the page opens exactly as drawn
-            /// and the edge moves from there.
-            static let leftWidth: CGFloat = 313.4
-            static let rightWidth: CGFloat = 220.7
-
-            /// **A judgement, and the reasoning, because nothing in the
-            /// drawing bounds a card it draws at one size.**
-            ///
-            /// *Left, narrowest 272.* The card's own content is
-            /// `W − 31.4` — `wellInset` and `wellPadding` on both sides — and
-            /// the widest thing that must not be squeezed is the Naming row:
-            /// the label column at 68.5 and four chips at 168, measured off a
-            /// capture. 272 leaves that row 240.6 against the 236.5 it needs,
-            /// so the floor is the chip row and about six points of air. It is
-            /// the label column that sets it — at the drawing's own 64.5 the
-            /// row would need four points less, and it is macOS's wider optical
-            /// size that put it at 68.5.
-            ///
-            /// *Left, widest 460* and *right, widest 360.* The proof is what
-            /// this page exists to show, so the bound is where the cards start
-            /// eating it. Both at their widest leave the centre 670.7 of the
-            /// window's 1490.65 — 45 %, against 64 % at standard — and still
-            /// wider than either card. Past that the page is two lists with a
-            /// picture between them.
-            ///
-            /// *Right, narrowest 160.* The card is `W − 35` of thumbnail, and
-            /// the drawing's thumbnail is 185.6. Two thirds of that is 124,
-            /// which is where a 3:2 frame is still a picture of a photograph
-            /// rather than a coloured chip — the film's own character is what
-            /// the strip is for, and it is illegible below about there. 124 +
-            /// 35 is 159, rounded to 160.
-            static let leftRange = PanelWidthRange(narrowest: 272, standard: leftWidth, widest: 460)
-            static let rightRange = PanelWidthRange(narrowest: 160, standard: rightWidth, widest: 360)
-            /// **28, not the drawing's 29.9** — the user's "could be narrower
-            /// overall", and 28 is as far as it goes.
-            ///
-            /// The bar's floor is not set by anything this page draws. Its
-            /// tallest control is the 15.1 pt pill, which would be comfortable
-            /// at 24; the three **window buttons** are AppKit's, 14 pt across,
-            /// and `TrafficLightAlignment` puts them on the bar's centreline.
-            /// macOS gives those buttons a 28 pt title bar — 7 pt of air above
-            /// and below — and 28 is that number. Below it the buttons are
-            /// being squeezed rather than the bar tightened, which is a
-            /// different thing from a slimmer row.
-            ///
-            /// The user's decision, in as many words: "the top should be
-            /// fixed though, could be narrower overall." Fixed it is, and
-            /// this is the narrower.
-            static let topBarHeight: CGFloat = 28
-            static let cardRadius: CGFloat = 15
-            /// The bar-to-cards gap, which is also the gap between cards.
-            static let gap: CGFloat = 5.8
-
-            static let wellInset: CGFloat = 5.9
-            static let wellRadius: CGFloat = 11.4
-            static let wellPadding: CGFloat = 9.8
-            static let wellVertical: CGFloat = 15
-
-            /// Section rows: header height, the gap under it, and the gap a
-            /// well keeps before the next header.
-            static let headerHeight: CGFloat = 18
+            static let width: CGFloat = 1360
+            static let height: CGFloat = 860
+            // Keep the existing width preference and its key after moving the rail.
+            static let leftWidth: CGFloat = 368
+            static let leftRange = PanelWidthRange(narrowest: 308, standard: leftWidth, widest: 490)
+            static let topBarHeight: CGFloat = 56
+            static let wellInset: CGFloat = 20
+            static let wellPadding: CGFloat = 0
+            static let wellVertical: CGFloat = 0
+            static let headerHeight: CGFloat = 44
             static let headerToWell: CGFloat = 5
-            static let wellToHeader: CGFloat = 7
-
-            /// The label column a well's controls start after. The drawing's is
-            /// 64.5, and "Existing File" and "Color Space" fit it *there*
-            /// because its type is set with an optical size of 28
-            /// (`font-variation-settings: … 'opsz' 28`), which is narrower than
-            /// the text optical size the system hands a 10.5 pt face. Four
-            /// points is the whole of the difference, and a truncated label is
-            /// worse than a column four points wide.
-            /// Scaled with the type, like the Parameters rail's column: at the
-            /// 130 % interface scale a fixed 68.5 cut "Subfolder" to
-            /// "Subfold…" and "Open With" to "Open…".
-            @MainActor static var labelWidth: CGFloat { 68.5 * InterfaceScaleStore.shared.scale.factor }
-            /// The label column that holds every one of `labels` whole, and
-            /// never less than the drawing's `labelWidth`.
-            ///
-            /// A fixed column scaled with the type was not enough: in English
-            /// "Existing File" and "Color Space" ran into their pills at every
-            /// scale, and a translation is a different width again. So the
-            /// column is measured off the strings actually on the page, in the
-            /// language and at the scale in use, plus the gap a label keeps
-            /// from its control.
+            static let wellToHeader: CGFloat = 14
+            @MainActor static var labelWidth: CGFloat { 94 }
             @MainActor static func labelWidth(fitting labels: [String]) -> CGFloat {
-                let widest = labels.map { Theme.textWidth($0, size: 11) }.max() ?? 0
+                let widest = labels.map { Theme.textWidth($0, size: 13) }.max() ?? 0
                 return max(labelWidth, widest + 10)
             }
-            /// The drawing's row, and as built: never shorter than the page's
-            /// 11 pt type plus a point above and below (see `controlHeight`).
-            static let rowHeightDrawn: CGFloat = 14.7
-            @MainActor static var rowHeight: CGFloat { max(rowHeightDrawn, Theme.lineHeight(size: 11) + 2) }
-            /// 9 since the 2026-09-28 density pass (was 16.5).
-            static let rowSpacing: CGFloat = 9
-
-            /// The naming chips and the colour-space pill.
+            static let rowHeightDrawn: CGFloat = 30
+            @MainActor static var rowHeight: CGFloat { max(rowHeightDrawn, Theme.lineHeight(size: 13) + 6) }
+            static let rowSpacing: CGFloat = 10
             @MainActor static var chipHeight: CGFloat { rowHeight }
-            static let chipSpacing: CGFloat = 2.1
-
-            /// A recipe row in the Export Formula list, and the list's own
-            /// height — the drawing gives the well 171 pt, of which the list
-            /// gets 144 and the +/− row the rest.
-            static let recipeRowHeight: CGFloat = 19.6
-            static let recipeRowSpacing: CGFloat = 1.1
-            static let formulaListHeight: CGFloat = 144
-
-            /// **Grid mode.** The drawing's grid card is the centre pane and
-            /// the filmstrip as one card: it starts just right of the
-            /// settings card and runs to the window's right edge, and the grid
-            /// lives inside it rather than in the centre alone.
-            static let gridWidth: CGFloat = 2350.54 / 2
-            /// The drawing's gap between the settings card and the grid card:
-            /// 7.81 units, 3.9 pt, and *not* the 5.8 pt `gap` the bar keeps
-            /// from the cards — two different numbers in the same drawing.
-            ///
-            /// **Unused, deliberately.** The resize handle has to sit between
-            /// those two cards in both modes or the settings card cannot be
-            /// dragged in Grid, and it is 6 pt, so the handle *is* the gap and
-            /// this is the number it stands in for. Kept rather than deleted
-            /// so the drawing's value is on the record beside the one that is
-            /// actually drawn.
-            static let gridGap: CGFloat = 3.905
-            /// Leading and top inset of the grid inside its card. The drawing
-            /// puts the first cell 67.34 units in and 120.51 down — 33.7 and
-            /// 60.25 pt — and the trailing slack falls out as one column gap,
-            /// because the row is laid out from the leading edge rather than
-            /// centred.
-            static let gridPadding: CGFloat = 33.7
-            static let gridTopInset: CGFloat = 60.25
-            /// How much of its column a thumbnail takes. The drawing's cells
-            /// are 307.88 units wide on a 457.68-unit pitch — 0.66 — so the
-            /// gap between two thumbnails is the other third of the pitch, at
-            /// every column count the slider can reach.
-            static let gridCellFraction: CGFloat = 0.66
-            /// Between two rows. **A judgement**: the drawing has one row and
-            /// does not say. Smaller than the column gap because the name
-            /// under a thumbnail is not a thumbnail.
-            static let gridRowSpacing: CGFloat = 28
-
-            /// A filmstrip cell: the long edge of a thumbnail, the margin the
-            /// card keeps around one, and the room below it for its name.
-            static let thumbMax: CGFloat = 185.6
-            static let thumbMargin: CGFloat = 17.5
-            static let cellLabelGap: CGFloat = 26
-
-            /// The quality slider, from the drawing's own track and knob.
-            static let trackWidth: CGFloat = 155.5
-            static let trackHeight: CGFloat = 2.3
-
-            /// Bar: where the window buttons and the mode toggle start, how
-            /// big the toggle's glyphs are, and the gaps either side of the
-            /// zoom pill. The count pill is centred over the filmstrip card
-            /// rather than inset from the window edge — its centre is 0.65 pt
-            /// from the card's — because it labels the strip below it.
-            static let trafficLightLeading: CGFloat = 12.4
-            /// **Superseded.** The window-leading inset of the mode
-            /// buttons while the bar was a full-width row; the bar is a pill
-            /// over the centre column now and uses `barPadding`, as the
-            /// editor's does. Kept as the drawing's recorded number.
-            static let modeToggleLeading: CGFloat = 330
-            static let modeGlyph: CGFloat = 13.9
-            static let modeSpacing: CGFloat = 0
-            static let zoomClusterGap: CGFloat = 25
-            static let pillWidth: CGFloat = 76.9
-            static let pillHeight: CGFloat = 15.1
-            /// The span the zoom cluster occupies, and therefore the width of
-            /// the grid-size slider that replaces it in Grid mode: two 24 pt
-            /// buttons, a 76.9 pt pill and two 25 pt gaps. Both states being
-            /// the same width is what keeps the count pill still.
-            static let zoomClusterWidth: CGFloat = 24 + zoomClusterGap + pillWidth
-                + zoomClusterGap + 24
-            /// The grid-size slider's stops — a **count of columns**, and the
-            /// whole reason it is detented. 2 to 10 is Finder's own range and
-            /// the user asked for Finder's feel; the drawing shows five of
-            /// them, which is one stop of this.
+            static let chipSpacing: CGFloat = 5
+            static let gridPadding: CGFloat = 24
+            static let gridTopInset: CGFloat = 24
+            static let gridCellFraction: CGFloat = 0.86
+            static let gridRowSpacing: CGFloat = 22
+            static let thumbMargin: CGFloat = 20
+            static let trackHeight: CGFloat = 4
+            static let trafficLightLeading: CGFloat = 17
+            static let modeGlyph: CGFloat = 15
+            static let zoomClusterWidth: CGFloat = 165
             static let gridColumns: ClosedRange<Int> = 2...10
-            static var countTrailingInset: CGFloat { rightWidth / 2 - pillWidth / 2 }
-            static let zoomToCount: CGFloat = 87.5
-
-            /// The proof sits on the ground with this much air around it.
             static let proofInset: CGFloat = 12
         }
     }
@@ -1091,33 +929,14 @@ enum Theme {
         /// optical QA rather than asserting it reads.
         static var cine: SwiftUI.Font { scaled(5.71) }
 
-        /// The export page's ramp is **the same ramp**.
-        ///
-        /// It used to be six roles at `.bold` — every string on the page in
-        /// the heaviest face there is, which is the flattest hierarchy
-        /// available and the reason the page read as a wall. The drawing does
-        /// set `font-weight: 700` on its text classes, but a drawing sets one
-        /// weight because an Illustrator artboard has no semibold; that is a
-        /// fact about the export, not an instruction. The page's sizes were
-        /// also its own (10.5 / 12 / 9 / 8), so the two pages disagreed about
-        /// what a list row is. They agree now.
-        /// **v3 froze this ramp rather than following the editor's.**
-        ///
-        /// It used to alias the editor's roles, which was right while there
-        /// was one ramp. v3 re-sizes the editor's and specifies only the main
-        /// editor (handoff §5 and §9: "Do not globally repoint
-        /// `Font.Export`… Capture current export values before any later
-        /// shared-token migration"). So these are the literal values the
-        /// aliases resolved to at `eda971b` — 12.5 / 11 / 11 / 11 / 11 / 9.5
-        /// — written out, so the export page holds still until its own
-        /// drawing is translated.
+        /// Export typography scales independently of the control dimensions.
         enum Export {
-            static var sectionTitle: SwiftUI.Font { scaled(12.5) }
-            static var label: SwiftUI.Font { scaled(11) }
-            static var listItem: SwiftUI.Font { scaled(11) }
-            static var chip: SwiftUI.Font { scaled(11) }
-            static var value: SwiftUI.Font { scaled(11).monospacedDigit() }
-            static var pill: SwiftUI.Font { scaled(9.5) }
+            static var sectionTitle: SwiftUI.Font { scaled(11, weight: .semibold) }
+            static var label: SwiftUI.Font { scaled(10, weight: .regular) }
+            static var chip: SwiftUI.Font { scaled(9, weight: .medium) }
+            static var value: SwiftUI.Font { scaled(10, weight: .medium).monospacedDigit() }
+            static var pill: SwiftUI.Font { scaled(9, weight: .regular) }
+            static var action: SwiftUI.Font { scaled(12, weight: .semibold) }
         }
     }
 

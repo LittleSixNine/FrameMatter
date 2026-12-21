@@ -11,6 +11,7 @@ The upstream application provides the spectral film/print pipeline, native C++/M
 
 ## Added in FrameMatter
 
+- **Local projects** keep edits, queue order and selection separate for each project. Drop photos on the home screen to start a project or into the editor to append them. Return with the top-left arrow, enable automatic resume, or duplicate a project to try a different look. Relink moved originals from the missing-photo menu.
 - **Grain controls:** strength, particle area and softness, exposing the existing spektrafilm grain model.
 - **Date Back:** four DSEG7 LCD fonts, alongside the dot-matrix face; additional date/time formats, manually set date/time, field spacing, size and brightness controls. The 135 inset follows the picture corner-to-center diagonal, excluding the film border. Year/month/day/hour/minute/second printing is restricted to between-frame placement. Day/hour/minute can use a colon or the reference-style underlines.
 - **Scratches & Dust:** sprocket-friction scratches and perforation-edge wear. Negative-scan dust uses **112 real grayscale masks: 64 particles, 32 short fibers and 16 long fibers**. Adjust amount, size, strength, fiber ratio and border-only/whole-film coverage; **Another** changes the saved random pattern. Preview and export share the same pattern.

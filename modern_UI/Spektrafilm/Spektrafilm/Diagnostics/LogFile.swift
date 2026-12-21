@@ -63,7 +63,7 @@ enum LogCleanup {
     /// before the rename in place, for ever, while reporting that it had
     /// cleaned. The names are dead weight the moment the last such file is
     /// gone, and harmless until then.
-    static let sessionPrefixes = ["spektralab-", "filmify-", "spektrafilm-"]
+    static let sessionPrefixes = ["FrameMatter-", "spektralab-", "filmify-", "spektrafilm-"]
 
     /// What `Log.start` names a new session file.
     static let sessionPrefix = sessionPrefixes[0]
@@ -214,7 +214,8 @@ enum LogCleanup {
 // MARK: - the sink
 
 /// The file half: one serial queue, one open descriptor, a small batch.
-final class LogFileSink: LogSink, @unchecked Sendable {
+final class LogFileSink: @unchecked Sendable {
+    private let console: OSLogSink
     let directory: URL
     let sessionFile: URL
     let retention: LogRetention
@@ -228,7 +229,7 @@ final class LogFileSink: LogSink, @unchecked Sendable {
     /// Readable from anywhere; written only on the queue.
     let failure = Guarded<String?>(nil)
 
-    private let queue = DispatchQueue(label: "com.hanze.filmify.log", qos: .utility)
+    private let queue = DispatchQueue(label: "FrameMatter.log", qos: .utility)
     private var handle: FileHandle?
     private var buffer: [String] = []
     private var timerScheduled = false
@@ -244,7 +245,8 @@ final class LogFileSink: LogSink, @unchecked Sendable {
     /// already recorded" is the ring's promise; this is the file's.
     private let flushInterval: TimeInterval = 1.0
 
-    init(directory: URL, sessionFile: URL, retention: LogRetention) {
+    init(directory: URL, sessionFile: URL, retention: LogRetention, subsystem: String) {
+        console = OSLogSink(subsystem: subsystem)
         self.directory = directory
         self.sessionFile = sessionFile
         self.retention = retention
@@ -274,11 +276,16 @@ final class LogFileSink: LogSink, @unchecked Sendable {
         }
     }
 
-    func append(_ line: String, record: LogRecord) {
+    // The render thread has already captured the timestamp and ring entry.
+    // Format once, in order, on the same serial queue as flushNow and close.
+    func append(_ record: LogRecord) {
         queue.async { [self] in
+            guard !closed else { return }
+            let line = record.jsonLine()
+            console.append(line, record: record)
             guard ensureOpen() else { return }
             buffer.append(line)
-            if buffer.count >= batchLines {
+            if record.level == .error || buffer.count >= batchLines {
                 flushLocked()
             } else if !timerScheduled {
                 timerScheduled = true
@@ -286,8 +293,6 @@ final class LogFileSink: LogSink, @unchecked Sendable {
             }
         }
     }
-
-    func flush() { queue.async { [self] in flushLocked() } }
 
     /// Blocks until everything queued so far is on disk. Tests, the diagnostic
     /// bundle, and the app on the way out.

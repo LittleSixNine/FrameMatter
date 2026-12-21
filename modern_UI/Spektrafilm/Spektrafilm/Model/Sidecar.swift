@@ -197,6 +197,13 @@ struct Sidecar: Codable, Equatable, Sendable {
         value.params = .newPhoto
         return value
     }
+    static let projectRecord = CodingUserInfoKey(rawValue: "FrameMatter.projectRecord")!
+    static var projectDecoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.userInfo[projectRecord] = true
+        return decoder
+    }
+
     var schemaVersion = 3
     var decoder = "coreimage"
     var decode = DecodeSettings()
@@ -255,6 +262,13 @@ struct Sidecar: Codable, Equatable, Sendable {
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 2
+        // Partial documents are supported by the legacy importer. Project
+        // files and archives, however, are always complete sidecars.
+        if d.userInfo[Self.projectRecord] != nil {
+            guard (2...3).contains(schemaVersion), c.contains(.params), c.contains(.adjustments),
+                  !(try c.decodeNil(forKey: .params)), !(try c.decodeNil(forKey: .adjustments))
+            else { throw CocoaError(.fileReadCorruptFile) }
+        }
         self.decoder = try c.decodeIfPresent(String.self, forKey: .decoder) ?? "coreimage"
         decode = try c.decodeIfPresent(DecodeSettings.self, forKey: .decode) ?? DecodeSettings()
         params = try c.decodeIfPresent(FilmParams.self, forKey: .params) ?? .default
@@ -299,7 +313,7 @@ struct Sidecar: Codable, Equatable, Sendable {
 
     // MARK: - where a frame's settings live
 
-    /// `~/Library/Application Support/SpektraLab/Sidecars/`.
+    /// `~/Library/Application Support/FrameMatter/Sidecars/`.
     ///
     /// **Not beside the image**, which is where these used to go and which
     /// the user objected to in plain terms: opening a folder of RAWs littered
@@ -319,9 +333,7 @@ struct Sidecar: Codable, Equatable, Sendable {
 
     /// The real store, ignoring any override. Tests assert on this.
     static let defaultStoreDirectory: URL =
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appending(path: "SpektraLab")
-            .appending(path: "Sidecars")
+        FrameMatterPaths.current.support.appending(path: "Sidecars")
 
     /// Where the store actually is. Nil means the real one.
     ///
@@ -337,7 +349,7 @@ struct Sidecar: Codable, Equatable, Sendable {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
             ? nil
             : FileManager.default.temporaryDirectory
-                .appending(path: "spektralab-test-sidecars-\(ProcessInfo.processInfo.processIdentifier)"))
+                .appending(path: "FrameMatter-test-sidecars-\(ProcessInfo.processInfo.processIdentifier)"))
 
     /// Point the store somewhere else. For tests that want to inspect it.
     static func useStore(at url: URL?) {
@@ -366,14 +378,32 @@ struct Sidecar: Codable, Equatable, Sendable {
     /// one frame. Symlinks are deliberately *not* resolved: that would touch
     /// the disk on every lookup, and this has to be cheap enough to call per
     /// frame while a folder is being listed.
-    static func key(for image: URL) -> String {
+    static func key(for image: URL, bounded: Bool = true) -> String {
         let path = image.standardizedFileURL.path
         let digest = SHA256.hash(data: Data(path.utf8))
         let hex = digest.compactMap { String(format: "%02x", $0) }.joined().prefix(16)
-        return "\(image.lastPathComponent)-\(hex).spektra.json"
+        let suffix = "-\(hex).spektra.json"
+        return bounded ? boundedKey(image.lastPathComponent, suffix: suffix) : image.lastPathComponent + suffix
     }
 
-    static func url(for image: URL) -> URL { storeDirectory.appending(path: key(for: image)) }
+    static func boundedKey(_ name: String, suffix: String) -> String {
+        var prefix = name
+        while prefix.utf8.count + suffix.utf8.count > 255 { prefix.removeLast() }
+        return prefix + suffix
+    }
+
+    static func storedURL(for image: URL, in directory: URL, projectPair: Bool = false) -> URL {
+        let name = image.lastPathComponent
+        let key = projectPair ? PhotoProject.editKey(image) : Self.key(for: image)
+        let target = directory.appending(path: key)
+        // A long non-ASCII name could already be valid on the original volume.
+        guard name.utf8.count + (projectPair ? 13 : 30) > 255,
+              !FileManager.default.fileExists(atPath: target.path) else { return target }
+        let old = directory.appending(path: projectPair ? name + ".spektra.json" : Self.key(for: image, bounded: false))
+        return FileManager.default.fileExists(atPath: old.path) ? old : target
+    }
+
+    static func url(for image: URL) -> URL { storedURL(for: image, in: storeDirectory) }
 
     // MARK: - which file these settings belong to
 
@@ -411,7 +441,7 @@ struct Sidecar: Codable, Equatable, Sendable {
     /// Losing the edits on a cross-volume move is a visible, recoverable
     /// disappointment. Silently grading a photograph with another
     /// photograph's settings is neither. The digest is still *recorded*,
-    /// because it makes the store diagnosable, but nothing matches on it.
+    /// to detect a changed original at a project path, never to merge copies.
     struct Source: Codable, Equatable, Sendable {
         var path: String
         var volumeID: Int?
@@ -526,7 +556,9 @@ struct Sidecar: Codable, Equatable, Sendable {
         image.deletingPathExtension().appendingPathExtension("spektra.json")
     }
 
-    static func load(for image: URL) -> Sidecar? {
+    static func load(for image: URL) -> Sidecar? { load(for: image, migrate: true) }
+
+    static func load(for image: URL, migrate: Bool) -> Sidecar? {
         // 1. Where this frame's settings are if it has not moved.
         if let data = try? Data(contentsOf: url(for: image)),
            let sidecar = try? JSONDecoder().decode(Sidecar.self, from: data) {
@@ -555,7 +587,7 @@ struct Sidecar: Codable, Equatable, Sendable {
            let data = try? Data(contentsOf: hit.url),
            var sidecar = try? JSONDecoder().decode(Sidecar.self, from: data) {
             sidecar.source = wanted
-            if (try? sidecar.save(for: image)) != nil, hit.url != url(for: image) {
+            if migrate, (try? sidecar.save(for: image)) != nil, hit.url != url(for: image) {
                 try? FileManager.default.removeItem(at: hit.url)
                 noteRemoval(of: hit.url)
             }
@@ -569,7 +601,7 @@ struct Sidecar: Codable, Equatable, Sendable {
             // Move, not copy — but only once the new copy is on disk and
             // readable. A failed write must leave the user's only copy of
             // their edits exactly where it was.
-            if (try? sidecar.save(for: image)) != nil,
+            if migrate, (try? sidecar.save(for: image)) != nil,
                (try? Data(contentsOf: url(for: image))) != nil {
                 try? FileManager.default.removeItem(at: neighbour)
             }
@@ -577,7 +609,7 @@ struct Sidecar: Codable, Equatable, Sendable {
         }
         guard let data = try? Data(contentsOf: legacyURL(for: image)),
               let sidecar = try? JSONDecoder().decode(Sidecar.self, from: data) else { return nil }
-        try? sidecar.save(for: image)
+        if migrate { try? sidecar.save(for: image) }
         return sidecar
     }
 
@@ -590,18 +622,19 @@ struct Sidecar: Codable, Equatable, Sendable {
         noteRemoval(of: url(for: image))
     }
 
-    func save(for image: URL) throws {
-        let destination = Sidecar.url(for: image)
+    func save(for image: URL, destination custom: URL? = nil, offlineSource: Source? = nil) throws {
+        let destination = custom ?? Sidecar.url(for: image)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         // Stamped on every write, so a sidecar always knows which file it
         // belongs to and the store can be read without the app.
         var out = self
-        out.source = Sidecar.identity(of: image)
+        let identity = Sidecar.identity(of: image)
+        out.source = identity.size == nil ? (offlineSource ?? identity) : identity
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(out).write(to: destination, options: .atomic)
-        Sidecar.noteWrite(out.source ?? Sidecar.identity(of: image), at: destination)
+        if custom == nil { Sidecar.noteWrite(out.source ?? Sidecar.identity(of: image), at: destination) }
     }
 }
 
@@ -625,9 +658,9 @@ final class SidecarWatch {
     /// Start watching the store. `onChange` runs on the main actor, at most
     /// once per burst: the debounce is what keeps a multi-field write from
     /// reloading the frame once per field.
-    func start(onChange: @escaping @MainActor () -> Void) {
+    func start(directory: URL = Sidecar.storeDirectory, onChange: @escaping @MainActor () -> Void) {
+        directorySource?.cancel()
         self.onChange = onChange
-        let directory = Sidecar.storeDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directorySource = Self.source(for: directory.path) { [weak self] in
             Task { @MainActor in

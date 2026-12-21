@@ -15,6 +15,15 @@ import Foundation
 enum AgentAccess {
     static let key = Session.uiKey + "agentAccess"
 
+    static let denyEdits = "automation.denyEdits"
+    static let denyExports = "automation.denyExports"
+
+    static func permits(_ name: String, writesPreview: Bool, defaults: UserDefaults = .standard) -> Bool {
+        if defaults.bool(forKey: denyEdits) && ["edit_image", "reset_edit", "process_image", "place_scene"].contains(name) { return false }
+        if defaults.bool(forKey: denyExports) && (name == "export_image" || writesPreview) { return false }
+        return true
+    }
+
     static var enabled: Bool {
         get {
             // A long-running server must see a change another process made.

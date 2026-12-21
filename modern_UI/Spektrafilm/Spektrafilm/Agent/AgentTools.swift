@@ -93,6 +93,10 @@ enum AgentTools {
     @MainActor
     static func call(_ name: String, _ args: JSONValue, in ws: AgentWorkspace) async throws -> AgentResult {
         guard AgentAccess.enabled else { throw AgentError.refused(AgentAccess.refusal) }
+        guard AgentAccess.permits(name, writesPreview: args["output"] != nil) else {
+            throw AgentError.refused("This operation is disabled in Automation & Agents.")
+        }
+        ws.session.agentReadOnly = UserDefaults.standard.bool(forKey: AgentAccess.denyEdits)
         guard let tool = named(name) else { throw AgentError.refused("No tool named \(name).") }
         // A batch export owns the open frame until it finishes; anything that
         // opens, edits or exports would change what the run is writing.
@@ -122,6 +126,10 @@ enum AgentTools {
         if name == "edit_image" {
             guard let patch = a["patch"], patch.object != nil else { throw AgentError.refused("patch must be a JSON object.") }
             _ = try AgentDocument.validate(patch)
+        }
+        if name == "preview_image", let edge = try number("long_edge"),
+           !(64...4096).contains(edge) || edge.rounded() != edge {
+            throw AgentError.refused("The long edge must be a whole number within 64…4096.")
         }
         if let file = try string("path") { try await ws.open(file) }
 

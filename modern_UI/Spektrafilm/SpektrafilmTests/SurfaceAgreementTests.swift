@@ -66,12 +66,6 @@ final class SurfaceAgreementTests: XCTestCase {
     /// The canvas histogram describes the picture the canvas shows: after a
     /// crop to the red half of a red | blue frame, there is no blue in it.
     ///
-    /// **Known defect, found 2026-09-26.** `Renderer.encodeHistogram` reads
-    /// the Layer 2 texture, which is the *uncropped* print — the crop is
-    /// applied later, when the canvas samples through `geometryMap` — so the
-    /// histogram still counts the half of the frame the crop removed. The
-    /// fix is to sample the histogram through the same geometry uniform the
-    /// canvas draws with (or over the output-sized texture export makes).
     func testTheHistogramDescribesTheCroppedPicture() throws {
         let renderer = try XCTUnwrap(Renderer())
         let card = try halves(renderer, width: 64, height: 32)
@@ -95,9 +89,8 @@ final class SurfaceAgreementTests: XCTestCase {
         bins = []
         _ = try XCTUnwrap(renderer.renderOffscreen(size: out, backingScale: 1))
         XCTAssertEqual(bins.count, 1024, "the histogram did not publish")
-        XCTExpectFailure("Known defect: the histogram counts the uncropped print", strict: true) {
-            XCTAssertEqual(bins[512 + 255], 0, "the histogram counts blue the crop removed")
-        }
+        XCTAssertEqual(bins[512 + 255], 0, "the histogram counts blue the crop removed")
+        XCTAssertGreaterThan(bins[255], 0.5)
     }
 
     /// The histogram follows the picture on screen: pressing Original (or

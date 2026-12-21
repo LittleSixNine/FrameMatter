@@ -54,7 +54,7 @@ final class ExportUserMetadataTests: XCTestCase {
                 recipe.format = format; recipe.existing = .overwrite; recipe.outputSize = .longEdge(1600)
                 let context = NamingRule.Context(originalName: "sample-\(index)", filmStock: session.params.filmStock,
                     printStock: session.params.printStock, pixelSize: session.decoded?.pixelSize ?? .zero, counter: 1, date: Date())
-                let result = try await Exporter.export(session: session, recipe: recipe, context: context, sessionID: sid)
+                let result = try await Exporter.export(session: session, recipe: recipe, context: context, sessionID: sid, metadataOptions: .init(gps: true))
                 guard case .wrote(let files, _, _) = result else { return XCTFail("Real sample skipped") }
                 let file = try XCTUnwrap(files.first)
                 let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))

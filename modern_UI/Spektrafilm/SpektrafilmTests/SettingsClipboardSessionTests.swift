@@ -48,6 +48,32 @@ final class SettingsClipboardSessionTests: XCTestCase {
         }
     }
 
+    func testPresetPackageResolvesNamesPerCategoryAndValidatesBeforeWriting() throws {
+        let defaults = try isolatedClipboard()
+        let s = Session(clipboardDefaults: defaults)
+        var a = DevelopPreset(name: "Day", source: .newPhoto)
+        a.category = "A"
+        try s.storeDevelopPreset(a)
+        var b = a
+        b.category = "B"
+        b.settings.decode.manualInput.exposure = 1.5
+        var c = b
+        c.name = " day "
+        let data = try JSONEncoder().encode([b, c])
+        for _ in 0..<2 { XCTAssertEqual(try s.importDevelopPresets(data), 2) }
+        let presets = s.developPresets
+        XCTAssertEqual(Set(presets.map(\.id)).count, 5)
+        XCTAssertEqual(Set(presets.filter { $0.category == "B" }.map(\.name)), ["Day","day 2","Day 3","day 4"])
+        XCTAssertEqual(presets.first { $0.id == a.id }?.settings.decode.manualInput.exposure, 0)
+        XCTAssertTrue(presets.filter { $0.category == "B" }.allSatisfy { $0.settings.decode.manualInput.exposure == 1.5 })
+        c.name = "  "
+        XCTAssertThrowsError(try s.importDevelopPresets(JSONEncoder().encode([b, c, a])))
+        XCTAssertThrowsError(try s.importDevelopPresets(data.dropLast()))
+        let reopened = Session(clipboardDefaults: defaults)
+        reopened.reloadDevelopPresets()
+        XCTAssertEqual(Set(reopened.developPresets.map(\.id)), Set(presets.map(\.id)))
+    }
+
     func testNamedPresetSurvivesANewSessionAndAppliesOnlyToCurrentPhoto() throws {
         let suite = "FrameMatter.preset-test." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

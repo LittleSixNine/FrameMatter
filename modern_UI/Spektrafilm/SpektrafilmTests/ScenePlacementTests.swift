@@ -164,6 +164,7 @@ final class ScenePlacementTests: XCTestCase {
         try await waitUntil("the engine to warm up") { s.serviceReady }
         s.click(raw)
         try await waitUntil("the frame to decode", timeout: 60) { s.selection == raw && s.decoded != nil }
+        s.simulatesCapture = true
         s.requestPrint()
         try await settle(s)
         try await waitUntil("the frame to be measured") { s.placementMeasure != nil }

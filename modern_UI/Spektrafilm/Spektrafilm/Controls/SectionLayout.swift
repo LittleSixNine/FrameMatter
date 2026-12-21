@@ -69,7 +69,7 @@ final class SectionLayoutStore {
 extension Notification.Name {
     /// Posted by `SectionLayoutStore.resetAllLayout()`; live stores that cache
     /// a layout value (`PanelWidthStore`) return to their defaults on it.
-    static let layoutReset = Notification.Name("SpektraLab.layoutReset")
+    static let layoutReset = Notification.Name("FrameMatter.layoutReset")
 }
 
 /// The hairline between two sections, and the handle that sizes the upper one.

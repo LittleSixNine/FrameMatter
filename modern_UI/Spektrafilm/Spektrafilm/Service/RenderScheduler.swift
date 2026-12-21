@@ -97,7 +97,8 @@ final class RenderScheduler {
 
     private func run() async {
         let gen = generation
-        defer { loop = nil }
+        // A cancelled generation can finish after reset started a new loop.
+        defer { if gen == generation { loop = nil } }
         while !Task.isCancelled, gen == generation, let sid = sessionID {
             let (delta, layers) = wanted.delta(from: sent)
             if delta.isEmpty {
