@@ -9,21 +9,129 @@
 //  problem again, so a caller that wants one has to say in words what it
 //  resets, and that sentence becomes the tooltip.
 //
-//  The 2026-09-17 drawing changed three things here. The header is 30 pt (its
-//  two collapsed sections, White Balance and Exposure, measure 29.05 and
-//  31.05 between hairlines). It carries **no icon**: the drawing's headers are
-//  a triangle, a title and a menu, and the glyph that used to sit between the
-//  first two is gone. And a section is closed by a `Hairline` drawn by the
-//  rail rather than by air, so the only vertical space a section owns is the
-//  12 pt under its content — and a *collapsed* section owns none at all,
-//  which is what makes two shut sections 30 pt apart.
-
 import SwiftUI
 
-/// The four numbers a section row is drawn with. A default-constructed one is
-/// the editor's rails; the export page's drawing has tighter rows and a
-/// heavier title, so it passes its own (`Theme.Metric.Export` and
-/// `Theme.Font.Export`).
+extension EnvironmentValues {
+    @Entry var editorSections = false
+}
+
+/// The disclosure button owns the header, with independent actions above it.
+/// Only the title line needs to leave space for the trailing controls.
+private struct EditorSectionHeader: View {
+    let title: String
+    let systemImage: String?
+    let key: String
+    @Binding var expanded: Bool
+    let note: String?
+    let headerPreview: AnyView?
+    let action: SectionAction?
+    let menu: (() -> AnyView)?
+    let toggle: Binding<Bool>?
+    let toggleHelp: String
+    let height: CGFloat
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var reservesReset: Bool { action?.enabled == true || (toggle != nil && action != nil) }
+
+    private var trailing: CGFloat {
+        6 + (menu == nil ? 0 : 28) + (toggle == nil ? 0 : 28)
+            + (reservesReset ? 28 : 0)
+    }
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Button {
+                let duration = expanded ? 0.18 : 0.23
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: duration)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .rotationEffect(.degrees(expanded ? 0 : -90))
+                        .foregroundStyle(Theme.secondaryText)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            if let systemImage { Image(systemName: systemImage) }
+                            Text(title).lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                        .font(.system(size: 11 * InterfaceScaleStore.shared.scale.factor, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                        .padding(.trailing, headerPreview == nil ? trailing : 0)
+                        if let note {
+                            Text(note).lineLimit(1).truncationMode(.middle)
+                                .font(.system(size: 10 * InterfaceScaleStore.shared.scale.factor))
+                                .foregroundStyle(Theme.secondaryText)
+                                .help(note)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let headerPreview {
+                        headerPreview
+                            .frame(width: 36, height: 36)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .padding(.trailing, trailing)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: height)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("section.\(key).disclosure")
+            .accessibilityValue(expanded ? L("Expanded", zh: "已展开") : L("Collapsed", zh: "已折叠"))
+
+            HStack(spacing: 0) {
+                if let toggle {
+                    Button { toggle.wrappedValue.toggle() } label: {
+                        SelectionMark(checked: toggle.wrappedValue)
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help(toggleHelp)
+                    .accessibilityRepresentation {
+                        Toggle(title, isOn: toggle).toggleStyle(.checkbox)
+                            .accessibilityIdentifier("section.\(key).toggle")
+                    }
+                }
+                if let action, action.enabled {
+                    Button(action: action.perform) {
+                        Image(systemName: action.systemImage).font(.system(size: 12, weight: .medium))
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help(action.help).accessibilityLabel(action.help)
+                    .accessibilityIdentifier("section.\(key).reset")
+                } else if reservesReset {
+                    Color.clear.frame(width: 28, height: 28).allowsHitTesting(false)
+                }
+                if let menu {
+                    Menu { menu() } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold))
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel(L("More", zh: "更多") + " · " + title)
+                    .accessibilityIdentifier("section.\(key).menu")
+                }
+            }
+            .foregroundStyle(Theme.secondaryText)
+            .padding(.trailing, 6)
+            .frame(height: height)
+            .offset(y: note == nil || headerPreview != nil ? 0 : -8.5)
+        }
+        .frame(height: height)
+        .background(Color.white.opacity(hovered ? 0.055 : 0))
+        .overlay(alignment: .leading) {
+            if expanded {
+                Capsule().fill(Theme.accent).frame(width: 2.5)
+                    .padding(.vertical, 8).allowsHitTesting(false)
+            }
+        }
+        .onHover { hovered = $0 }
+    }
+}
+
 struct SectionMetrics {
     var headerHeight: CGFloat = Theme.Metric.headerHeight
     /// Air between the header and the content under it. **Zero on the
@@ -235,48 +343,82 @@ struct PanelSection<Content: View>: View {
     /// summary a switched section folds to (`135 · Strip`, `LCD · ’26 10 1`).
     /// `note` wins when both are set.
     var foldedNote: String? = nil
+    let headerPreview: AnyView?
     var toggle: Binding<Bool>? = nil
     var toggleHelp: String = ""
     @ViewBuilder var content: () -> Content
-    @AppStorage private var expanded: Bool
+    @AppStorage private var savedExpansion: Bool
+    // AppStorage notifications can arrive outside the click's animation
+    // transaction. Drive the disclosure locally and persist the same value.
+    @State private var localExpansion: Bool?
+    private var expanded: Bool { localExpansion ?? savedExpansion }
+    private var disclosure: Binding<Bool> {
+        Binding(get: { expanded }, set: { value in
+            localExpansion = value
+            savedExpansion = value
+        })
+    }
+    @Environment(\.editorSections) private var editor
 
     init(_ title: String, systemImage: String? = nil, key: String, initiallyExpanded: Bool = true,
          action: SectionAction? = nil,
          menu: (() -> AnyView)? = nil, metrics: SectionMetrics = SectionMetrics(),
-         note: String? = nil, foldedNote: String? = nil,
+         note: String? = nil, foldedNote: String? = nil, headerPreview: AnyView? = nil,
          toggle: Binding<Bool>? = nil, toggleHelp: String = "",
          @ViewBuilder content: @escaping () -> Content) {
         self.note = note
         self.foldedNote = foldedNote
+        self.headerPreview = headerPreview
         self.toggle = toggle; self.toggleHelp = toggleHelp
         self.title = title; self.systemImage = systemImage; self.key = key
         self.initiallyExpanded = initiallyExpanded; self.action = action
         self.menu = menu; self.metrics = metrics
         self.content = content
-        _expanded = AppStorage(wrappedValue: initiallyExpanded, Session.uiKey + "section.\(key)")
+        _savedExpansion = AppStorage(wrappedValue: initiallyExpanded, Session.uiKey + "section.\(key)")
     }
 
     var body: some View {
+        let summary = note ?? (expanded ? nil : foldedNote)
+        let density = WorkflowPreferences.shared.value.display.density
+        let base: CGFloat = editor ? (summary == nil ? 36 : 53) : metrics.headerHeight
+        let height = base + CGFloat(density) * 4
         VStack(spacing: 0) {
-            SectionHeader(title: title, systemImage: systemImage, expanded: $expanded,
-                          action: action, menu: menu, metrics: metrics,
-                          note: note ?? (expanded ? nil : foldedNote),
-                          toggle: toggle, toggleHelp: toggleHelp)
-            // A **collapsed** section is its header and nothing else. The
-            // drawing's two shut sections are 30 pt apart, which is the
-            // header, so bottom padding here would put air under a row that
-            // has nothing under it.
+            if editor {
+                EditorSectionHeader(title: title, systemImage: systemImage, key: key, expanded: disclosure,
+                                    note: summary, headerPreview: headerPreview, action: action, menu: menu, toggle: toggle,
+                                    toggleHelp: toggleHelp, height: height)
+            } else {
+                SectionHeader(title: title, systemImage: systemImage, expanded: disclosure,
+                              action: action, menu: menu, metrics: metrics, note: summary,
+                              toggle: toggle, toggleHelp: toggleHelp)
+            }
             if expanded {
                 // The user's height when a divider has been dragged
                 // (`SectionLayout.swift`); intrinsic, and measured, otherwise.
                 content()
                     .padding(.top, metrics.headerToWell)
                     .padding(.bottom, metrics.wellToHeader)
-                    .sectionSized(key, header: metrics.headerHeight + CGFloat(WorkflowPreferences.shared.value.display.density) * 4) { total in
+                    .sectionSized(key, header: height) { total in
                         SectionLayoutStore.shared.measured[key] = total
                     }
+                    .transition(editor ? .modifier(active: SectionReveal(progress: 0),
+                                                   identity: SectionReveal(progress: 1)) : .opacity)
             }
         }
+        .background(Color.white.opacity(editor && expanded ? 0.025 : 0))
+        .onChange(of: savedExpansion) { _, value in
+            if localExpansion != value { localExpansion = nil }
+        }
+    }
+}
+
+// Reveal at natural size so controls don't stretch or reflow during disclosure.
+private struct SectionReveal: ViewModifier {
+    let progress: CGFloat
+    func body(content: Content) -> some View {
+        content
+            .mask { Rectangle().scaleEffect(x: 1, y: progress, anchor: .top) }
+            .opacity(0.45 + 0.55 * progress)
     }
 }
 
@@ -356,5 +498,30 @@ struct LongestThatFits: Layout {
             subviews[index].place(at: CGPoint(x: x, y: bounds.midY - size.height / 2),
                                   proposal: ProposedViewSize(size))
         }
+    }
+}
+
+struct SelectionMark: View {
+    let checked: Bool
+    var thumbnail = false
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: thumbnail ? 4.7 : 4, style: .continuous)
+        let fill = checked ? Theme.exportAccent : Color(hex: 0x282829).opacity(0.9)
+        let edge = checked ? Theme.exportAccent : Color.white.opacity(thumbnail ? 0.82 : 0.34)
+        shape.fill(fill)
+            .overlay(shape.strokeBorder(edge, lineWidth: thumbnail ? 1.3 : 1))
+            .overlay {
+                if checked {
+                    Path { path in
+                        path.move(to: CGPoint(x: 0.75, y: 3.5))
+                        path.addLine(to: CGPoint(x: 3.8, y: 6.55))
+                        path.addLine(to: CGPoint(x: 9.25, y: 0.35))
+                    }.stroke(Color(hex: 0x282625), style: StrokeStyle(lineWidth: 1.85, lineCap: .round, lineJoin: .round))
+                        .frame(width: 10, height: 7)
+                }
+            }
+            .frame(width: thumbnail ? 18 : 16, height: thumbnail ? 18 : 16)
+            .background(shape.fill(Color.black.opacity(thumbnail ? 0.38 : 0)).padding(-1))
+            .accessibilityHidden(true)
     }
 }

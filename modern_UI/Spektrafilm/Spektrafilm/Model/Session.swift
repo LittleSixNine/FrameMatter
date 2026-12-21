@@ -122,7 +122,13 @@ final class Session: CanvasHost {
         get { sidecar.paperBorder }
         set {
             guard newValue != sidecar.paperBorder else { return }
-            pushUndo()
+            if newValue != nil && params.filmEdge.active {
+                // Use the normal gate transition, including the paired-frame
+                // path, reprint and undo snapshot, before applying the paper.
+                params.filmEdge.active = false
+            } else {
+                pushUndo()
+            }
             sidecar.paperBorder = newValue
             scheduleSave()
         }

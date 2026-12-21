@@ -21,8 +21,7 @@ struct EnlargerSection: View {
     var body: some View {
         // Collapsed by default, as v4 draws it.
         PanelSection(L(.sectionEnlarger), key: "enlarger", initiallyExpanded: false,
-                     action: SectionAction(help: L(.helpResetEnlarger)) { reset() },
-                     menu: { AnyView(menu) }) {
+                     action: SectionAction(help: L(.helpResetEnlarger), enabled: canReset) { session.resetEnlarger() }) {
             RailRows {
                 // On a frame of a pair: whose print this is, and whether the
                 // film around the frame moves with it (answers B1–B3).
@@ -60,11 +59,10 @@ struct EnlargerSection: View {
         }
     }
 
-    private func reset() { session.resetEnlarger() }
-
-    private var menu: some View {
-        Group {
-            Button(L(.helpResetEnlarger)) { reset() }
-        }
+    private var canReset: Bool {
+        let neutral = HalfFramePair.PrintTrim()
+        let film = HalfFramePair.PrintTrim(session.sidecar.params)
+        if let side = session.pickedHole { return (session.pair?[side]?.print ?? film) != neutral }
+        return film != neutral || HalfFramePair.Side.allCases.contains { session.pair?[$0]?.print != nil }
     }
 }

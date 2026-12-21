@@ -12,12 +12,11 @@ struct ScratchSection: View {
 
     var body: some View {
         PanelSection(L("Scratches & Dust", zh: "划痕与灰尘"), key: Self.key, initiallyExpanded: false,
-                     action: SectionAction(help: L("Reset scratches and dust", zh: "重置划痕与灰尘")) {
+                     action: SectionAction(help: L("Reset scratches and dust", zh: "重置划痕与灰尘"), enabled: settings != ScratchSettings()) {
                          var p = session.params
                          p.scratches = ScratchSettings()
                          session.params = p
-                     },
-                     note: settings.active ? nil : L(.edgeOff), toggle: bind(\.active),
+                     }, toggle: bind(\.active),
                      toggleHelp: L("Film wear and negative-scan dust", zh: "在胶片上添加磨损和灰尘")) {
             RailRows {
                 RailSubhead(L("Sprocket friction scratches", zh: "齿孔摩擦划痕"))

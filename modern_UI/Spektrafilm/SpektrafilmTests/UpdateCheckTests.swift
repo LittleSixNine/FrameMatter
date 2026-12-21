@@ -31,25 +31,38 @@ final class UpdateCheckTests: XCTestCase {
 
     private func release(_ tag: String, url: String = "https://github.com/LittleSixNine/FrameMatter/releases/tag/build-4") -> String {
         """
-        {"tag_name":"\(tag)","html_url":"\(url)"}
+        [{"tag_name":"\(tag)","html_url":"\(url)"}]
         """
     }
 
     func testTheCheckUsesTheFrameMatterReleaseEndpoint() {
         XCTAssertEqual(
-            UpdateCheck.latestReleaseURL.absoluteString,
-            "https://api.github.com/repos/LittleSixNine/FrameMatter/releases/latest")
+            UpdateCheck.releasesURL.absoluteString,
+            "https://api.github.com/repos/LittleSixNine/FrameMatter/releases?per_page=100")
+    }
+
+    func testMixedReleasesPickTheHighestStableMacBuild() async {
+        let stub = StubTransport(status: 200, body: #"""
+        [{"tag_name":"windows-v0.1.1","html_url":"https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.1.1"},
+         {"tag_name":"build-11","prerelease":true,"html_url":"https://github.com/LittleSixNine/FrameMatter/releases/tag/build-11"},
+         {"tag_name":"build-12","draft":true,"html_url":"https://github.com/LittleSixNine/FrameMatter/releases/tag/build-12"},
+         {"tag_name":"build-9","html_url":"https://github.com/LittleSixNine/FrameMatter/releases/tag/build-9"},
+         {"tag_name":"build-10","html_url":"https://github.com/LittleSixNine/FrameMatter/releases/tag/build-10"}]
+        """#)
+        let result = await UpdateCheck.check(currentVersion: "10", transport: stub)
+        XCTAssertEqual(result, .upToDate(version: "Build 10"))
     }
 
     func testANewerBuildIsComparedNumerically() async {
         let stub = StubTransport(status: 200, body: release("build-10"))
         let status = await UpdateCheck.check(currentVersion: "9", transport: stub)
-        guard case .updateAvailable(let version, let url) = status else {
+        guard case .updateAvailable(let offer) = status else {
             return XCTFail("expected an update, got \(status)")
         }
-        XCTAssertEqual(version, "Build 10")
-        XCTAssertEqual(url.absoluteString,
-                       "https://github.com/LittleSixNine/FrameMatter/releases/tag/build-4")
+        XCTAssertEqual(offer.version, "Build 10")
+        XCTAssertFalse(offer.hasInstaller)
+        XCTAssertEqual(offer.page.absoluteString,
+                       "https://github.com/LittleSixNine/FrameMatter/releases/tag/build-10")
     }
 
     func testTheLatestReleaseIsReportedAsCurrent() async {
@@ -130,5 +143,71 @@ final class UpdateCheckTests: XCTestCase {
             return XCTFail("a timeout became \(status)")
         }
         XCTAssertTrue(reason.localizedCaseInsensitiveContains("five seconds"), reason)
+    }
+    @MainActor
+    func testRelaunchChecksImmediatelyWhileReminderStaysPaused() async throws {
+        let suite = "update-check-\(UUID())"
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let app = AppUpdates(defaults: store, current: "4", transport: StubTransport(status: 200, body: release("build-5")))
+        XCTAssertTrue(app.automatic)
+        await app.checkOnLaunch(now: time)
+        XCTAssertTrue(app.badge)
+        app.remindLater(now: time)
+        let next = AppUpdates(defaults: store, current: "4", transport: StubTransport(status: 200, body: release("build-5")))
+        XCTAssertFalse(next.badge)
+        await next.checkOnLaunch(now: time.addingTimeInterval(1))
+        XCTAssertEqual(next.lastSuccess, time.addingTimeInterval(1))
+        XCTAssertFalse(next.badge)
+        await next.checkOnLaunch(now: time.addingTimeInterval(86400))
+        XCTAssertEqual(next.lastSuccess, time.addingTimeInterval(1))
+        let tomorrow = AppUpdates(defaults: store, current: "4", transport: StubTransport(status: 200, body: release("build-5")))
+        await tomorrow.checkOnLaunch(now: time.addingTimeInterval(86400))
+        XCTAssertTrue(tomorrow.badge)
+        tomorrow.skip(5)
+        let newer = AppUpdates(defaults: store, current: "4", transport: StubTransport(status: 200, body: release("build-6")))
+        XCTAssertFalse(newer.badge)
+        newer.automatic = false
+        await newer.checkOnLaunch(now: time.addingTimeInterval(172800))
+        XCTAssertEqual(newer.available?.build, 5)
+        await newer.checkManually(now: time.addingTimeInterval(172801))
+        XCTAssertEqual(newer.available?.build, 6)
+        XCTAssertFalse(newer.badge)
+        newer.automatic = true
+        XCTAssertTrue(newer.badge)
+        XCTAssertFalse(AppUpdates(defaults: store, current: "6").badge)
+    }
+
+    @MainActor
+    func testAutomaticFailureIsQuietAndKeepsKnownRelease() async throws {
+        let suite = "update-check-\(UUID())"
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let now = Date()
+        let offer = StubTransport(status: 200, body: #"""
+        [{"tag_name":"build-5","body":"New tools","assets":[
+        {"browser_download_url":"https://github.com/LittleSixNine/FrameMatter/releases/download/build-5/FrameMatter-Build-5-arm64.dmg"}]}]
+        """#)
+        let first = AppUpdates(defaults: store, current: "4", transport: offer)
+        await first.checkManually(now: now)
+        XCTAssertEqual(first.available?.notes, "New tools")
+        XCTAssertEqual(first.available?.hasInstaller, true)
+        let offline = AppUpdates(defaults: store, current: "4", transport: StubTransport(error: URLError(.timedOut)))
+        await offline.checkOnLaunch(now: now.addingTimeInterval(86400))
+        XCTAssertEqual(first.status, offline.status)
+        XCTAssertEqual(offline.lastSuccess, now)
+        await offline.checkManually()
+        guard case .failed = offline.status else { return XCTFail("Expected a visible manual failure") }
+        XCTAssertTrue(offline.badge)
+    }
+
+    func testForeignURLDoesNotBecomeAnInstaller() async {
+        let stub = StubTransport(status: 200, body: #"""
+        [{"tag_name":"build-8","assets":[{"browser_download_url":"https://example.org/FrameMatter-Build-8-arm64.dmg"}]}]
+        """#)
+        let status = await UpdateCheck.check(currentVersion: "4", transport: stub)
+        guard case .updateAvailable(let offer) = status else { return XCTFail("Missing release") }
+        XCTAssertFalse(offer.hasInstaller)
     }
 }

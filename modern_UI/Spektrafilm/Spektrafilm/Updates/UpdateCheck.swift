@@ -2,17 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Applies only to FrameMatter contributions; upstream notices are retained. See COPYRIGHT.txt.
 
-//  UpdateCheck.swift — the one request that says whether a newer release exists.
-//
-//  RFC-021. This is deliberately not an updater: the app is ad-hoc signed and
-//  not notarised, so a downloaded build would still need the quarantine step
-//  the release zip needs today. The useful, smaller promise is to tell the
-//  user that a newer build exists and open its release page.
-//
-//  The request is made only when the Settings button is pressed. It is an
-//  unauthenticated read of the public FrameMatter release endpoint; no
-//  identifier, version or local state is sent.
-
+// Read only the public release list. No project data, identifiers or
+// local versions are sent. Installation remains a user action.
+import Observation
 import Foundation
 
 /// One HTTP result, shaped for tests without requiring a URL loading system.
@@ -65,28 +57,39 @@ struct URLSessionUpdateTransport: UpdateTransport {
 }
 
 enum UpdateCheck {
-    static let latestReleaseURL = URL(
-        string: "https://api.github.com/repos/LittleSixNine/FrameMatter/releases/latest")!
+    static let releasesURL = URL(
+        string: "https://api.github.com/repos/LittleSixNine/FrameMatter/releases?per_page=100")!
 
     enum Status: Equatable, Sendable {
         case idle
         case checking
-        case updateAvailable(version: String, release: URL)
+        case updateAvailable(Release)
         case upToDate(version: String)
         case failed(reason: String)
     }
 
-    private struct GitHubRelease: Decodable {
-        let tagName: String
-        let htmlURL: URL
-
-        enum CodingKeys: String, CodingKey {
-            case tagName = "tag_name"
-            case htmlURL = "html_url"
+    struct Release: Codable, Equatable, Sendable {
+        let build: Int
+        let notes: String
+        let hasInstaller: Bool
+        var version: String { "Build \(build)" }
+        var page: URL { URL(string: "\(base)/tag/build-\(build)")! }
+        var installer: URL {
+            URL(string: "\(base)/download/build-\(build)/FrameMatter-Build-\(build)-arm64.dmg")!
         }
+        private var base: String { "https://github.com/LittleSixNine/FrameMatter/releases" }
     }
 
-    private struct Version: Comparable {
+    private struct GitHubRelease: Decodable {
+        struct Asset: Decodable { let browser_download_url: String }
+        let tag_name: String
+        let draft: Bool?
+        let prerelease: Bool?
+        let body: String?
+        let assets: [Asset]?
+    }
+
+    fileprivate struct Version: Comparable {
         let build: Int
         var display: String { "Build \(build)" }
         static func < (lhs: Version, rhs: Version) -> Bool { lhs.build < rhs.build }
@@ -102,7 +105,7 @@ enum UpdateCheck {
     /// `.upToDate`: a check that learned nothing must not look successful.
     static func check(currentVersion: String, transport: any UpdateTransport) async -> Status {
         do {
-            let response = try await transport.latestRelease(from: latestReleaseURL)
+            let response = try await transport.latestRelease(from: releasesURL)
             guard (200..<300).contains(response.status) else {
                 if response.status == 403, response.header("X-RateLimit-Remaining") == "0" {
                     return .failed(reason: "GitHub's unauthenticated rate limit was reached. Try again later.")
@@ -113,22 +116,27 @@ enum UpdateCheck {
                 return .failed(reason: "GitHub returned HTTP \(response.status).")
             }
 
-            let release: GitHubRelease
-            do {
-                release = try JSONDecoder().decode(GitHubRelease.self, from: response.body)
-            } catch {
+            guard let list = try? JSONDecoder().decode([GitHubRelease].self, from: response.body) else {
                 return .failed(reason: "GitHub's release reply could not be read.")
             }
-
-            guard let latest = version(fromTag: release.tagName) else {
-                return .failed(reason: "The latest release tag '\(release.tagName)' is not in the expected build-N form.")
+            let candidates = list.compactMap { item -> Release? in
+                guard item.draft != true, item.prerelease != true,
+                      let build = version(fromTag: item.tag_name)?.build,
+                      item.tag_name == "build-\(build)" else { return nil }
+                let expected = Release(build: build, notes: "", hasInstaller: false).installer.absoluteString
+                return Release(build: build, notes: String((item.body ?? "").prefix(4000)),
+                               hasInstaller: item.assets?.contains { $0.browser_download_url == expected } == true)
             }
+            guard let release = candidates.max(by: { $0.build < $1.build }) else {
+                return .failed(reason: "No published Mac build found (\(list.first?.tag_name ?? "empty list")).")
+            }
+            let latest = Version(build: release.build)
             guard let installed = installedVersion(currentVersion) else {
                 return .failed(reason: "This build's version '\(currentVersion)' could not be read.")
             }
 
             return latest > installed
-                ? .updateAvailable(version: latest.display, release: release.htmlURL)
+                ? .updateAvailable(release)
                 : .upToDate(version: latest.display)
         } catch is CancellationError {
             return .failed(reason: "The check was cancelled.")
@@ -143,7 +151,7 @@ enum UpdateCheck {
         return version(fromString: String(tag.dropFirst(prefix.count)))
     }
 
-    private static func installedVersion(_ text: String) -> Version? {
+    fileprivate static func installedVersion(_ text: String) -> Version? {
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)
         guard (1...3).contains(parts.count), parts.allSatisfy({ part in
             !part.isEmpty && part.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) && Int(part) != nil
@@ -170,5 +178,130 @@ enum UpdateCheck {
         default:
             return urlError.localizedDescription
         }
+    }
+}
+
+/// One automatic request per GUI process, shared by all windows.
+/// Snoozing and skipping affect reminders, never access to release notes.
+@MainActor @Observable
+final class AppUpdates {
+    static let shared = AppUpdates()
+    static let day: TimeInterval = 86_400
+    private let defaults: UserDefaults
+    private let current: String
+    private let transport: any UpdateTransport
+    private(set) var status: UpdateCheck.Status = .idle
+    private(set) var available: UpdateCheck.Release?
+    private(set) var lastSuccess: Date?
+    private(set) var checking = false
+    private(set) var skipped: Int
+    private(set) var snoozed: Int
+    private(set) var reminderDate: Date?
+    @ObservationIgnored private var reminderTask: Task<Void, Never>?
+    @ObservationIgnored private var started = false
+
+    var automatic: Bool {
+        didSet {
+            defaults.set(automatic, forKey: "updates.automatic")
+        }
+    }
+
+    init(defaults: UserDefaults = .standard, current: String = Diagnostics.bundleInfo.build,
+         transport: any UpdateTransport = URLSessionUpdateTransport()) {
+        self.defaults = defaults
+        self.current = current
+        self.transport = transport
+        automatic = defaults.object(forKey: "updates.automatic") as? Bool ?? true
+        skipped = defaults.integer(forKey: "updates.skip")
+        snoozed = defaults.integer(forKey: "updates.snooze")
+        reminderDate = defaults.object(forKey: "updates.until") as? Date
+        lastSuccess = defaults.object(forKey: "updates.success") as? Date
+        if let data = defaults.data(forKey: "updates.offer"),
+           let offer = try? JSONDecoder().decode(UpdateCheck.Release.self, from: data),
+           let installed = UpdateCheck.installedVersion(current), offer.build > installed.build {
+            available = offer
+            status = .updateAvailable(offer)
+        } else if let latest = defaults.string(forKey: "updates.latest"),
+                  defaults.string(forKey: "updates.installed") == current {
+            status = .upToDate(version: latest)
+        }
+    }
+
+    var badge: Bool {
+        guard automatic, let offer = available else { return false }
+        return offer.build != skipped && offer.build != snoozed
+    }
+
+    func remindLater(now: Date = Date()) {
+        guard let offer = available else { return }
+        snoozed = offer.build
+        reminderDate = now.addingTimeInterval(Self.day)
+        defaults.set(snoozed, forKey: "updates.snooze")
+        defaults.set(reminderDate, forKey: "updates.until")
+        scheduleReminder(now: now)
+    }
+
+    func skip(_ build: Int) {
+        skipped = build
+        defaults.set(build, forKey: "updates.skip")
+        clearSnooze()
+        scheduleReminder()
+    }
+
+    private func clearSnooze() {
+        snoozed = 0
+        reminderDate = nil
+        defaults.removeObject(forKey: "updates.until")
+        defaults.removeObject(forKey: "updates.snooze")
+    }
+
+    // Expiring a reminder only restores the badge. It never contacts GitHub.
+    private func scheduleReminder(now: Date = Date()) {
+        reminderTask?.cancel()
+        guard let date = reminderDate else { return }
+        let wait = date.timeIntervalSince(now)
+        guard wait > 0 else { clearSnooze(); return }
+        reminderTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.clearSnooze()
+        }
+    }
+
+    func checkOnLaunch(now: Date = Date()) async {
+        guard !started else { return }
+        started = true
+        scheduleReminder(now: now)
+        if automatic { await check(manual: false, now: now) }
+    }
+
+    func checkManually(now: Date = Date()) async {
+        await check(manual: true, now: now)
+    }
+
+    private func check(manual: Bool, now: Date) async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        let result = await UpdateCheck.check(currentVersion: current, transport: transport)
+        guard manual || automatic else { return }
+        switch result {
+        case .failed:
+            if manual { status = result }
+            return
+        case .updateAvailable(let offer):
+            available = offer
+            defaults.set(try? JSONEncoder().encode(offer), forKey: "updates.offer")
+            defaults.removeObject(forKey: "updates.latest")
+        case .upToDate(let version):
+            available = nil
+            defaults.removeObject(forKey: "updates.offer")
+            defaults.set(version, forKey: "updates.latest")
+        default: return
+        }
+        status = result
+        lastSuccess = now
+        defaults.set(now, forKey: "updates.success")
+        defaults.set(current, forKey: "updates.installed")
     }
 }

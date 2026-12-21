@@ -16,7 +16,48 @@
 
 import SwiftUI
 
+// Shared by the inspector's menu triggers and secondary actions.
+extension Theme {
+    @MainActor static var inspectorLabel: SwiftUI.Font {
+        .system(size: 10.5 * InterfaceScaleStore.shared.scale.factor, weight: .medium)
+    }
+}
+
+struct InspectorField: ViewModifier {
+    @Environment(\.editorSections) private var editor
+    @State private var hovered = false
+    var plate = Theme.pill
+
+    func body(content: Content) -> some View {
+        if editor {
+            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+            content
+                .frame(minHeight: 22)
+                .background(Color.white.opacity(hovered ? 0.15 : 0.075), in: shape)
+                .overlay(shape.strokeBorder(Color.white.opacity(hovered ? 0.18 : 0.07)))
+                .contentShape(shape)
+                .onHover { hovered = $0 }
+        } else {
+            content.background(plate, in: Capsule()).contentShape(Capsule())
+        }
+    }
+}
+
+struct InspectorChevron: View {
+    @Environment(\.editorSections) private var editor
+    var body: some View {
+        if editor {
+            Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Theme.secondaryText)
+        } else {
+            Triangle().stroke(Theme.text, style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+                .frame(width: 8, height: 5)
+        }
+    }
+}
+
 struct PillMenu<T: Hashable>: View {
+    @Environment(\.editorSections) private var editor
     let label: String
     let options: [T]
     let title: (T) -> String
@@ -41,7 +82,7 @@ struct PillMenu<T: Hashable>: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text(label).font(font).foregroundStyle(Theme.Ink.secondary)
+            Text(label).font(editor ? Theme.inspectorLabel : font).foregroundStyle(Theme.Ink.secondary)
                 // A column, not a cage: at least the column, never truncated.
                 .fixedSize()
                 .padding(.trailing, 6)
@@ -55,17 +96,11 @@ struct PillMenu<T: Hashable>: View {
                 }
             } label: {
                 HStack(spacing: 0) {
-                    Text(selectionTitle ?? title(selection)).font(font).foregroundStyle(Theme.text).lineLimit(1)
+                    Text(selectionTitle ?? title(selection)).font(editor ? Theme.inspectorLabel : font).foregroundStyle(Theme.text).lineLimit(1)
                         .padding(.leading, 10)
                     if trailingBadge(selection) { CinePill().padding(.leading, 5) }
                     Spacer(minLength: 4)
-                    // The drawing's chevron is the **same hollow triangle**
-                    // the section headers disclose with, not SF Symbols'
-                    // double chevron. One mark, two places, one meaning:
-                    // "there is more under this".
-                    Triangle()
-                        .stroke(Theme.text, style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-                        .frame(width: 8, height: 5)
+                    InspectorChevron()
                         .padding(.trailing, 9)
                 }
                 .frame(height: Theme.Metric.controlHeight)
@@ -77,8 +112,7 @@ struct PillMenu<T: Hashable>: View {
                 // gives them one width and one left edge; this is that.
                 .frame(width: fill ? nil : Theme.Metric.pickerWidth)
                 .frame(maxWidth: fill ? .infinity : nil)
-                .background(plate, in: Capsule())
-                .contentShape(Capsule())
+                .modifier(InspectorField(plate: plate))
             }
             .menuStyle(.button)
             .buttonStyle(.plain)

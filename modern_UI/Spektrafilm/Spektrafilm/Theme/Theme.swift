@@ -547,7 +547,7 @@ enum Theme {
         /// the corner pad 46 × 30, and the format menu 236.
         static let edgeFormatPillWidth: CGFloat = 80
         static let edgeAnotherWidth: CGFloat = 86
-        static let edgeFormatMenuWidth: CGFloat = 236
+        static let edgeFormatMenuWidth: CGFloat = 284
         static let dateCornerPad = CGSize(width: 46, height: 30)
         /// Air above a caption that heads a group of rows inside a section
         /// (*Gate and scan*, *Light*): the drawing's 10 pt over the row pitch.

@@ -19,6 +19,16 @@ struct FilmSection: View {
     @Bindable var session: Session
     @AppStorage("filmArtwork.listMode") private var listMode = false
 
+    @AppStorage("filmArtwork.choices") private var choices = "{}"
+    @AppStorage("filmArtwork.alternate") private var alternate = false
+
+    private var selectedCover: AnyView? {
+        guard let artwork = FilmArtwork.selected(for: session.params.filmStock, choices: choices, alternate: alternate)
+        else { return nil }
+        return AnyView(FilmArtworkImage(artwork: artwork, name: "")
+            .opacity(session.noFilm ? 0.45 : 1))
+    }
+
     var body: some View {
         PanelSection(L(.sectionFilm), key: "film", initiallyExpanded: false,
                      // The reset arrow's scope is a *named* stock, and a film
@@ -26,12 +36,14 @@ struct FilmSection: View {
                      // are, so only the sentence around it is translated. It
                      // is not `helpResetFilmExposure`: this resets the stock,
                      // that one resets the exposure.
-                     action: SectionAction(help: L("Reset the film stock to Portra 400", zh: "将胶片重置为 Portra 400")) {
+                     action: SectionAction(help: L("Reset the film stock to Portra 400", zh: "将胶片重置为 Portra 400"),
+                                           enabled: session.params.filmStock != "kodak_portra_400") {
                          var p = session.params; p.filmStock = "kodak_portra_400"; session.params = p
                          session.applyFilmStageRule()
                      },
                      menu: { AnyView(menu) },
-                     note: session.catalog.stock(session.params.filmStock)?.name ?? session.params.filmStock) {
+                     note: session.catalog.stock(session.params.filmStock)?.name ?? session.params.filmStock,
+                     headerPreview: selectedCover) {
             VStack(spacing: 8) {
                 HStack {
                     Spacer()
@@ -117,6 +129,7 @@ struct StockList: View {
     struct Row: Identifiable, Hashable {
         let id: String
         let name: String
+        var subtitle = ""
         var isCine = false
         var help = ""
         /// A group caption — "Positive", "Negative", "Still", "Cine" —
@@ -157,6 +170,12 @@ struct StockList: View {
     /// whatever height it is offered, at least its own rows.
     @Environment(\.sectionSized) private var sized
 
+    private var bilingual: Bool { rows.contains { !$0.subtitle.isEmpty } }
+    private var viewportHeight: CGFloat {
+        let pitch = bilingual ? 42 : Theme.Metric.listRowHeight
+        return pitch * CGFloat(visibleRows)
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             // `showsIndicators: true`: v3 draws a 3.04 pt thumb beside each
@@ -181,10 +200,10 @@ struct StockList: View {
                 }
             }
             .scrollIndicators(.visible)
-            .onAppear { if let selected { proxy.scrollTo(selected, anchor: .center) } }
+            .onAppear { if let selected { proxy.scrollTo(selected, anchor: bilingual ? nil : .center) } }
             .onChange(of: selected) { _, new in
                 guard let new else { return }
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(new, anchor: .center) }
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(new, anchor: bilingual ? nil : .center) }
             }
         }
         // A whole number of rows, and **no vertical padding**: the old 8 pt
@@ -193,8 +212,8 @@ struct StockList: View {
         // row float away from the section header above it.
         // Two rows at least once sized: shorter than its own rows it scrolls
         // itself, rather than landing in the section's fallback scroll view.
-        .frame(minHeight: Theme.Metric.listRowHeight * CGFloat(sized ? 2 : visibleRows),
-               maxHeight: sized ? .infinity : Theme.Metric.listRowHeight * CGFloat(visibleRows))
+        .frame(minHeight: sized ? Theme.Metric.listRowHeight * 2 : viewportHeight,
+               maxHeight: sized ? .infinity : viewportHeight)
         .background(Theme.stockList)
     }
 }
@@ -210,16 +229,18 @@ struct StockRow: View {
         // drawing a rounded plate inside the mark — a second selection mark,
         // 8 pt of radius, inset from the one the drawing asks for.
         HStack(spacing: 4) {
-            Text(row.name)
-                .font(Theme.Font.stockItem)
-                // An unselected row is a thing being offered, not a thing
-                // being said; the selected one is the answer and takes the
-                // near-black ink against the white capsule.
-                .foregroundStyle(selected ? Theme.onSelection : Theme.Ink.secondary)
-                // Wraps rather than truncates (2026-09-28): a narrow rail at a
-                // large interface scale is a two-line row, never "Kodak
-                // Professional Endura Pr…".
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.name).font(Theme.Font.stockItem)
+                    .foregroundStyle(selected ? Theme.onSelection : Theme.Ink.secondary)
+                if !row.subtitle.isEmpty {
+                    Text(row.subtitle)
+                        .font(.system(size: 9 * InterfaceScaleStore.shared.scale.factor))
+                        .foregroundStyle(selected ? Theme.onSelection.opacity(0.72) : Theme.secondaryText.opacity(0.82))
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, row.subtitle.isEmpty ? 0 : 6)
+            .padding(.trailing, row.subtitle.isEmpty ? 0 : 10)
             Spacer(minLength: 0)
             if row.isCine { CinePill(inverted: selected).padding(.trailing, Theme.Metric.cinePillTrailing) }
         }
@@ -234,7 +255,7 @@ struct StockRow: View {
         .background(alignment: .leading) {
             if selected {
                 GeometryReader { geo in
-                    RoundedRectangle(cornerRadius: Theme.Metric.stockSelectionRadius,
+                    RoundedRectangle(cornerRadius: row.subtitle.isEmpty ? Theme.Metric.stockSelectionRadius : 7,
                                      style: .continuous)
                         .fill(Theme.selection)
                         .frame(width: max(0, geo.size.width

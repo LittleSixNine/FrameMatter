@@ -241,6 +241,7 @@ struct RightPanel: View {
                     get: { offsets[tab, default: 0] },
                     set: { offsets[tab] = $0 }
                 ))
+                .environment(\.editorSections, tab != .crop)
                 .id(tab)
                 if session.showsSelectionSync {
                     Hairline()

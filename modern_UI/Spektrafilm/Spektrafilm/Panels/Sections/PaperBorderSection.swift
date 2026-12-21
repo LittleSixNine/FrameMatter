@@ -5,20 +5,21 @@ struct PaperBorderSection: View {
     static let key = "paperBorder"
 
     var body: some View {
-        PanelSection(L("Paper Border", zh: "相纸边框"), key: Self.key, foldedNote: session.paperBorder?.title) {
+        PanelSection(L("Paper Border", zh: "相纸边框"), key: Self.key,
+                     action: SectionAction(help: L("Reset paper border", zh: "重置相纸边框"),
+                                           enabled: session.paperBorder != nil) { session.paperBorder = nil },
+                     foldedNote: session.paperBorder?.title) {
             RailRows {
-                HStack(spacing: 0) {
-                    RowLabel(L("Style", zh: "款式"))
-                    Picker(L("Paper border style", zh: "相纸边框款式"), selection: $session.paperBorder) {
-                        Text(L("Off", zh: "关闭")).tag(nil as PaperBorder?)
-                        ForEach(PaperBorder.allCases, id: \.self) { style in
-                            Text(style.title).tag(Optional(style))
-                        }
-                    }
-                    .pickerStyle(.menu).labelsHidden()
+                PillMenu(label: L("Style", zh: "款式"),
+                         options: [nil] + PaperBorder.allCases.map(Optional.some),
+                         title: { $0?.title ?? L("Off", zh: "关闭") },
+                         selection: $session.paperBorder)
                     .accessibilityIdentifier("effects.paperBorder.style")
+                if session.params.filmEdge.active {
+                    Text(L("Choosing a border turns off Film Edge.", zh: "选择相纸边框后，片边会自动关闭。"))
+                        .font(Theme.Font.caption).foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(height: Theme.Metric.rowHeight)
             }
         }
     }

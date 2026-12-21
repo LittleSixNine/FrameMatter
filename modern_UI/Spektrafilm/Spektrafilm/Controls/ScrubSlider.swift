@@ -126,6 +126,7 @@ struct ScrubSlider: View {
     var onDragBegin: (() -> Void)? = nil
     var onDragCancel: (() -> Void)? = nil
     var onCommit: () -> Void = {}
+    @Environment(\.editorSections) private var editor
     @Environment(\.railSliderMetrics) private var railMetrics
     private var m: SliderMetrics { metrics ?? railMetrics }
 
@@ -134,26 +135,48 @@ struct ScrubSlider: View {
     @State private var text = ""
     @FocusState private var focused: Bool
 
-    private var hasSecondLine: Bool { sublabelView != nil || sublabel != nil }
+    @State private var trackHovered = false
+    @State private var valueHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var interfaceScale: CGFloat { InterfaceScaleStore.shared.scale.factor }
+    private var valueFont: Font {
+        editor ? .system(size: 10 * interfaceScale, weight: .medium).monospacedDigit() : m.valueFont
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
-                Text(label)
-                    .font(m.labelFont)
-                    .foregroundStyle(Theme.Ink.secondary)
-                    // A column, not a cage (2026-09-28): the label is at least
-                    // the column wide and grows past it rather than truncate.
-                    .fixedSize()
-                    .padding(.trailing, 6)
-                    .padding(.leading, m.labelIndent)
-                    .frame(minWidth: m.labelWidth, alignment: .leading)
-                track
-                    .padding(.trailing, Theme.Metric.sliderValueGap)
-                valueField
-                    .frame(width: m.valueWidth)
+            if editor {
+                HStack(spacing: 6) {
+                    Text(label)
+                        .font(Theme.inspectorLabel)
+                        .foregroundStyle(Theme.Ink.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { resetValue() }
+                        .help(L("Double-click to reset", zh: "双击恢复默认值"))
+                    valueField.frame(width: max(52, 45 * interfaceScale))
+                }
+                .padding(.leading, m.labelIndent)
+                track.padding(.leading, m.labelIndent)
+            } else {
+                HStack(spacing: 0) {
+                    Text(label)
+                        .font(m.labelFont)
+                        .foregroundStyle(Theme.Ink.secondary)
+                        // A column, not a cage (2026-09-28): the label is at least
+                        // the column wide and grows past it rather than truncate.
+                        .fixedSize()
+                        .padding(.trailing, 6)
+                        .padding(.leading, m.labelIndent)
+                        .frame(minWidth: m.labelWidth, alignment: .leading)
+                    track
+                        .padding(.trailing, Theme.Metric.sliderValueGap)
+                    valueField
+                        .frame(width: m.valueWidth)
+                }
+                .frame(height: m.rowHeight)
             }
-            .frame(height: m.rowHeight)
             // The second line is the drawing's own: "As Shot" and its box sit
             // **under the label**, not beside the value, so they line up with
             // the label column rather than floating in the middle of the row.
@@ -187,10 +210,37 @@ struct ScrubSlider: View {
     private var fraction: CGFloat { scale.fraction(value) }
     private var zeroFraction: CGFloat { scale.fraction(zero) }
 
+    private func resetValue() {
+        editing = false
+        value = zero.clamped(to: range)
+        onCommit()
+    }
+
+    // The number scrubs relative to its starting value. It never jumps to the
+    // click position. Both gestures use the same exposure preview lifecycle.
+    private func scrub(width: CGFloat, knob: CGFloat = 0, relative: Bool = false) -> some Gesture {
+        DragGesture(minimumDistance: relative ? 3 : 0)
+            .updating($adjusting) { _, active, _ in active = true }
+            .onChanged { g in
+                let travel = max(width - knob, 1)
+                if dragStart == nil {
+                    onDragBegin?()
+                    let press = ((g.startLocation.x - knob / 2) / travel).clamped(to: 0...1)
+                    dragStart = relative || abs(press - fraction) <= 0.03 ? fraction : press
+                }
+                let mods = NSEvent.modifierFlags
+                let delta = g.translation.width / travel * (mods.contains(.option) ? 0.25 : 1)
+                var v = scale.value((dragStart ?? fraction) + delta)
+                if mods.contains(.shift), snap > 0 { v = (v / snap).rounded() * snap }
+                value = v.clamped(to: range)
+            }
+            .onEnded { _ in dragStart = nil; onCommit() }
+    }
+
     private var track: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let knobW: CGFloat = m.exportStyle ? 14 : Theme.Metric.knobSize.width
+            let knobW: CGFloat = m.exportStyle ? 14 : (editor ? 10 : Theme.Metric.knobSize.width)
             let x = fraction * (w - knobW) + knobW / 2
             ZStack(alignment: .leading) {
                 Group {
@@ -203,26 +253,17 @@ struct ScrubSlider: View {
                     } else if let g = trackGradient {
                         Capsule().fill(LinearGradient(colors: g, startPoint: .leading, endPoint: .trailing))
                     } else {
-                        // `surface.control` — the same grey every pill and
-                        // field is, so the track carries no colour the rail
-                        // does not already use.
-                        //
-                        // **1.36 pt, v3's measurement**, where the
-                        // 2026-09-17 pass drew 3. The objection then was
-                        // that a hairline-thin track "in the *same grey as
-                        // the ground*" was fainter than the dividers beside
-                        // it — and it was, because `well` was `ground` and
-                        // the track sat on a well of its own colour. v3
-                        // separates rail from control, so the thin track now
-                        // has contrast of its own. What it does *not* have
-                        // is a hit target, and it does not need one: the
-                        // drag is on the full row-height `contentShape`
-                        // below, not on the ink.
-                        Capsule().fill(Theme.ground)
+                        Capsule().fill(editor ? Color.white.opacity(0.28) : Theme.ground)
                     }
                 }
-                .frame(height: m.trackHeight)
+                .frame(height: editor ? 2 : m.trackHeight)
                 .padding(.horizontal, knobW / 2)
+                if editor, trackGradient == nil, usable.isEmpty {
+                    let origin = zeroFraction * (w - knobW) + knobW / 2
+                    Capsule().fill(Theme.accent)
+                        .frame(width: abs(x - origin), height: 2)
+                        .offset(x: min(origin, x))
+                }
                 ForEach(Array(usable.enumerated()), id: \.offset) { _, usable in
                     let lo = scale.fraction(usable.lowerBound)
                     let hi = scale.fraction(usable.upperBound)
@@ -236,38 +277,21 @@ struct ScrubSlider: View {
                     Rectangle().fill(Theme.text.opacity(0.55)).frame(width: 1, height: 6)
                         .offset(x: zeroFraction * (w - knobW) + knobW / 2 - 0.5)
                 }
-                // v3's knob is a 6.13 × 5.07 dot rather than a 10 pt
-                // handle. Ink only — it is never dragged by itself; the
-                // gesture belongs to the track.
-                RoundedRectangle(cornerRadius: m.exportStyle ? 7 : Theme.Metric.knobRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: editor || m.exportStyle ? 7 : Theme.Metric.knobRadius, style: .continuous)
                     .fill(Theme.knob)
-                    .frame(width: knobW, height: m.exportStyle ? knobW : Theme.Metric.knobSize.height)
+                    .frame(width: knobW, height: editor || m.exportStyle ? knobW : Theme.Metric.knobSize.height)
+                    .scaleEffect(editor && (trackHovered || adjusting) ? 1.2 : 1)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: trackHovered)
                     .offset(x: x - knobW / 2)
             }
             .frame(height: geo.size.height)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($adjusting) { _, active, _ in active = true }
-                    .onChanged { g in
-                        let mods = NSEvent.modifierFlags
-                        if dragStart == nil {
-                            onDragBegin?()
-                            let press = ((g.startLocation.x - knobW / 2) / max(w - knobW, 1)).clamped(to: 0...1)
-                            dragStart = abs(press - fraction) > 0.03 ? press : fraction
-                        }
-                        let sensitivity = mods.contains(.option) ? 0.25 : 1.0
-                        let delta = g.translation.width / max(w - knobW, 1)
-                        var v = scale.value((dragStart ?? fraction) + delta * sensitivity)
-                        if mods.contains(.shift) { v = (v / snap).rounded() * snap }
-                        value = v.clamped(to: range)
-                    }
-                    .onEnded { _ in dragStart = nil; onCommit() }
-            )
+            .onHover { if editor { trackHovered = $0 } }
+            .gesture(scrub(width: w, knob: knobW))
             .preference(key: AdjustmentDragKey.self, value: adjusting)
-            .simultaneousGesture(TapGesture(count: 2).onEnded { value = zero; onCommit() })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { resetValue() })
         }
-        .frame(height: m.rowHeight)
+        .frame(height: editor ? 19 : m.rowHeight)
     }
 
     private var valueField: some View {
@@ -275,15 +299,28 @@ struct ScrubSlider: View {
             if editing {
                 TextField("", text: $text)
                     .textFieldStyle(.plain)
-                    .font(m.valueFont)
+                    .font(valueFont)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(Theme.text)
                     .focused($focused)
+                    .onAppear { focused = true }
+                    .onExitCommand { editing = false }
                     .onSubmit { commitText() }
                     .onChange(of: focused) { _, f in if !f { commitText() } }
+            } else if editor {
+                Text(format(value))
+                    .font(valueFont)
+                    .foregroundStyle(abs(value - zero) > 0.000001 ? Theme.accent : Theme.text)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(scrub(width: 520, relative: true).exclusively(before:
+                        TapGesture().onEnded { text = format(value); editing = true }))
+                    .preference(key: AdjustmentDragKey.self, value: adjusting)
+                    .help(L("Click to type, drag to fine-tune", zh: "单击输入，左右拖动微调"))
             } else {
                 Text(format(value))
-                    .font(m.valueFont)
+                    .font(valueFont)
                     .foregroundStyle(Theme.text)
                     .contentShape(Rectangle())
                     .onTapGesture { text = format(value); editing = true; focused = true }
@@ -291,9 +328,14 @@ struct ScrubSlider: View {
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity)
-        .frame(height: m.valueInPill ? (m.exportStyle ? m.rowHeight : Theme.Metric.controlHeight) : nil)
+        .onHover { if editor { valueHovered = $0 } }
+        .frame(height: editor ? max(22, 17 * interfaceScale) : m.valueInPill ? (m.exportStyle ? m.rowHeight : Theme.Metric.controlHeight) : nil)
         .background {
-            if m.valueInPill {
+            if editor {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(editing ? Color.black.opacity(0.3) : Color.white.opacity(valueHovered ? 0.1 : 0))
+                    .overlay { if editing { RoundedRectangle(cornerRadius: 5).strokeBorder(Theme.accent) } }
+            } else if m.valueInPill {
                 RoundedRectangle(cornerRadius: m.exportStyle ? 7 : Theme.Metric.fieldRadius, style: .continuous)
                     .fill(m.exportStyle ? Theme.exportField : Theme.pill)
             }
@@ -318,22 +360,27 @@ struct ScrubSlider: View {
 /// or reliably clickable on a laptop. Both values now come from product
 /// accessibility tokens: 10 pt of visible state inside a 28 pt target.
 struct CheckBox: View {
+    @Environment(\.editorSections) private var editor
     @Binding var isOn: Bool
     var body: some View {
         Button { isOn.toggle() } label: {
-            ZStack {
-                // Off, this is an empty box; drawn in `text` it was a bright
-                // white square and the loudest mark in its row, which put
-                // more emphasis on an unchecked option than on the label
-                // naming it. The accent still carries "on" — the empty state
-                // is metadata and is inked like it.
-                RoundedRectangle(cornerRadius: 1)
-                    .stroke(isOn ? Theme.accent : Theme.Ink.tertiary, lineWidth: 1)
-                if isOn { RoundedRectangle(cornerRadius: 0.5).fill(Theme.accent).padding(1.6) }
+            if editor {
+                SelectionMark(checked: isOn).frame(width: 24, height: 22).contentShape(Rectangle())
+            } else {
+                ZStack {
+                    // Off, this is an empty box; drawn in `text` it was a bright
+                    // white square and the loudest mark in its row, which put
+                    // more emphasis on an unchecked option than on the label
+                    // naming it. The accent still carries "on" — the empty state
+                    // is metadata and is inked like it.
+                    RoundedRectangle(cornerRadius: 1)
+                        .stroke(isOn ? Theme.accent : Theme.Ink.tertiary, lineWidth: 1)
+                    if isOn { RoundedRectangle(cornerRadius: 0.5).fill(Theme.accent).padding(1.6) }
+                }
+                .frame(width: Theme.Metric.checkbox, height: Theme.Metric.checkbox)
+                .frame(width: Theme.Metric.controlHitTarget, height: Theme.Metric.controlHitTarget)
+                .contentShape(Rectangle())
             }
-            .frame(width: Theme.Metric.checkbox, height: Theme.Metric.checkbox)
-            .frame(width: Theme.Metric.controlHitTarget, height: Theme.Metric.controlHitTarget)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -346,6 +393,7 @@ struct CheckBox: View {
 /// the input pill is greyed across the app", and it is one modifier on the
 /// row rather than a colour each half has to remember (`View.rowEnabled(_:)`).
 struct ToggleRow: View {
+    @Environment(\.editorSections) private var editor
     let label: String
     @Binding var isOn: Bool
     /// Which of the two v3 densities this row is in: Film's 10.5 (the
@@ -369,7 +417,7 @@ struct ToggleRow: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(label).font(labelFont).foregroundStyle(Theme.Ink.secondary)
+                Text(label).font(editor ? Theme.inspectorLabel : labelFont).foregroundStyle(Theme.Ink.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !sublabel.isEmpty {
                     Text(sublabel).font(Theme.Font.sublabel).foregroundStyle(Theme.Ink.tertiary)
@@ -381,7 +429,7 @@ struct ToggleRow: View {
             // to put the *square* on the row's trailing inset rather than
             // the padding around it.
             CheckBox(isOn: $isOn)
-                .padding(.trailing, -(Theme.Metric.controlHitTarget - Theme.Metric.checkbox) / 2)
+                .padding(.trailing, editor ? -4 : -(Theme.Metric.controlHitTarget - Theme.Metric.checkbox) / 2)
         }
         // A row with a sublabel is two lines and sizes itself; one without is
         // the drawing's fixed row, unchanged.

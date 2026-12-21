@@ -78,6 +78,23 @@ struct PrintProfileSection: View {
           zh: "彩色相纸。黑白胶片需使用黑白相纸印相。")
     }
 
+    // Descriptive Chinese labels, not translated profile identifiers.
+    static func paperSubtitle(_ id: String) -> String {
+        guard Localization.shared.resolved == .simplifiedChinese else { return "" }
+        switch id {
+        case "fujifilm_crystal_archive_typeii": return "富士 · 晶彩相纸"
+        case "ilford_multigrade_iv_rc": return "伊尔福 · 多级反差黑白相纸"
+        case "kodak_ektacolor_edge": return "柯达 · 日常彩色相纸"
+        case "kodak_endura_premier": return "柯达 · 专业全能相纸"
+        case "kodak_portra_endura": return "柯达 · 柔和人像相纸"
+        case "kodak_supra_endura": return "柯达 · 均衡专业相纸"
+        case "kodak_ultra_endura": return "柯达 · 高反差商业相纸"
+        case "kodak_2383": return "柯达 · 电影正片 2383"
+        case "kodak_2393": return "柯达 · 电影正片 2393"
+        default: return ""
+        }
+    }
+
     private var rows: [StockList.Row] {
         var out: [StockList.Row] = []
         for group in session.catalog.paperGroups where !group.papers.isEmpty {
@@ -89,7 +106,7 @@ struct PrintProfileSection: View {
                 // Silver film on silver paper, colour on colour: the rule is
                 // `Session.selectPrintStock`'s, greyed here so it says why.
                 let prints = session.catalog.canPrint(film: session.params.filmStock, on: $0.id)
-                return StockList.Row(id: $0.id, name: $0.name, isCine: $0.isCine,
+                return StockList.Row(id: $0.id, name: $0.name, subtitle: Self.paperSubtitle($0.id), isCine: $0.isCine,
                               help: filmIsPositive ? "" : helpFor($0.id),
                               enabled: !filmIsPositive && prints,
                               disabledReason: filmIsPositive ? Self.positiveOnlyReason

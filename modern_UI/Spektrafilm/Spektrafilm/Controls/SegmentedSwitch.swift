@@ -28,6 +28,7 @@ struct SegmentedSwitch<Option: Hashable & Identifiable>: View {
     var enabled: (Option) -> Bool = { _ in true }
     var reason: (Option) -> String = { _ in "" }
 
+    @Environment(\.editorSections) private var editor
     @Namespace private var thumb
 
     /// The thumb holds a line of the switch's type with room around it, so
@@ -41,8 +42,8 @@ struct SegmentedSwitch<Option: Hashable & Identifiable>: View {
                 let on = option == selection
                 HStack(spacing: 4) {
                     Text(title(option))
-                        .font(Theme.Font.body)
-                        .foregroundStyle(on ? Theme.onSelection : Theme.Ink.secondary)
+                        .font(editor ? Theme.inspectorLabel : Theme.Font.body)
+                        .foregroundStyle(on ? (editor ? Theme.text : Theme.onSelection) : Theme.Ink.secondary)
                         .fixedSize()
                     if marked(option) {
                         Circle().fill(Theme.accent)
@@ -53,7 +54,8 @@ struct SegmentedSwitch<Option: Hashable & Identifiable>: View {
                 .frame(maxWidth: .infinity, minHeight: thumbHeight)
                 .background {
                     if on {
-                        Capsule().fill(Theme.selection)
+                        RoundedRectangle(cornerRadius: editor ? 5 : thumbHeight / 2, style: .continuous)
+                            .fill(editor ? Color.white.opacity(0.17) : Theme.selection)
                             .matchedGeometryEffect(id: "thumb", in: thumb)
                     }
                 }
@@ -68,6 +70,6 @@ struct SegmentedSwitch<Option: Hashable & Identifiable>: View {
             }
         }
         .padding(Self.inset)
-        .background(Capsule().fill(Theme.plot))
+        .background(RoundedRectangle(cornerRadius: editor ? 7 : thumbHeight, style: .continuous).fill(Theme.plot))
     }
 }

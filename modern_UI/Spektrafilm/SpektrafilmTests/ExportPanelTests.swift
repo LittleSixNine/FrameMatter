@@ -178,7 +178,7 @@ final class ExportPanelTests: XCTestCase {
 
     func testExportMarkHasRoundedSquareCornersAndDistinctStates() throws {
         for selected in [true, false] {
-            let view = NSHostingView(rootView: ExportMark(checked: selected, thumbnail: true).background(Color.black))
+            let view = NSHostingView(rootView: SelectionMark(checked: selected, thumbnail: true).background(Color.black))
             view.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
             view.layoutSubtreeIfNeeded()
             let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))

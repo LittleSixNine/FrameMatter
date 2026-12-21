@@ -46,8 +46,10 @@ struct DateBackSection: View {
 
     var body: some View {
         PanelSection(L(.sectionDateBack), key: Self.key, initiallyExpanded: false,
-                     note: date.active ? nil : L(.edgeOff),
-                     foldedNote: summary,
+                     action: SectionAction(help: L("Reset date back", zh: "重置日期后背"),
+                                           enabled: date != resetDate) {
+                         session.params.dateBack = resetDate
+                     }, foldedNote: summary,
                      toggle: Binding(get: { date.active }, set: { setActive($0) }),
                      toggleHelp: L("Expose the date onto the negative, as a camera's date back did",
                                    zh: "像相机的日期后背一样，把日期曝光在底片上")) {
@@ -175,15 +177,12 @@ struct DateBackSection: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.leading, 10)
                             Spacer(minLength: 4)
-                            Triangle()
-                                .stroke(Theme.text, style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-                                .frame(width: 8, height: 5)
+                            InspectorChevron()
                                 .padding(.trailing, 9)
                         }
                         .padding(.vertical, 3)
                         .frame(maxWidth: .infinity, minHeight: Theme.Metric.controlHeight)
-                        .background(Theme.pill, in: Capsule())
-                        .contentShape(Capsule())
+                        .modifier(InspectorField())
                     }
                     .menuStyle(.button)
                     .buttonStyle(.plain)
@@ -255,6 +254,17 @@ struct DateBackSection: View {
     // MARK: words
 
     private var printed: String { date.printedText }
+
+    private var resetDate: DateBackSettings {
+        var value = DateBackSettings()
+        value.camera = date.camera
+        value.framing = date.framing
+        value.frameScale = date.frameScale
+        value.text = date.text
+        value.textB = date.textB
+        value.dataText = date.dataText
+        return value
+    }
 
     private var summary: String? {
         guard date.active else { return nil }
@@ -338,7 +348,6 @@ struct DateBackSection: View {
             p.dateBack.face = face
         }
         session.params = p
-        if on { UserDefaults.standard.set(true, forKey: Session.uiKey + "section.\(Self.key)") }
     }
 
     private func bind<V>(_ kp: WritableKeyPath<DateBackSettings, V>) -> Binding<V> {

@@ -526,6 +526,9 @@ extension DevelopPreset {
     private func applyItems(_ items: Set<PresetItem>, to target: Sidecar, rawAllowed: Bool) -> Sidecar {
         let s = settings
         var out = target
+        // Apply framing first so a simultaneous edge-off item cannot hide
+        // the held crop before the paper border restores it.
+        if items.contains(.paperBorder) { out.paperBorder = s.paperBorder }
         for item in items {
             switch item {
             case .perspective:
@@ -534,8 +537,7 @@ extension DevelopPreset {
                 if rawAllowed { out.decode.rawInterpretation = s.decode.rawInterpretation }
             case .lensCorrection:
                 if rawAllowed { out.decode.lensCorrection = s.decode.lensCorrection }
-            case .paperBorder:
-                out.paperBorder = s.paperBorder
+            case .paperBorder: break
             case .dateBack:
                 // Resolved EXIF and frame geometry belong to the destination.
                 var date = s.params.dateBack

@@ -12,9 +12,9 @@ struct LightLeakSection: View {
 
     var body: some View {
         PanelSection(L("Light Leaks", zh: "漏光"), key: Self.key, initiallyExpanded: false,
-                     action: SectionAction(help: L("Reset light leaks", zh: "重置漏光")) {
+                     action: SectionAction(help: L("Reset light leaks", zh: "重置漏光"), enabled: settings != LightLeakSettings()) {
                          var p = session.params; p.lightLeaks = LightLeakSettings(); session.params = p
-                     }, note: settings.active ? nil : L(.edgeOff), toggle: bind(\.active),
+                     }, toggle: bind(\.active),
                      toggleHelp: L("Perforation and wide light, independent of wear", zh: "齿孔和大范围漏光，独立于磨损")) {
             RailRows {
                 groupToggle(L("Perforation light", zh: "齿孔漏光"), \.perforationActive)

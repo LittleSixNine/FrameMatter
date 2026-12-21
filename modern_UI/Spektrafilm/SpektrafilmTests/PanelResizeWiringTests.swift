@@ -17,6 +17,132 @@ import XCTest
 @MainActor
 final class PanelResizeWiringTests: XCTestCase {
 
+    func testLongSliderTrackValueDragAndTitleReset() async throws {
+        let session = Session()
+        var begins = 0, commits = 0
+        let binding = Binding<Double>(get: { session.params.effects.grain },
+                                      set: { session.params.effects.grain = $0 })
+        binding.wrappedValue = 1
+        let slider = ScrubSlider(label: "Grain", value: binding, range: 0...2, zero: 1,
+                                 onDragBegin: { begins += 1 }, onCommit: { commits += 1 })
+            .environment(\.editorSections, true)
+            .frame(width: 280, height: 100, alignment: .top)
+        let host = NSHostingView(rootView: slider)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 280, height: 100),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        host.layoutSubtreeIfNeeded()
+        func send(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat, _ count: Int = 1) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: y),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: count, pressure: 1)))
+        }
+        try send(.leftMouseDown, 32, 68)
+        try send(.leftMouseUp, 32, 68)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(binding.wrappedValue, 0.2, accuracy: 0.02)
+        try send(.leftMouseDown, 240, 89)
+        try send(.leftMouseDragged, 266, 89)
+        try send(.leftMouseUp, 266, 89)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(binding.wrappedValue, 0.3, accuracy: 0.02)
+        XCTAssertEqual(begins, 2)
+        XCTAssertEqual(commits, 2)
+        for count in 1...2 {
+            try send(.leftMouseDown, 14, 89, count)
+            try send(.leftMouseUp, 14, 89, count)
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(binding.wrappedValue, 1)
+        XCTAssertEqual(commits, 3)
+    }
+
+    func testEditorHeaderButtonsDoNotDiscloseTheSection() async throws {
+        let suite = "header-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let key = Session.uiKey + "section." + GrainSection.key
+        prefs.set(false, forKey: key)
+        let session = Session()
+        session.params.effects.grain = 1.5
+        func panel<V: View>(_ content: V) -> AnyView {
+            AnyView(content.environment(\.editorSections, true)
+                .defaultAppStorage(prefs)
+                .frame(width: 280, height: 240, alignment: .top))
+        }
+        let host = NSHostingView(rootView: panel(GrainSection(session: session)))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 280, height: 240),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        func click(_ x: CGFloat) async throws {
+            host.layoutSubtreeIfNeeded()
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: 222),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        try await click(204) // toggle
+        XCTAssertFalse(session.params.grainActive)
+        XCTAssertFalse(prefs.bool(forKey: key))
+        try await click(232) // reset
+        XCTAssertTrue(session.params.grainActive)
+        XCTAssertEqual(session.params.effects.grain, 1)
+        XCTAssertFalse(prefs.bool(forKey: key))
+        try await click(148) // empty title area
+        XCTAssertTrue(prefs.bool(forKey: key))
+        try await click(204) // toggle stays put after reset disappears
+        XCTAssertFalse(session.params.grainActive)
+        XCTAssertTrue(prefs.bool(forKey: key))
+
+        let edgeKey = Session.uiKey + "section." + FilmEdgeSection.key
+        prefs.set(false, forKey: edgeKey)
+        session.params.filmEdge.frameNumber = 17
+        session.params.filmEdge.frameSeed = 736
+        host.rootView = panel(FilmEdgeSection(session: session))
+        try await click(232)
+        XCTAssertTrue(session.params.filmEdge.active)
+        XCTAssertFalse(prefs.bool(forKey: edgeKey))
+        try await click(260)
+        XCTAssertFalse(session.params.filmEdge.active)
+        XCTAssertEqual(session.params.filmEdge.frameNumber, 17)
+        XCTAssertEqual(session.params.filmEdge.frameSeed, 736)
+        XCTAssertFalse(prefs.bool(forKey: edgeKey))
+
+        let dateKey = Session.uiKey + "section." + DateBackSection.key
+        prefs.set(false, forKey: dateKey)
+        host.rootView = panel(DateBackSection(session: session))
+        try await click(232)
+        XCTAssertTrue(session.params.dateBack.active)
+        XCTAssertFalse(prefs.bool(forKey: dateKey))
+    }
+
+    func testEditorSummaryAddsOneLineAndLeavesRoomAtMinimumWidth() {
+        let width = Theme.Metric.rightPanelRange.narrowest
+        let scale = InterfaceScaleStore.shared.scale
+        defer { InterfaceScaleStore.shared.scale = scale }
+        for current in InterfaceScale.allCases {
+            InterfaceScaleStore.shared.scale = current
+            func measure(_ note: String?) -> CGSize {
+                let section = PanelSection("Film", key: "test.editorHeader", initiallyExpanded: false,
+                    action: SectionAction(help: "Reset") {}, menu: { AnyView(Text("More")) },
+                    note: note) { EmptyView() }.environment(\.editorSections, true)
+                return NSHostingController(rootView: section).sizeThatFits(in: CGSize(width: width, height: 200))
+            }
+            let single = measure(nil)
+            let summary = measure("Kodak Professional Portra Endura")
+            XCTAssertLessThanOrEqual(summary.width, width + 0.5)
+            XCTAssertGreaterThanOrEqual(single.height, 32)
+            XCTAssertGreaterThan(summary.height, single.height + 12)
+        }
+    }
+
     /// The standard is the drawing's own width, and the bounds contain it.
     ///
     /// `PanelWidthRange` clamps a standard that falls outside its own bounds,

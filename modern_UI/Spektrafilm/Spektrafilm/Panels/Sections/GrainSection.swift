@@ -14,16 +14,21 @@ struct GrainSection: View {
                 set: { var p = session.params; p.grainActive = $0; session.params = p })
     }
 
+    private var canReset: Bool {
+        var neutral = session.params.effects
+        neutral.resetGrain()
+        return !session.params.grainActive || neutral != session.params.effects
+    }
+
     var body: some View {
         PanelSection(L(.filmGrain), key: Self.key, initiallyExpanded: false,
-                     action: SectionAction(help: L("Reset grain parameters", zh: "重置颗粒参数")) {
+                     action: SectionAction(help: L("Reset grain parameters", zh: "重置颗粒参数"), enabled: canReset) {
                          var p = session.params
                          p.grainActive = true
                          p.effects.resetGrain()
                          session.params = p
                      },
                      menu: { AnyView(modelMenu) },
-                     note: session.params.grainActive ? nil : L(.edgeOff),
                      toggle: active,
                      toggleHelp: L("Add grain to the negative", zh: "为负片添加颗粒")) {
             RailRows {

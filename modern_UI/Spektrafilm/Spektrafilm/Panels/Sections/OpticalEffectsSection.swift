@@ -13,17 +13,23 @@ struct DiffusionSection: View {
     }
     var body: some View {
         PanelSection(L("Diffusion Filter", zh: "柔光镜"), key: "diffusion", initiallyExpanded: false,
+                     action: SectionAction(help: L("Reset diffusion", zh: "重置柔光镜"),
+                                           enabled: session.params.diffusion != DiffusionSettings()) {
+                         session.params.diffusion = DiffusionSettings()
+                     },
                      toggle: bind(\.active), toggleHelp: L("Enable diffusion filter", zh: "开启柔光镜")) {
             RailRows {
-                HStack {
-                    RowLabel(L("Filter", zh: "镜片"))
-                    Picker(L("Filter", zh: "镜片"), selection: bind(\.family)) {
-                        Text(L("Black Pro-Mist", zh: "黑柔")).tag("black_pro_mist")
-                        Text(L("White Pro-Mist", zh: "白柔")).tag("pro_mist")
-                        Text("Glimmerglass").tag("glimmerglass")
-                        Text("CineBloom").tag("cinebloom")
-                    }.labelsHidden().pickerStyle(.menu)
-                }
+                PillMenu(label: L("Filter", zh: "镜片"),
+                         options: ["black_pro_mist", "pro_mist", "glimmerglass", "cinebloom"],
+                         title: { family in
+                             switch family {
+                             case "black_pro_mist": return L("Black Pro-Mist", zh: "黑柔")
+                             case "pro_mist": return L("White Pro-Mist", zh: "白柔")
+                             case "glimmerglass": return "Glimmerglass"
+                             case "cinebloom": return "CineBloom"
+                             default: return family
+                             }
+                         }, selection: bind(\.family))
                 ScrubSlider(label: L("Strength", zh: "强度"), value: bind(\.strength), range: 0...1, zero: 0.5, snap: 0.01)
                 ScrubSlider(label: L("Spread", zh: "扩散"), value: bind(\.scale), range: 0.25...4, zero: 1, snap: 0.05)
             }.disabled(!session.params.diffusion.active)
@@ -42,6 +48,12 @@ struct DoubleExposureSection: View {
     }
     var body: some View {
         PanelSection(L("Double Exposure", zh: "双重曝光"), key: "doubleExposure", initiallyExpanded: false,
+                     action: SectionAction(help: L("Reset double exposure and clear the second photo selection", zh: "重置双重曝光并取消第二张照片的选择"),
+                                           enabled: session.params.doubleExposure != DoubleExposureSettings()) {
+                         session.params.doubleExposure = DoubleExposureSettings()
+                     },
+                     foldedNote: session.params.doubleExposure.path.isEmpty ? nil
+                         : URL(fileURLWithPath: session.params.doubleExposure.path).lastPathComponent,
                      toggle: bind(\.active), toggleHelp: L("Enable double exposure", zh: "开启双重曝光")) {
             RailRows {
                 Button {

@@ -31,11 +31,13 @@ struct FilmEdgeSection: View {
 
     var body: some View {
         PanelSection(L(.sectionFilmEdge), key: Self.key, initiallyExpanded: false,
-                     note: edge.active ? nil : L(.edgeOff),
-                     foldedNote: summary,
-                     toggle: Binding(get: { edge.active }, set: { setActive($0) }),
-                     toggleHelp: L("Print the film around the picture: rebate, holes and edge print",
-                                   zh: "在画面四周印出胶片：片基、齿孔与边码")) {
+                     action: SectionAction(help: L("Reset film edge, keeping frame number and seeds", zh: "重置片边，保留帧号与机身、胶片随机种子"),
+                                           enabled: edge != resetEdge) {
+                         session.params.filmEdge = resetEdge
+                     }, foldedNote: summary,
+                     toggle: bind(\.active),
+                     toggleHelp: L("Enable the film edge and turn off any paper border",
+                                   zh: "开启片边会自动关闭相纸边框，并印出片基、齿孔与边码")) {
             RailRows {
                 // A pair is always 135 half, exposed twice; its pictures are
                 // cropped under their holes, not here. A half frame offers the
@@ -52,7 +54,7 @@ struct FilmEdgeSection: View {
                 framingRow
                 // The held crop's straighten, scrubbed the way Crop's is: the
                 // refit happens once, on release.
-                ScrubSlider(label: L(.cropStraighten), sublabel: L(.cropStraightenUnit),
+                ScrubSlider(label: L(.cropStraighten),
                             value: Binding(get: { session.geometry.angle },
                                            set: { session.scrubStraighten(to: $0) }),
                             range: -Geometry.maxAngle...Geometry.maxAngle, snap: 1,
@@ -134,8 +136,7 @@ struct FilmEdgeSection: View {
                     .lineLimit(1).fixedSize()
                     .padding(.horizontal, 12)
                     .frame(height: Theme.Metric.controlHeight)
-                    .background(Theme.pill, in: Capsule())
-                    .contentShape(Capsule())
+                    .modifier(InspectorField())
             }
             .buttonStyle(.plain)
             .rowEnabled(session.canEnterPair)
@@ -150,37 +151,39 @@ struct FilmEdgeSection: View {
     /// and the gate's size at the row's end, as Crop's Aspect is drawn.
     private var formatRow: some View {
         HStack(spacing: 0) {
-            Text(L(.edgeFormat)).font(Theme.Font.label).foregroundStyle(Theme.Ink.secondary)
-                .fixedSize()
-                .padding(.trailing, 6)
-                .frame(minWidth: Theme.Metric.sliderLabelWidth, alignment: .leading)
+            RowLabel(L(.edgeFormat))
             Button { formatMenu.toggle() } label: {
                 HStack(spacing: 0) {
-                    Text(edge.format.pillTitle).font(Theme.Font.label).foregroundStyle(Theme.text)
+                    Text(edge.format.pillTitle).font(Theme.inspectorLabel).foregroundStyle(Theme.text)
                         .lineLimit(1).fixedSize()
                         .padding(.leading, 10)
                     Spacer(minLength: 4)
-                    Triangle()
-                        .stroke(Theme.text, style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-                        .frame(width: 8, height: 5)
+                    InspectorChevron()
                         .padding(.trailing, 9)
                 }
                 .frame(width: Theme.Metric.edgeFormatPillWidth, height: Theme.Metric.controlHeight)
-                .background(Theme.pill, in: Capsule())
-                .contentShape(Capsule())
+                .modifier(InspectorField())
             }
             .buttonStyle(.plain)
             .help(edge.format.title)
             .popover(isPresented: $formatMenu, arrowEdge: .trailing) {
-                ScrollView {
-                    FilmEdgeFormatMenu(selection: edge.format, view: edge.view,
-                                   stockName: shortStockName,
-                                   isMade: { session.filmStockIsMade(in: $0) }) { format in
-                    formatMenu = false
-                    set(\.format, format)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        FilmEdgeFormatMenu(selection: edge.format, view: edge.view,
+                                           stockName: shortStockName,
+                                           isMade: { session.filmStockIsMade(in: $0) }) { format in
+                            formatMenu = false
+                            set(\.format, format)
+                        }
                     }
+                    // Reserve the full width of an always-visible macOS scroller,
+                    // then inset its ends from the popover corners and arrow.
+                    .frame(width: Theme.Metric.edgeFormatMenuWidth + 18, height: 440)
+                    .onAppear { proxy.scrollTo(edge.format, anchor: .center) }
                 }
-                .frame(width: Theme.Metric.edgeFormatMenuWidth, height: 460)
+                .padding(.vertical, 12)
+                .padding(.horizontal, 10)
+                .background(Theme.card)
             }
             Spacer(minLength: 6)
             Text(edge.format.gateLabel)
@@ -204,15 +207,14 @@ struct FilmEdgeSection: View {
                     Image(systemName: "crop").font(.system(size: 10, weight: .regular))
                     Text(session.tool == .crop ? L("Framing", zh: "取景中")
                                                : L("In the gate", zh: "在片门中"))
-                        .font(Theme.Font.label).lineLimit(1).fixedSize()
+                        .font(Theme.inspectorLabel).lineLimit(1).fixedSize()
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(session.tool == .crop ? Theme.accent : Theme.Ink.secondary)
                 .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: Theme.Metric.controlHeight)
-                .background(Theme.pill, in: Capsule())
-                .contentShape(Capsule())
+                .modifier(InspectorField())
             }
             .buttonStyle(.plain)
             .help(L("Move the picture under the gate with the crop tool. Return develops; Esc puts it back.",
@@ -258,6 +260,21 @@ struct FilmEdgeSection: View {
 
     /// What the header folds to: `135 · Strip`. The drawing's `90°` is the
     /// turn, which is not a control yet.
+    // Preserve the per-roll identity and values supplied by the renderer.
+    private var resetEdge: FilmEdgeSettings {
+        var value = FilmEdgeSettings()
+        value.cameraSeed = edge.cameraSeed
+        value.frameSeed = edge.frameSeed
+        value.frameNumber = edge.frameNumber
+        value.seeded = edge.seeded
+        value.edgeText = edge.edgeText
+        value.fNumber = edge.fNumber
+        value.framing = edge.framing
+        value.pair = edge.pair
+        if session.pair != nil { value.format = .f135Half }
+        return value
+    }
+
     private var summary: String? {
         guard edge.active else { return nil }
         return "\(edge.format.pillTitle) · \(L(edge.view.key))"
@@ -301,11 +318,6 @@ struct FilmEdgeSection: View {
 
     /// Switching on opens the section, since everything it asks for is under
     /// the header; switching off leaves it as it was.
-    private func setActive(_ on: Bool) {
-        set(\.active, on)
-        if on { UserDefaults.standard.set(true, forKey: Session.uiKey + "section.\(Self.key)") }
-    }
-
     private func bind<V>(_ kp: WritableKeyPath<FilmEdgeSettings, V>) -> Binding<V> {
         Binding(get: { session.params.filmEdge[keyPath: kp] }, set: { set(kp, $0) })
     }
@@ -360,7 +372,7 @@ struct FilmEdgeFormatMenu: View {
                     .padding(.top, group == FilmEdgeFormat.Group.allCases.first ? 10 : 8)
                     .padding(.bottom, 4)
                 ForEach(FilmEdgeFormat.allCases.filter { $0.group == group }) { format in
-                    row(format)
+                    row(format).id(format)
                 }
             }
             Hairline().padding(.horizontal, 8).padding(.top, 6)
@@ -385,30 +397,27 @@ struct FilmEdgeFormatMenu: View {
             FormatGlyph(format: format)
                 .frame(width: 40, height: 24)
             VStack(alignment: .leading, spacing: 1) {
-                Text(format.title).font(Theme.Font.label).foregroundStyle(Theme.text)
+                Text(format.title).font(Theme.inspectorLabel).foregroundStyle(Theme.text)
                 Text(format.menuSize).font(Theme.Font.meta).foregroundStyle(Theme.Ink.tertiary)
             }
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-        }
-        // The cost and the check are pinned to the row's end, so they make
-        // one column down the menu whatever the name before them.
-        .overlay(alignment: .trailing) {
             HStack(spacing: 6) {
                 Text(format.filmCost(view).map { String(format: "×%.2f", $0) } ?? "")
                     .font(Theme.Font.value).foregroundStyle(Theme.Ink.tertiary)
                     .lineLimit(1).fixedSize()
                 Image(systemName: "checkmark")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(Theme.text)
+                    .foregroundStyle(Theme.accent)
                     .opacity(on ? 1 : 0)
                     .frame(width: 10)
             }
         }
         .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, minHeight: 32)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, minHeight: 38)
         .background {
-            if on { RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.text.opacity(0.1)) }
+            if on { RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.accent.opacity(0.12)) }
         }
         .padding(.horizontal, 6)
         .contentShape(Rectangle())
@@ -477,7 +486,7 @@ struct RowLabel: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text).font(Theme.Font.label).foregroundStyle(Theme.Ink.secondary)
+        Text(text).font(Theme.inspectorLabel).foregroundStyle(Theme.Ink.secondary)
             .fixedSize()
             .padding(.trailing, 6)
             .padding(.leading, metrics.labelIndent)
@@ -492,11 +501,14 @@ struct RailSubhead: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text)
-            .font(Theme.Font.meta).foregroundStyle(Theme.Ink.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, Theme.Metric.subheadTop)
+        HStack(spacing: 9) {
+            Text(text)
+                .font(.system(size: 9.5 * InterfaceScaleStore.shared.scale.factor, weight: .semibold))
+                .foregroundStyle(Theme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+            Hairline()
+        }
+        .padding(.top, 4)
     }
 }
 
@@ -509,13 +521,24 @@ struct PillSwitchRow<Option: Hashable & Identifiable>: View {
     var enabled: (Option) -> Bool = { _ in true }
     var reason: (Option) -> String = { _ in "" }
 
+    private var segments: some View {
+        SegmentedSwitch(options: options, selection: $selection, title: title,
+                        enabled: enabled, reason: reason)
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            RowLabel(label)
-            SegmentedSwitch(options: options, selection: $selection, title: title,
-                            enabled: enabled, reason: reason)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                RowLabel(label).fixedSize()
+                segments
+            }
+            .frame(minHeight: Theme.Metric.rowHeight)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(label).font(Theme.inspectorLabel).foregroundStyle(Theme.Ink.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                segments
+            }
         }
-        .frame(minHeight: Theme.Metric.rowHeight)
     }
 }
 
@@ -532,15 +555,14 @@ struct DiceButton: View {
             HStack(spacing: 5) {
                 Image(systemName: "die.face.5")
                     .font(.system(size: 10, weight: .regular))
-                Text(title).font(Theme.Font.label).lineLimit(1).fixedSize()
+                Text(title).font(Theme.inspectorLabel).lineLimit(1).fixedSize()
                 if fill { Spacer(minLength: 0) }
             }
             .foregroundStyle(Theme.Ink.secondary)
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, alignment: fill ? .leading : .center)
             .frame(height: Theme.Metric.controlHeight)
-            .background(Theme.pill, in: Capsule())
-            .contentShape(Capsule())
+            .modifier(InspectorField())
         }
         .buttonStyle(.plain)
         .help(help)

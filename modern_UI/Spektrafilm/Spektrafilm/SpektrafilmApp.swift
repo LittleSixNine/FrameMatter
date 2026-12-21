@@ -146,7 +146,9 @@ struct EditorCommands: Commands {
         // Hand-declared because the page is a `Window` and not a `Settings`
         // scene — see the comment on that scene. Same slot, same shortcut.
         CommandGroup(replacing: .appSettings) {
-            Button(L("Settings…", zh: "设置…")) { openWindow(id: "settings") }
+            Button(AppUpdates.shared.badge ? L("Settings… • Update available", zh: "设置… • 有新版本") : L("Settings…", zh: "设置…")) {
+                openWindow(id: "settings")
+            }
                 .keyboardShortcut(",", modifiers: .command)
         }
         CommandGroup(replacing: .newItem) {
@@ -408,6 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Diagnostics.shared.start()
             let session = Session()
             session.projects = ProjectLibrary()
+            Task { await AppUpdates.shared.checkOnLaunch() }
             AppStartup.shared.session = session
             openCommandLineArguments()
             if !pendingFiles.isEmpty {

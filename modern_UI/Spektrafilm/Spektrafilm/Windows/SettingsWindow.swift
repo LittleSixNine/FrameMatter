@@ -15,7 +15,7 @@ struct SettingsWindow: View {
 
     @State private var bundleResult: String?
     @State private var savingBundle = false
-    @State private var updateStatus: UpdateCheck.Status = .idle
+    @Bindable private var updates = AppUpdates.shared
     @AppStorage(Session.decoupleEffectsKey) private var decoupleEffects = false
     @AppStorage(Session.cropRecalcKey) private var cropRecalc = false
     @AppStorage("ui2.skipQueueRemovalConfirmation") private var skipRemoval = false
@@ -148,9 +148,14 @@ struct SettingsWindow: View {
 
     private func navButton(_ item: SettingsPage, _ result: PreferenceSection?) -> some View {
         let selected = item == page && result == nil
-        return Button { select(item, result) } label: {
+        return Button { select(item, result ?? (item == .general && updates.badge ? .updates : nil)) } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol).frame(width: 20)
+                    .overlay(alignment: .topTrailing) {
+                        if item == .general && (result == nil || result == .updates) && updates.badge {
+                            UpdateDot().offset(x: 2, y: -3)
+                        }
+                    }
                     .foregroundStyle(selected ? Theme.accent : Theme.secondaryText)
                 VStack(alignment: .leading, spacing: 7) {
                     Text(result?.title ?? item.title).fontWeight(selected ? .semibold : .regular)
@@ -240,6 +245,8 @@ struct SettingsWindow: View {
             case .general:
                 session.projects?.resume = false
                 skipRemoval = false
+                updates.skip(0)
+                updates.automatic = true
                 Localization.shared.language = .system
             case .appearance:
                 prefs.value.display = .init()
@@ -614,30 +621,66 @@ struct SettingsWindow: View {
 
     private var updateSection: some View {
         SettingsGroup(L("Updates", zh: "软件更新")) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(L("Automatically check for updates", zh: "自动检查更新"), isOn: $updates.automatic)
+                    .toggleStyle(.switch).controlSize(.small)
+                caption(L("Checks GitHub once each time FrameMatter starts. Downloads only when you click.",
+                          zh: "每次启动时检查一次 GitHub。只有点击下载才会获取安装包。"))
                 HStack(spacing: 10) {
-                    Button(updateStatus == .checking ? L("Checking…", zh: "正在检查…") : L("Check for updates", zh: "检查更新")) {
-                        checkForUpdates()
+                    Button(L("Check now", zh: "检查更新")) {
+                        Task { await updates.checkManually() }
                     }
-                    .buttonStyle(.bordered).font(.system(size: 13))
-                    .foregroundStyle(updateStatus == .checking ? Theme.secondaryText : Theme.accent)
-                    .disabled(updateStatus == .checking)
-                    Text(updateSummary)
-                        .font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+                    .buttonStyle(.bordered).font(.system(size: 13)).disabled(updates.checking)
+                    Text(updateSummary).font(.system(size: 13)).foregroundStyle(Theme.secondaryText)
                 }
-                if case .updateAvailable(_, let release) = updateStatus {
-                    Button(L("Open release page", zh: "打开发布页面")) { NSWorkspace.shared.open(release) }
-                        .buttonStyle(.bordered).font(.system(size: 13))
-                        .foregroundStyle(Theme.accent)
+                if let date = updates.lastSuccess {
+                    caption(L("Last successful check", zh: "上次成功检查") + "  " + date.formatted(date: .abbreviated, time: .shortened))
                 }
-                if case .failed(let reason) = updateStatus {
-                    warning(L("Could not check: \(reason)", zh: "无法检查：\(reason)"))
+                if case .failed(let reason) = updates.status {
+                    warning(L("Could not check: \(reason)", zh: "无法检查更新，请稍后重试。\(reason)"))
                 }
-                caption(L("Only checks GitHub when requested.", zh: "仅在点击时访问 GitHub 检查更新。"))
+                if let offer = updates.available { updateOffer(offer) }
             }
         }
+    }
+
+    private func updateOffer(_ offer: UpdateCheck.Release) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            Text(L("What's new in ", zh: "更新说明 · ") + offer.version).fontWeight(.semibold)
+            if !offer.notes.isEmpty {
+                Text(verbatim: offer.notes).font(.system(size: 13))
+                    .lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            HStack {
+                if offer.hasInstaller {
+                    Button { NSWorkspace.shared.open(offer.installer) } label: {
+                        Label(L("Download now", zh: "立即下载"), systemImage: "arrow.down.circle")
+                            .fontWeight(.semibold).foregroundStyle(Color.black.opacity(0.85))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(L("Open release page", zh: "打开发布页面")) { NSWorkspace.shared.open(offer.page) }
+                    .buttonStyle(.bordered)
+            }
+            if updates.automatic {
+                if updates.skipped == offer.build || updates.snoozed == offer.build {
+                    HStack {
+                        Text(updates.skipped == offer.build ? L("Version skipped", zh: "已跳过此版本")
+                            : L("Reminder paused for 24 hours", zh: "已推迟提醒 24 小时"))
+                        Button(L("Restore reminder", zh: "恢复提醒")) { updates.skip(0) }
+                    }
+                } else {
+                    HStack {
+                        Button(L("Remind me tomorrow", zh: "稍后提醒")) { updates.remindLater() }
+                        Button(L("Skip this version", zh: "跳过此版本")) { updates.skip(offer.build) }
+                    }
+                }
+            }
+        }
+        .font(.system(size: 13))
     }
 
     // MARK: - pieces
@@ -769,12 +812,13 @@ struct SettingsWindow: View {
     }
 
     private var updateSummary: String {
-        switch updateStatus {
+        switch updates.checking ? .checking : updates.status {
         case .idle:
             return L("not checked", zh: "尚未检查")
         case .checking:
             return L("checking GitHub…", zh: "正在检查 GitHub…")
-        case .updateAvailable(let version, _):
+        case .updateAvailable(let offer):
+            let version = offer.version
             return L("\(version) is available", zh: "\(version) 可供更新")
         case .upToDate:
             return L("this is the newest release", zh: "已是最新版本")
@@ -783,11 +827,12 @@ struct SettingsWindow: View {
         }
     }
 
-    private func checkForUpdates() {
-        updateStatus = .checking
-        Task {
-            updateStatus = await UpdateCheck.check()
-        }
+}
+
+struct UpdateDot: View {
+    var body: some View {
+        Circle().fill(Theme.accent).frame(width: 7, height: 7)
+            .accessibilityLabel(L("Update available", zh: "有新版本"))
     }
 }
 
@@ -858,7 +903,7 @@ enum PreferenceSection: CaseIterable {
         case .shortcuts: (.shortcuts,"Shortcuts","快捷键","按键 键盘 keyboard")
         case .startup: (.general,"Startup & confirmation","启动与确认","继续上次项目 首页 移除照片 删除 队列 询问 不再显示 reopen last project remove queue")
         case .language: (.general,"Language","语言","系统 中文 英文 Chinese English")
-        case .updates: (.general,"Updates","软件更新","检查更新 版本 GitHub check version")
+        case .updates: (.general,"Updates","软件更新","自动检查更新 版本 下载 GitHub check version automatic")
         case .appearance: (.appearance,"Interface & layout","界面与布局","缩放 字体 字号 大小 重置 恢复布局 面板 scale font reset layout")
         case .effects: (.rendering,"Film effects","胶片效果","裁剪 颗粒 光晕 耀光 画幅 显示高级胶片效果控制 高级 grain halation crop glare DIR")
         case .blue: (.rendering,"Digital intermediate","数字中间片","蓝紫色偏移修正 蓝紫色偏移修正 DI blue compensation")

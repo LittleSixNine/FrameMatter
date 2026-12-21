@@ -59,20 +59,12 @@ struct ManualInputSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(L("Adjust input manually", zh: "手动调整输入"))
-                    .font(Theme.Font.railTitle)
-                Spacer()
-                Button { session.manualInput = ManualInput() } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                }
-                .buttonStyle(.plain)
-                .help(L("Reset manual adjustments", zh: "重置手动调整"))
-                .accessibilityLabel(L(.helpReset))
-                .disabled(session.manualInput.isNeutral)
-            }
-            .padding(.horizontal, Theme.Metric.rowInset)
+        let unavailable = session.selection == nil || session.batchExporting || session.noFilm
+        PanelSection(L("Adjust input manually", zh: "手动调整输入"), key: "manualInput",
+                     action: SectionAction(help: L("Reset manual adjustments", zh: "重置手动调整"),
+                                           enabled: !unavailable && !session.manualInput.isNeutral) {
+                         session.manualInput = ManualInput()
+                     }) {
             RailRows {
                 ScrubSlider(label: L("Exposure (EV)", zh: "曝光 (EV)"), value: $session.manualInput.exposure,
                             range: -5...5, fine: true, snap: 0.1, format: { String(format: "%+.2f", $0) })
@@ -92,9 +84,7 @@ struct ManualInputSection: View {
                 if session.pair != nil {
                     Text(L("Applies to both frames.", zh: "同时调整两格照片。")).font(Theme.Font.caption)
                 }
-            }
-            if session.shotIsRAW {
-                RailRows {
+                if session.shotIsRAW {
                     ToggleRow(label: L(.cameraLensCorrection),
                               isOn: Binding(get: { session.decode.lensCorrection },
                                             set: { session.setLensCorrection($0) }),
@@ -102,9 +92,8 @@ struct ManualInputSection: View {
                               reason: session.lensCorrectionReason)
                 }
             }
+            .disabled(unavailable)
         }
-        .padding(.vertical, 12)
-        .disabled(session.selection == nil || session.batchExporting || session.noFilm)
     }
 }
 
@@ -114,7 +103,7 @@ struct CameraSection: View {
     var body: some View {
         PanelSection(session.simulatesCapture ? L("Input & Latitude", zh: "输入与宽容度") : L("Input", zh: "输入"),
                      key: "inputLatitude",
-                     action: session.simulatesCapture ? SectionAction(help: L(.helpResetFilmExposure)) { session.filmExposure = 0 } : nil,
+                     action: session.simulatesCapture ? SectionAction(help: L(.helpResetFilmExposure), enabled: session.filmExposure != 0) { session.filmExposure = 0 } : nil,
                      menu: { AnyView(menu) }, note: pairNote) {
             RailRows {
                 if session.simulatesCapture {

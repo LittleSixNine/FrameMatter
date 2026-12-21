@@ -71,7 +71,14 @@ struct ProjectHome: View {
                 Divider()
                 HStack(spacing: 18) {
                     Button { openWindow(id: "settings") } label: {
-                        Label(L("Settings", zh: "设置"), systemImage: "gearshape")
+                        Label {
+                            Text(L("Settings", zh: "设置"))
+                        } icon: {
+                            Image(systemName: "gearshape")
+                                .overlay(alignment: .topTrailing) {
+                                    if AppUpdates.shared.badge { UpdateDot().offset(x: 3, y: -3) }
+                                }
+                        }
                     }.buttonStyle(.plain)
                     if !library.recent.isEmpty {
                         Text(L("Drop photos or a folder to create a project", zh: "拖入照片或文件夹即可新建项目"))

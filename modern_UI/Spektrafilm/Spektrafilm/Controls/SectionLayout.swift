@@ -81,13 +81,14 @@ extension Notification.Name {
 struct SectionDivider: View {
     /// The section above, whose height a drag sets.
     let above: String
+    @Environment(\.editorSections) private var editor
     @State private var hovering = false
     @State private var start: CGFloat?
 
     static let hitHeight: CGFloat = 7
 
     var body: some View {
-        Hairline()
+        Hairline().padding(.horizontal, editor ? 14 : 0)
             .overlay {
                 Rectangle()
                     .fill(Theme.accent)
@@ -154,11 +155,12 @@ private struct SectionSizing: ViewModifier {
     let key: String
     let header: CGFloat
     let measuredTotal: (CGFloat) -> Void
+    @Environment(\.editorSections) private var editor
     @State private var store = SectionLayoutStore.shared
 
     func body(content: Content) -> some View {
         if let total = store.height(key) {
-            let h = max(total - header, 0)
+            let h = max(total - header, editor ? SectionLayoutStore.minContent : 0)
             // First the content at its own size, top-aligned in the height it
             // was given; if that does not fit, the same content in a scroll
             // view. A list that can grow never needs the second.
@@ -172,8 +174,7 @@ private struct SectionSizing: ViewModifier {
         } else {
             content
                 .background(GeometryReader { g in
-                    Color.clear.onAppear { measuredTotal(g.size.height + header) }
-                        .onChange(of: g.size.height) { _, v in measuredTotal(v + header) }
+                    Color.clear.onChange(of: g.size.height + header, initial: true) { _, v in measuredTotal(v) }
                 })
         }
     }

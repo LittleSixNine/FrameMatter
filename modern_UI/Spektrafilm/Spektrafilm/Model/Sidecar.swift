@@ -213,7 +213,11 @@ struct Sidecar: Codable, Equatable, Sendable {
         params.simulateCapture != next.simulateCapture &&
             (pair || renderDecode != decode.forCapture(next.simulateCapture))
     }
-    var params = FilmParams.default
+    var params = FilmParams.default {
+        didSet {
+            if params.filmEdge.active && paperBorder != nil { paperBorder = nil }
+        }
+    }
     var adjustments = Adjustments.default
     /// Crop, straighten, quarter turns and flips (`Model/Geometry.swift`).
     var geometry = Geometry.default
@@ -241,7 +245,17 @@ struct Sidecar: Codable, Equatable, Sendable {
     /// post-develop edits on it, on the canvas, the thumbnail and the export.
     /// The film settings are kept, so switching it off gives them back.
     var noFilm = false
-    var paperBorder: PaperBorder?
+    var paperBorder: PaperBorder? {
+        didSet {
+            // Offline presets and sync also need to release the gate's crop.
+            guard paperBorder != nil, params.filmEdge.active else { return }
+            if params.filmEdge.effective && !params.filmEdge.pair {
+                geometry = heldCrop ?? Session.unheld(geometry)
+                heldCrop = nil
+            }
+            params.filmEdge.active = false
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, decoder, decode, params, adjustments, geometry, masks, solvedEV, placementNeedsFit, state
@@ -279,7 +293,9 @@ struct Sidecar: Codable, Equatable, Sendable {
         masks = try c.decodeIfPresent([EditMask].self, forKey: .masks) ?? []
         source = try c.decodeIfPresent(Source.self, forKey: .source)
         heldCrop = try c.decodeIfPresent(Geometry.self, forKey: .heldCrop)
-        paperBorder = try c.decodeIfPresent(PaperBorder.self, forKey: .paperBorder)
+        // Older edits could contain both. Preserve the negative and its crop.
+        let savedBorder = try c.decodeIfPresent(PaperBorder.self, forKey: .paperBorder)
+        paperBorder = params.filmEdge.active ? nil : savedBorder
         noFilm = try c.decodeIfPresent(Bool.self, forKey: .noFilm) ?? false
         if let g = try c.decodeIfPresent(Geometry.self, forKey: .geometry) {
             geometry = g

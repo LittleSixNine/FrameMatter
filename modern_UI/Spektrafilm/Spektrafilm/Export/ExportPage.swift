@@ -206,7 +206,7 @@ struct ExportPage: View {
         return Button {
             if off { excluded.remove(frame.id) } else { excluded.insert(frame.id) }
         } label: {
-            ExportMark(checked: !off, thumbnail: true)
+            SelectionMark(checked: !off, thumbnail: true)
                 .frame(width: 38, height: 38).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel((off ? L("Include ", zh: "加入导出 ") : L("Exclude ", zh: "取消导出 ")) + frame.name)
     }
@@ -1987,36 +1987,11 @@ private struct ExportButtonStyle: ButtonStyle {
     }
 }
 
-struct ExportMark: View {
-    let checked: Bool
-    var thumbnail = false
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: thumbnail ? 4.7 : 4, style: .continuous)
-        let fill = checked ? Theme.exportAccent : Color(hex: 0x282829).opacity(0.9)
-        let edge = checked ? Theme.exportAccent : Color.white.opacity(thumbnail ? 0.82 : 0.34)
-        shape.fill(fill)
-            .overlay(shape.strokeBorder(edge, lineWidth: thumbnail ? 1.3 : 1))
-            .overlay {
-                if checked {
-                    Path { path in
-                        path.move(to: CGPoint(x: 0.75, y: 3.5))
-                        path.addLine(to: CGPoint(x: 3.8, y: 6.55))
-                        path.addLine(to: CGPoint(x: 9.25, y: 0.35))
-                    }.stroke(Color(hex: 0x282625), style: StrokeStyle(lineWidth: 1.85, lineCap: .round, lineJoin: .round))
-                        .frame(width: 10, height: 7)
-                }
-            }
-            .frame(width: thumbnail ? 18 : 16, height: thumbnail ? 18 : 16)
-            .background(shape.fill(Color.black.opacity(thumbnail ? 0.38 : 0)).padding(-1))
-            .accessibilityHidden(true)
-    }
-}
-
 private struct ExportToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 8) {
-                ExportMark(checked: configuration.isOn)
+                SelectionMark(checked: configuration.isOn)
                 configuration.label.font(Theme.Font.Export.pill).foregroundStyle(Theme.secondaryText)
             }.frame(minHeight: 20).contentShape(Rectangle())
         }.buttonStyle(.plain)

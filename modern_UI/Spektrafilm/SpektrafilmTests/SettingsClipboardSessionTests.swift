@@ -783,12 +783,42 @@ final class SettingsClipboardSessionTests: XCTestCase {
         XCTAssertNotEqual(original, PresetPreviewCache.key(for: preset, target: target, url: url))
     }
 
+    func testExclusiveBordersInSessionPresetsAndLegacyDocuments() throws {
+        let session = Session()
+        session.params.filmEdge.active = true
+        session.paperBorder = .insW
+        XCTAssertFalse(session.params.filmEdge.active)
+        XCTAssertEqual(session.paperBorder, .insW)
+        let paper = session.sidecar
+        session.params.filmEdge.active = true
+        XCTAssertNil(session.paperBorder)
+        var edge = session.sidecar
+        var held = Geometry.default
+        held.quarterTurns = 1
+        edge.heldCrop = held
+        for items: Set<PresetItem> in [[.paperBorder], [.edge, .paperBorder]] {
+            let result = DevelopPreset(name: "Paper", source: paper, items: items).applied(to: edge)
+            XCTAssertFalse(result.params.filmEdge.active)
+            XCTAssertEqual(result.paperBorder, .insW)
+            XCTAssertEqual(result.geometry, held)
+            XCTAssertNil(result.heldCrop)
+        }
+        let result = DevelopPreset(name: "Edge", source: edge, items: [.edge]).applied(to: paper)
+        XCTAssertTrue(result.params.filmEdge.active)
+        XCTAssertNil(result.paperBorder)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(edge)) as? [String: Any])
+        json["paperBorder"] = PaperBorder.insW.rawValue
+        let legacy = try JSONDecoder().decode(Sidecar.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(legacy.params.filmEdge.active)
+        XCTAssertNil(legacy.paperBorder)
+        XCTAssertEqual(legacy.heldCrop, held)
+    }
+
     func testUncheckedFilmEdgeNeverLeaksIntoThePreviewOrPlaceholder() {
         let url = URL(fileURLWithPath: "/tmp/preview-scope.tif")
         var photo = Sidecar.newPhoto
         photo.params.filmEdge.active = true
         photo.params.lightLeaks.active = true
-        photo.paperBorder = .insW
         var preset = DevelopPreset(name: "Stock", source: photo, items: [.film, .edge])
         let bordered = PresetPreviewCache.key(for: preset, target: photo, url: url)
         let previous = PresetPreviewCache.previousKey(for: preset, url: url)

@@ -36,7 +36,7 @@ struct FilmFormatSection: View {
 
     var body: some View {
         PanelSection(L(.filmFormat), key: "filmFormat",
-                     action: SectionAction(help: L(.helpResetFilmFormat)) { reset() },
+                     action: SectionAction(help: L(.helpResetFilmFormat), enabled: canReset) { reset() },
                      menu: { AnyView(menu) }) {
             RailRows {
                 if session.filmEdgeHoldsFrame {
@@ -178,6 +178,12 @@ struct FilmFormatSection: View {
                 set: { var p = session.params; p.effects[keyPath: kp] = $0; session.params = p })
     }
 
+    private var canReset: Bool {
+        let p = session.params
+        return p.filmFrame != "135" || session.filmSide != .short || !p.grainActive
+            || !p.halationActive || !p.glareActive || p.effects != .default
+    }
+
     private func reset() {
         session.setFilmFrame(FilmFrame.all.first { $0.id == "135" } ?? session.filmFrame)
         session.setFilmSide(.short)
@@ -235,7 +241,7 @@ struct ScenePlacementSection: View {
     var body: some View {
         PanelSection(L(.sectionScenePlacement), key: "scenePlacement",
                      action: SectionAction(help: L(.helpResetPlacement),
-                                           enabled: session.params.sceneLatitude.active) {
+                                           enabled: session.params.sceneLatitude != SceneLatitudeSettings()) {
                          session.resetScenePlacement()
                      }) {
             RailRows {

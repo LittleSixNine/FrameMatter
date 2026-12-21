@@ -12,6 +12,21 @@
 
 import SwiftUI
 
+// Compare exactly the fields the action would restore, including the
+// currently targeted half frame. Read the live grade again on click.
+private extension Session {
+    func gradeReset(_ help: String, reset: @escaping (inout Adjustments) -> Void) -> SectionAction {
+        let current = layerAdjustments
+        var neutral = current
+        reset(&neutral)
+        return SectionAction(help: help, enabled: current != neutral) {
+            var live = self.layerAdjustments
+            reset(&live)
+            self.layerAdjustments = live
+        }
+    }
+}
+
 struct WhiteBalanceSection: View {
     @Bindable var session: Session
     @State private var zone = 0
@@ -33,15 +48,13 @@ struct WhiteBalanceSection: View {
     }
 
     var body: some View {
-        PanelSection(L(.sectionWhiteBalance), key: "wb2", initiallyExpanded: false, menu: { AnyView(
-            Button(L("Reset all ranges", zh: "重置全部明暗区域")) {
-                var a = session.layerAdjustments
-                a.temperature = 0
-                a.tint = 0
-                a.shadowBalance = BalanceShift()
-                a.highlightBalance = BalanceShift()
-                session.layerAdjustments = a
-            }) }) {
+        PanelSection(L(.sectionWhiteBalance), key: "wb2", initiallyExpanded: false,
+                     action: session.gradeReset(L("Reset all ranges", zh: "重置全部明暗区域")) { a in
+                         a.temperature = 0
+                         a.tint = 0
+                         a.shadowBalance = BalanceShift()
+                         a.highlightBalance = BalanceShift()
+                     }) {
             RailRows {
                 Picker(L("Tone range", zh: "明暗范围"), selection: $zone) {
                     Text(L("All", zh: "整体")).tag(0)
@@ -70,13 +83,13 @@ struct WhiteBalanceSection: View {
 struct ExposureSection: View {
     @Bindable var session: Session
     var body: some View {
-        PanelSection(L(.sectionExposure), key: "exposure2", initiallyExpanded: false, menu: { AnyView(Button(L(.helpReset)) {
-            var a = session.layerAdjustments
-            a.exposure = 0; a.contrast = 0; a.brightness = 0; a.saturation = 0; a.vibrance = 0
-            a.clarity = 0; a.texture = 0
-            a.highlights = 0; a.shadows = 0; a.blackPoint = 0; a.whitePoint = 0
-            if session.pair == nil { a.vignette.amount = 0 }
-            session.layerAdjustments = a }) }) {
+        PanelSection(L(.sectionExposure), key: "exposure2", initiallyExpanded: false,
+                     action: session.gradeReset(L(.helpReset)) { a in
+                         a.exposure = 0; a.contrast = 0; a.brightness = 0; a.saturation = 0; a.vibrance = 0
+                         a.clarity = 0; a.texture = 0
+                         a.highlights = 0; a.shadows = 0; a.blackPoint = 0; a.whitePoint = 0
+                         if session.pair == nil { a.vignette.amount = 0 }
+                     }) {
             RailRows {
                 Toggle(L("Clipping warning", zh: "黑白场裁切提示"), isOn: $session.showClipping)
                     .toggleStyle(.checkbox).controlSize(.small).font(Theme.Font.label)
@@ -118,8 +131,8 @@ struct ExposureSection: View {
 struct CurveSection: View {
     @Bindable var session: Session
     var body: some View {
-        PanelSection(L(.sectionCurve), key: "curve", menu: { AnyView(Button(L(.helpResetChannels)) {
-            var a = session.layerAdjustments; a.curves = CurveSet(); session.layerAdjustments = a }) }) {
+        PanelSection(L(.sectionCurve), key: "curve",
+                     action: session.gradeReset(L(.helpResetChannels)) { $0.curves = CurveSet() }) {
             CurveEditor(session: session)
                 .padding(.horizontal, Theme.Metric.plotInset)
         }
@@ -129,8 +142,10 @@ struct CurveSection: View {
 struct ColorBalanceSection: View {
     @Bindable var session: Session
     var body: some View {
-        PanelSection(L(.sectionColorBalance), key: "colorbalance", initiallyExpanded: false, menu: { AnyView(Button(L(.helpReset)) {
-            var a = session.layerAdjustments; a.colorBalance = ColorBalance(); a.colorBalanceAmount = 100; session.layerAdjustments = a }) }) {
+        PanelSection(L(.sectionColorBalance), key: "colorbalance", initiallyExpanded: false,
+                     action: session.gradeReset(L(.helpReset)) { a in
+                         a.colorBalance = ColorBalance(); a.colorBalanceAmount = 100
+                     }) {
             // In a well, like Exposure and Print White Balance beside it. The
             // triangle is fitted to the width the **panel** has, which
             // `EditorWindow` passes down as `\.colorBalanceWidth` — the wheels
@@ -155,13 +170,16 @@ struct HSLSection: View {
     private var names: [String] { [L("Red", zh: "红"), L("Orange", zh: "橙"), L("Yellow", zh: "黄"),
         L("Green", zh: "绿"), L("Aqua", zh: "青"), L("Blue", zh: "蓝"), L("Purple", zh: "紫"), L("Magenta", zh: "洋红")] }
     var body: some View {
-        PanelSection("HSL", key: "hsl", initiallyExpanded: false, menu: { AnyView(Button(L(.helpReset)) {
-            session.endPointPreview()
-            var a = session.layerAdjustments
-            a.hsl = HSLAdjustments()
-            a.pointColor = nil
-            session.layerAdjustments = a
-        }) }) {
+        PanelSection("HSL", key: "hsl", initiallyExpanded: false,
+                     action: SectionAction(help: L(.helpReset),
+                                           enabled: session.layerAdjustments.hsl != HSLAdjustments()
+                                               || session.layerAdjustments.pointColor != nil) {
+                         session.endPointPreview()
+                         var a = session.layerAdjustments
+                         a.hsl = HSLAdjustments()
+                         a.pointColor = nil
+                         session.layerAdjustments = a
+                     }) {
             RailRows {
                 HStack(spacing: 0) {
                     ForEach(0..<8, id: \.self) { i in
@@ -264,7 +282,9 @@ struct PerspectiveSection: View {
     @Bindable var session: Session
     var body: some View {
         PanelSection(L("Perspective", zh: "透视校正"), key: "perspective", initiallyExpanded: false,
-                     menu: { AnyView(Button(L(.helpReset)) { var d=session.decode;d.perspective=RawPerspective();session.decode=d }) }) {
+                     action: SectionAction(help: L(.helpReset), enabled: !session.decode.perspective.isNeutral) {
+                         var d = session.decode; d.perspective = RawPerspective(); session.decode = d
+                     }) {
             RailRows {
                 ScrubSlider(label: L("Vertical", zh: "垂直"), value: axis(\.vertical), range: -30...30, snap: 1, format: { String(format:"%+.1f°",$0) })
                 ScrubSlider(label: L("Horizontal", zh: "水平"), value: axis(\.horizontal), range: -30...30, snap: 1, format: { String(format:"%+.1f°",$0) })
@@ -282,7 +302,9 @@ struct SceneCurveSection: View {
     @Bindable var session: Session
     var body: some View {
         PanelSection(L("Scene Curve", zh: "场景曲线"), key: "sceneCurve", initiallyExpanded: false,
-                     menu: { AnyView(Button(L(.helpResetChannels)) { var p = session.params; p.sceneCurve = CurveSet(); session.params = p }) }) {
+                     action: SectionAction(help: L(.helpResetChannels), enabled: session.params.sceneCurve != CurveSet()) {
+                         var p = session.params; p.sceneCurve = CurveSet(); session.params = p
+                     }) {
             VStack(spacing: 6) {
                 CurveEditor(session: session, scene: true)
                 Text(L("−8 to +8 stops around film mid-grey, after Scene Placement and including Film Exposure. Before the film; not the print curve.",
@@ -298,7 +320,7 @@ struct ChannelMixerSection: View {
     @State private var selected = ChannelMixer.Channel.red
     var body: some View {
         PanelSection(L("Channel Mixer", zh: "通道混合器"), key: "channelMixer", initiallyExpanded: false,
-                     menu: { AnyView(Button(L(.helpReset)) { var a = session.layerAdjustments; a.channelMixer = ChannelMixer(); session.layerAdjustments = a }) }) {
+                     action: session.gradeReset(L(.helpReset)) { $0.channelMixer = ChannelMixer() }) {
             RailRows {
                 Picker(L("Output", zh: "输出"), selection: $selected) {
                     ForEach(ChannelMixer.Channel.allCases) { c in Text(c.title).tag(c) }
