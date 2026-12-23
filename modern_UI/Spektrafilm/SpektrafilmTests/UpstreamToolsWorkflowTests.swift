@@ -36,7 +36,9 @@ final class UpstreamToolsWorkflowTests: XCTestCase {
         var edit=Sidecar(); edit.params.grainActive=false; edit.params.glareActive=false
         try edit.save(for:url)
         let defaults=try XCTUnwrap(UserDefaults(suiteName:"three-tools-workflow-\(UUID())"))
-        let diag=Diagnostics(defaults:defaults);diag.memoryReserveMegabytes=0
+        // This test counts renders. Older entries in the shared ring can roll off during preview.
+        let diag = Diagnostics(defaults: defaults, log: Log())
+        diag.memoryReserveMegabytes = 0
         let session=Session(diagnostics:diag,diskCache:try DiskCacheStore(root:root.appending(path:"cache")),clipboardDefaults:defaults)
         let ws = AgentWorkspace(session:session);ws.timeout=30;try await ws.open(url.path);_ = await session.ensureDeveloped()
         try await wait { session.canvasIsSettled && session.renderer.showsFullRender }
