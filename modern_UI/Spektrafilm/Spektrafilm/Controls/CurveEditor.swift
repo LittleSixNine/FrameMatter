@@ -250,9 +250,16 @@ struct CurveEditor: View {
         }
     }
 
+    private var readoutInput: Double? {
+        if let hover { return Double(hover.x) }
+        guard !scene, let rgb = session.hoverValue else { return nil }
+        let luma: Float = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+        return Double(luma)
+    }
+
     private var readout: some View {
         HStack(spacing: 16) {
-            let input: Double? = hover.map { Double($0.x) } ?? (scene ? nil : session.hoverValue.map { Double(0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z) })
+            let input = readoutInput
             // Label and number are joined here rather than in the table: the
             // spec's rule for a dynamic value is a placeholder or system
             // formatting, never a Chinese sentence assembled from fragments.
