@@ -138,6 +138,20 @@ final class RendererTests: XCTestCase {
         XCTAssertEqual(pixel(out, 0, 1)[0], 1, accuracy: 0.01)   // black → white
     }
 
+    func testReusedPresetRendererResetsGeometryAndGrade() async throws {
+        let card = makeCard()
+        let neutral = await DevelopPreset.previewImage(texture: card, adjustments: .default, renderer: renderer)
+        let expected = try XCTUnwrap(neutral?.dataProvider?.data) as Data
+        var rotated = Geometry.default
+        rotated.quarterTurns = 1
+        var grade = Adjustments.default
+        grade.exposure = 1.0
+        let edited = await DevelopPreset.previewImage(texture: card, adjustments: grade, renderer: renderer, geometry: rotated)
+        XCTAssertNotEqual(try XCTUnwrap(edited?.dataProvider?.data) as Data, expected)
+        let restored = await DevelopPreset.previewImage(texture: card, adjustments: .default, renderer: renderer)
+        XCTAssertEqual(try XCTUnwrap(restored?.dataProvider?.data) as Data, expected)
+    }
+
     /// The whole display path at fit: the card's TOP row must land at the
     /// top of the viewport and its LEFT column at the left. This is the test
     /// that catches a flipped or mirrored canvas.

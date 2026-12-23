@@ -435,6 +435,18 @@ final class Renderer: NSObject {
     private var forceCineonDecode = false
     /// The DI view, the shipped ProPhoto `.cube`, loaded once.
     private lazy var cineonTable: MTLTexture? = CineonLUT.makeTexture(device: device)
+    // Metal requires a bound 3D texture even when printRGB returns before
+    // sampling it. Only a DI needs the full 65³ Cineon table.
+    private lazy var unusedInputLUT: MTLTexture? = {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D
+        descriptor.pixelFormat = .rgba16Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.depth = 1
+        descriptor.usage = .shaderRead
+        return device.makeTexture(descriptor: descriptor)
+    }()
     /// The masks, already packed. Set from `Session` whenever the mask list
     /// changes; at most `EditMask.maxCount`.
     var masks: [MaskUniform] = [] { didSet { layer2Dirty = true; needsDraw?() } }
@@ -444,6 +456,8 @@ final class Renderer: NSObject {
     var maskOverlay: Int32 = -1 { didSet { if oldValue != maskOverlay { layer2Dirty = true; needsDraw?() } } }
     var onHistogram: (@MainActor ([Float]) -> Void)?
     var needsDraw: (@MainActor () -> Void)?
+    /// Flush a pending draw only after an input event installed a resident frame.
+    var presentSelection: (@MainActor () -> Void)?
     /// Fired whenever the renderer itself moves the viewport — which
     /// `setLive` does when it takes a new frame's logical size, because a new
     /// image is fitted. Without it the zoom readout keeps whatever it computed
@@ -618,6 +632,14 @@ final class Renderer: NSObject {
         needsDraw?()
     }
 
+    /// Only on unload. Switching directly between two frames can reuse this target.
+    func releaseFrameStorage() {
+        adjusted = nil
+        histogramSource = nil
+        maskRasters = nil
+        paperBorder = nil
+    }
+
     func setCurves(_ curves: CurveSet) {
         currentCurves = curves
         store.upload(curves: curves, into: curveTable)
@@ -660,7 +682,7 @@ final class Renderer: NSObject {
         let decode = forceCineonDecode || (layer2DecodesCineon?(src) ?? false)
         var u = layer2
         u.inputDecode = decode ? 1 : 0
-        enc.setTexture(cineonTable, index: 4)
+        enc.setTexture(decode ? cineonTable : unusedInputLUT, index: 4)
         enc.setBytes(&u, length: MemoryLayout<Layer2Uniforms>.stride, index: 0)
         var globalHSL = override ?? hsl
         if canvas && showPointRange && globalHSL.sampleRGB.w > 0 { globalHSL.mode = 1 }
@@ -865,9 +887,8 @@ final class Renderer: NSObject {
     ///
     /// One pass at a time: the buffer is shared, so a second encode while the
     /// first is still in flight would overwrite bins whose publish is pending.
-    /// The completion asks for one more draw, because the frame (or the
-    /// Original toggle) can move while the pass is running; that draw re-encodes
-    /// for whatever is on screen then, and is a no-op when nothing moved.
+    /// A skipped pass clears histogramSource. Only that case needs a retry.
+    /// Publishing the existing bins by itself does not change the canvas.
     private func encodeHistogramIfNeeded(_ cb: MTLCommandBuffer, src: MTLTexture,
                                          gradeChanged: Bool = false) {
         guard beginHistogramPass(for: src, gradeChanged: gradeChanged) else { return }
@@ -877,7 +898,7 @@ final class Renderer: NSObject {
                 guard let self else { return }
                 self.histogramInFlight = false
                 self.publishHistogram()
-                self.needsDraw?()
+                if self.histogramSource == nil { self.needsDraw?() }
             }
         }
     }
@@ -1230,6 +1251,31 @@ final class Renderer: NSObject {
     /// Render the canvas exactly as the window would show it, into an image.
     /// The snapshot harness uses this for the centre of the window.
     func renderOffscreen(size: CGSize, backingScale: CGFloat) -> MTLTexture? {
+        guard let (cb, target, shown) = encodeOffscreen(size: size, backingScale: backingScale, presetCard: false) else { return nil }
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let shown {
+            histogramSource = ObjectIdentifier(shown)
+            publishHistogram()
+        }
+        return target
+    }
+
+    // Preset cards have no histogram. Read pixels on Metal's completion queue
+    // so the main actor can process scrolling while the GPU draws the card.
+    func renderPresetCard(size: CGSize) async -> CGImage? {
+        guard let (cb, target, _) = encodeOffscreen(size: size, backingScale: 1, presetCard: true) else { return nil }
+        return await withCheckedContinuation { continuation in
+            let output = TextureBox(target)
+            cb.addCompletedHandler { buffer in
+                continuation.resume(returning: buffer.status == .completed ? output.texture?.makeCGImage() : nil)
+            }
+            cb.commit()
+        }
+    }
+
+    private func encodeOffscreen(size: CGSize, backingScale: CGFloat, presetCard: Bool)
+        -> (MTLCommandBuffer, MTLTexture, MTLTexture?)? {
         let w = Int(size.width * backingScale), h = Int(size.height * backingScale)
         guard w > 0, h > 0, let target = store.makeWritable(width: w, height: h, format: Renderer.offscreenFormat),
               let cb = queue.makeCommandBuffer() else { return nil }
@@ -1240,12 +1286,12 @@ final class Renderer: NSObject {
             shown = original
             // The capture is of the original, so the plot it carries must be
             // the original's too (the same swap `draw` makes).
-            encodeHistogram(cb, src: original)
+            if !presetCard { encodeHistogram(cb, src: original) }
         } else if let base = canvasInput, let dst = ensureAdjusted(for: base) {
             encodeLayer2(cb, src: base, dst: dst, canvas: true)
             layer2Dirty = false
             shown = dst
-            encodeHistogram(cb, src: dst)
+            if !presetCard { encodeHistogram(cb, src: dst) }
         }
         let before = original ?? shown
         var u = canvasUniforms(shown: shown, viewportSize: CGSize(width: w, height: h), backingScale: backingScale)
@@ -1260,13 +1306,7 @@ final class Renderer: NSObject {
                        mask: exposurePreviewMask ?? shown, paper: paperTexture, uniforms: &u)
         }
         enc.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        if let shown {
-            histogramSource = ObjectIdentifier(shown)
-            publishHistogram()
-        }
-        return target
+        return (cb, target, shown)
     }
 }
 

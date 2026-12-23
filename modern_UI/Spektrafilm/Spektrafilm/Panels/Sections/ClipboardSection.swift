@@ -13,6 +13,7 @@ struct DevelopPresetsSection: View {
     @State private var editing: DevelopPreset?
     @State private var removal: DevelopPreset?
     @State private var visiblePreviewIDs: Set<UUID> = []
+    @State private var worker = PresetPreviewWorker()
     @State private var previewPhoto: URL?
     @State private var previews: [String: NSImage] = [:]
     @State private var previewErrors: [UUID: String] = [:]
@@ -159,7 +160,8 @@ struct DevelopPresetsSection: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { session.reloadDevelopPresets() }
-        .task(id: previewKey) { await generatePreviews() }
+        .onChange(of: previewKey, initial: true) { updatePreviews() }
+        .onDisappear { resetWorker() }
         .sheet(item: $editing) { preset in
             PresetEditor(preset: preset, categories: categories,
                          existing: session.developPresets.contains { $0.id == preset.id }, save: {
@@ -272,102 +274,226 @@ struct DevelopPresetsSection: View {
         catch { self.error = error.localizedDescription }
     }
 
-    @MainActor private func generatePreviews() async {
-        guard let url = session.selection else { return }
+    private func resetWorker() {
+        worker.task?.cancel()
+        worker = PresetPreviewWorker()
+    }
+
+    @MainActor private func updatePreviews() {
+        guard let url = session.selection else { resetWorker(); return }
+        let file = PresetPreviewCache.fileKey(url)
+        if file != worker.file {
+            worker.task?.cancel()
+            worker = PresetPreviewWorker(file: file)
+        }
         if previewPhoto != url {
             previews = [:]
             previewErrors = [:]
             previewPhoto = url
         }
         let requested = requestedPreviews
-        let pending = requested.filter { preset in
-            if previews[preset.previewScopeID] == nil {
-                previews[preset.previewScopeID] = PresetPreviewCache.shared.image(for: PresetPreviewCache.previousKey(for: preset, url: url))
-            }
-            let key = PresetPreviewCache.key(for: preset, target: session.sidecar, url: url)
-            if let image = PresetPreviewCache.shared.image(for: key) {
-                previews[preset.previewScopeID] = image
-                previewErrors[preset.id] = nil
-                return false
-            }
-            return true
-        }
-        guard !pending.isEmpty else { return }
         let target = session.sidecar
-        let device = session.renderer.device
-        let client = EngineClient(device: device)
-        var decodes: [String: DecodedImage] = [:]
-        for preset in pending {
-            if Task.isCancelled { break }
-            do {
+        worker.pending = requested.compactMap { preset in
+            let scope = preset.previewScopeID
+            let key = PresetPreviewCache.key(for: preset, target: target, url: url)
+            if let image = PresetPreviewCache.shared.image(for: key) {
+                previews[scope] = image
                 previewErrors[preset.id] = nil
-                let previewCacheKey = PresetPreviewCache.key(for: preset, target: target, url: url)
-                var applied = preset.previewInput(for: target, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
-                let key = CacheKey.encodedConfiguration(applied.renderDecode)
-                let decoded: DecodedImage
-                if let cached = decodes[key] { decoded = cached }
-                else {
-                    let decodeSettings = applied.renderDecode
-                    decoded = try await Task.detached(priority: .utility) {
-                        try ImageDecoder.decode(url, settings: decodeSettings)
-                    }.value
-                    decodes[key] = decoded
+                return nil
+            }
+            if previews[scope] == nil {
+                previews[scope] = PresetPreviewCache.shared.image(for: PresetPreviewCache.previousKey(for: preset, url: url))
+            }
+            return .init(preset: preset, target: target, key: key)
+        }
+        guard worker.task == nil, !worker.pending.isEmpty else { return }
+        worker.task = Task { [worker] in await generatePreviews(worker, url: url) }
+    }
+
+    // Scrolling replaces the pending list, leaving the current render alone.
+    // Only publish it if the newest request still wants those exact pixels.
+    @MainActor private func generatePreviews(_ worker: PresetPreviewWorker, url: URL) async {
+        let device = session.renderer.device
+        var client: EngineClient?
+        while !Task.isCancelled, let job = worker.pending.first {
+            let preset = job.preset
+            var result = PresetPreviewCache.shared.image(for: job.key)
+            var failure: String?
+            do {
+                if result == nil {
+                    let cached = await PresetCardDisk.shared.load(job.key)
+                    try Task.checkCancellation()
+                    guard worker.pending.contains(where: { $0.key == job.key && $0.preset.id == preset.id }) else { continue }
+                    if let cached { result = NSImage(cgImage: cached, size: .zero) }
                 }
-                applied = DevelopPreset.previewSettings(applied, target: target, size: decoded.pixelSize,
-                    shooting: ShootingData(exif: decoded.sourceEXIF), stock: session.catalog.stock(applied.params.filmStock))
-                let settings = applied
-                let frame = try await Task.detached(priority: .utility) {
-                    let cut = settings.params.cutsFrame ? settings.geometry : nil
-                    var image = Session.engineImage(decoded.linear, size: decoded.pixelSize, cut: cut)
-                    if settings.params.doubleExposure.active { image = try settings.params.doubleExposure.compose(image) }
-                    let factor = min(1, CGFloat(DevelopPreset.previewLongEdge) / max(image.extent.width, image.extent.height))
-                    image = image.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
-                    var faces: String?
-                    if settings.params.needsFaceEvidence {
-                        let display = Session.engineImage(decoded.faceDisplay, size: decoded.pixelSize, cut: cut)
-                        let faceKey = FrameFaceDetector.identity + ";" + CacheKey.encodedConfiguration(cut)
-                        faces = try decoded.lifetime.faceEvidence(display: display, key: faceKey,
-                                                                  frameExtent: image.extent)
+                if result == nil {
+                    let engine = client ?? EngineClient(device: device)
+                    client = engine
+                    let input = preset.previewInput(for: job.target, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
+                    if let card = try await worker.render(input, target: job.target, session: session, url: url, client: engine) {
+                        try Task.checkCancellation()
+                        result = NSImage(cgImage: card, size: .zero)
+                        Task.detached(priority: .utility) { [key = job.key] in
+                            await PresetCardDisk.shared.save(card, for: key)
+                        }
                     }
-                    return try ImageDecoder.engineFrame(from: image, device: device, facesJSON: faces)
-                }.value
-                try Task.checkCancellation()
-                var delta = applied.params.fullDelta
-                delta["preview_long_edge"] = .double(Double(DevelopPreset.previewLongEdge))
-                delta["product_defaults"] = .bool(true)
-                let opened = try await client.open(frame, paramsDelta: delta)
-                let solveTarget = applied.params.simulateCapture ? "both" : "filter_pack"
-                let _: SolveResponse = try await client.call(.solve, SolveRequest(sessionID: opened.sessionID, target: solveTarget))
-                let rendered = try await client.render(.reprint, RenderRequest(sessionID: opened.sessionID))
-                try Task.checkCancellation()
-                if let texture = rendered.texture,
-                   let image = DevelopPreset.previewImage(texture: texture, adjustments: applied.adjustments, device: device, geometry: applied.params.cutsFrame ? .default : applied.geometry, paperBorder: applied.paperBorder) {
-                    let thumbnail = NSImage(cgImage: image, size: .zero)
-                    PresetPreviewCache.shared.store(thumbnail, for: previewCacheKey)
-                    PresetPreviewCache.shared.store(thumbnail, for: PresetPreviewCache.previousKey(for: preset, url: url))
-                    previews[preset.previewScopeID] = thumbnail
-                } else { previewErrors[preset.id] = L("Preview unavailable", zh: "预览暂不可用") }
-            } catch {
-                if !Task.isCancelled { previewErrors[preset.id] = String(describing: error) }
+                    if result == nil { failure = L("Preview unavailable", zh: "预览暂不可用") }
+                }
+            } catch { failure = String(describing: error) }
+            guard !Task.isCancelled else { break }
+            if let result { PresetPreviewCache.shared.store(result, for: job.key) }
+            guard let index = worker.pending.firstIndex(where: { $0.key == job.key && $0.preset.id == preset.id }) else { continue }
+            worker.pending.remove(at: index)
+            previewErrors[preset.id] = failure
+            if let result {
+                PresetPreviewCache.shared.remember(job.key, for: PresetPreviewCache.previousKey(for: preset, url: url))
+                previews[preset.previewScopeID] = result
             }
         }
-        await client.stop()
+        worker.decoded = nil
+        worker.task = nil
+        await client?.stop()
+    }
+}
+
+@MainActor
+private final class PresetPreviewWorker {
+    struct Job {
+        let preset: DevelopPreset
+        let target: Sidecar
+        let key: String
+    }
+
+    struct FrameKey: Equatable {
+        let decode: DecodeSettings
+        let cut: Geometry?
+        let faces: Bool
+        let second: DoubleExposureSettings?
+        let secondFile: String?
+
+        @MainActor init(_ settings: Sidecar) {
+            decode = settings.renderDecode
+            cut = settings.params.cutsFrame ? settings.geometry : nil
+            faces = settings.params.needsFaceEvidence
+            let overlay = settings.params.doubleExposure
+            second = overlay.active ? overlay : nil
+            secondFile = overlay.active ? PresetPreviewCache.fileKey(URL(fileURLWithPath: overlay.path)) : nil
+        }
+    }
+
+    let file: String
+    var pending: [Job] = []
+    var task: Task<Void, Never>?
+    var renderer: Renderer?
+    var decoded: (DecodeSettings, DecodedImage)?
+    private var frames: [(key: FrameKey, size: CGSize, shooting: ShootingData, frame: EngineFrame)] = []
+
+    init(file: String = "") { self.file = file }
+
+    func render(_ input: Sidecar, target: Sidecar, session: Session, url: URL,
+                client: EngineClient) async throws -> CGImage? {
+        let device = session.renderer.device
+        let stock = session.catalog.stock(input.params.filmStock)
+        let decode = input.renderDecode
+        let size: CGSize
+        let shooting: ShootingData
+        if let cached = frames.first(where: { $0.key.decode == decode }) {
+            (size, shooting) = (cached.size, cached.shooting)
+        } else {
+            let image = try await source(url, decode, session)
+            (size, shooting) = (image.pixelSize, ShootingData(exif: image.sourceEXIF))
+        }
+        let applied = DevelopPreset.previewSettings(input, target: target, size: size, shooting: shooting, stock: stock)
+        let key = FrameKey(applied)
+        let frame: EngineFrame
+        if let cached = frames.first(where: { $0.key == key }) {
+            frame = cached.frame
+        } else {
+            let image = try await source(url, decode, session)
+            let source = await session.presetLinearSource(for: url, decoded: image, settings: applied)
+            try Task.checkCancellation()
+            frame = try await Self.prepare(image, settings: applied, device: device, source: source)
+            try Task.checkCancellation()
+            // Keep only small linear inputs between scrolls, never a full RAW decode.
+            if frames.count == 4 { frames.removeFirst() }
+            frames.append((key, size, shooting, frame))
+        }
+        var delta = applied.params.fullDelta
+        delta["preview_long_edge"] = .double(Double(DevelopPreset.previewLongEdge))
+        delta["product_defaults"] = .bool(true)
+        let opened = try await client.open(frame, paramsDelta: delta)
+        let solveTarget = applied.params.simulateCapture ? "both" : "filter_pack"
+        let _: SolveResponse = try await client.call(.solve, SolveRequest(sessionID: opened.sessionID, target: solveTarget))
+        let rendered = try await client.render(.reprint, RenderRequest(sessionID: opened.sessionID))
+        try Task.checkCancellation()
+        if renderer == nil { renderer = Renderer(device: device) }
+        guard let texture = rendered.texture, let renderer,
+              let image = await DevelopPreset.previewImage(texture: texture, adjustments: applied.adjustments,
+                  renderer: renderer, geometry: applied.params.cutsFrame ? .default : applied.geometry,
+                  paperBorder: applied.paperBorder) else { return nil }
+        return image
+    }
+
+    private func source(_ url: URL, _ settings: DecodeSettings, _ session: Session) async throws -> DecodedImage {
+        if let decoded, decoded.0 == settings { return decoded.1 }
+        decoded = nil
+        if let resident = session.presetDecode(for: url, settings: settings) {
+            decoded = (settings, resident)
+            return resident
+        }
+        let image = try await ImageDecoder.prepare(priority: .utility) {
+            try ImageDecoder.decode(url, settings: settings, checkpoint: Task.checkCancellation)
+        }
+        try Task.checkCancellation()
+        decoded = (settings, image)
+        return image
+    }
+
+    nonisolated static func prepare(_ decoded: DecodedImage, settings: Sidecar, device: MTLDevice, source: EngineFrame?) async throws -> EngineFrame {
+        try await ImageDecoder.prepare(priority: .utility) {
+            let cut = settings.params.cutsFrame ? settings.geometry : nil
+            var image = Session.engineImage(decoded.linear, size: decoded.pixelSize, cut: cut)
+            if settings.params.doubleExposure.active { image = try settings.params.doubleExposure.compose(image) }
+            let factor = min(1, CGFloat(DevelopPreset.previewLongEdge) / max(image.extent.width, image.extent.height))
+            image = image.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+            var faces: String?
+            if settings.params.needsFaceEvidence {
+                let display = Session.engineImage(decoded.faceDisplay, size: decoded.pixelSize, cut: cut)
+                let faceKey = FrameFaceDetector.identity + ";" + CacheKey.encodedConfiguration(cut)
+                faces = try decoded.lifetime.faceEvidence(display: display, key: faceKey,
+                                                          frameExtent: image.extent)
+            }
+            if let source, let reduced = ImageDecoder.presetLinearImage(source, factor: factor),
+               reduced.extent == image.extent,
+               let frame = try? ImageDecoder.engineFrame(from: reduced, device: device, facesJSON: faces) {
+                return frame
+            }
+            return try ImageDecoder.engineFrame(from: image, device: device, facesJSON: faces)
+        }
     }
 }
 
 @MainActor
 final class PresetPreviewCache {
     static let shared = PresetPreviewCache()
+    static let cardSize = CGSize(width: PresetCardDisk.width, height: PresetCardDisk.height)
     private let images = NSCache<NSString, NSImage>()
 
+    private let aliases = NSCache<NSString, NSString>()
+
     init() {
-        images.countLimit = 128
-        images.totalCostLimit = 32 * 1024 * 1024
+        aliases.countLimit = 256
+        images.totalCostLimit = 128 * 1024 * 1024
     }
 
-    func image(for key: String) -> NSImage? { images.object(forKey: key as NSString) }
+    func remember(_ key: String, for alias: String) {
+        aliases.setObject(key as NSString, forKey: alias as NSString)
+    }
+    func image(for key: String) -> NSImage? {
+        images.object(forKey: aliases.object(forKey: key as NSString) ?? key as NSString)
+    }
     func store(_ image: NSImage, for key: String) {
-        images.setObject(image, forKey: key as NSString, cost: 240 * 180 * 8)
+        images.setObject(image, forKey: key as NSString, cost: Int(Self.cardSize.width * Self.cardSize.height) * 8)
     }
 
     static func requested(_ presets: [DevelopPreset], onScreen: Set<UUID>) -> [DevelopPreset] {
@@ -400,7 +526,7 @@ final class PresetPreviewCache {
         "previous|" + fileKey(url) + preset.previewScopeID
     }
 
-    private static func fileKey(_ url: URL) -> String {
+    static func fileKey(_ url: URL) -> String {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return url.path + "|" + String((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
             + "|" + String((attributes?[.size] as? Int) ?? 0) + "|"
@@ -731,10 +857,9 @@ extension DevelopPreset {
         return result
     }
 
-    @MainActor static func previewImage(texture: MTLTexture, adjustments: Adjustments, device: MTLDevice, geometry: Geometry = .default, paperBorder: PaperBorder? = nil) -> CGImage? {
-        guard let renderer = Renderer(device: device) else { return nil }
-        let size = CGSize(width: 240, height: 180)
-        renderer.setLive(texture)
+    @MainActor static func previewImage(texture: MTLTexture, adjustments: Adjustments, renderer: Renderer, geometry: Geometry = .default, paperBorder: PaperBorder? = nil) async -> CGImage? {
+        let size = PresetPreviewCache.cardSize
+        renderer.setLive(texture, logical: CGSize(width: texture.width, height: texture.height))
         renderer.geometry = geometry
         renderer.paperBorder = paperBorder
         renderer.layer2 = adjustments.uniforms
@@ -744,6 +869,6 @@ extension DevelopPreset {
         let source = CGSize(width: texture.width, height: texture.height)
         renderer.viewport.resize(viewport: size, image: renderer.logicalSize(forSource: source))
         renderer.viewport.fit()
-        return renderer.renderOffscreen(size: size, backingScale: 1)?.makeCGImage()
+        return await renderer.renderPresetCard(size: size)
     }
 }

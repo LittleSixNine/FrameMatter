@@ -2497,6 +2497,14 @@ void spk_result_free(spk_result* result) {
     result->rgba16 = nullptr;
 }
 
+spk_device_image spk_session_linear_source(const spk_session* session) {
+    if (!session || !session->source.buf) return {};
+    const Image& source = session->source;
+    void* buffer = session->engine->gpu->metal_buffer(source.buf.get());
+    if (!buffer) return {};
+    return {buffer, uint32_t(source.w), uint32_t(source.h), uint32_t(source.c)};
+}
+
 void spk_session_release(spk_session* session) {
     if (!session) return;
     spk_engine* engine = session->engine;

@@ -1794,6 +1794,17 @@ placeholder is serialized. The parameter field/table itself is unchanged:
 `auto_exposure_method` remains a string; this is a native-product accepted value,
 not a new Python-reference field or a modification of the external oracle.
 
+### 21.4 Native read-only linear input for preset cards
+
+`spk_session_linear_source(session)` returns an `spk_device_image` borrowed
+from the live session. A null session or a backend without a Metal buffer
+returns an empty image. The source is immutable, top row first, tightly
+packed RGB float32 in the original input space, before film processing.
+The caller must serialize acquisition with session release and retain the
+Metal buffer before handing it to another queue. The app takes that reference
+on the owning engine actor and releases it after preparing the small input.
+This query does not render, change a parameter, or populate the tier cache.
+There is no JSON schema or transport change.
 
 ## 22. Pre-film scene curve (FrameMatter 2.0, opt-in)
 

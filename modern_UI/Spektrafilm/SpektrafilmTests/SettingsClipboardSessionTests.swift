@@ -652,10 +652,67 @@ final class SettingsClipboardSessionTests: XCTestCase {
         let open = try await client.open(frame, paramsDelta: delta)
         let render = try await client.render(.reprint, RenderRequest(sessionID: open.sessionID))
         let texture = try XCTUnwrap(render.texture)
-        let thumbnail = try XCTUnwrap(DevelopPreset.previewImage(texture: texture, adjustments: Adjustments(), device: gpu))
+        let renderer = try XCTUnwrap(Renderer(device: gpu))
+        let thumbnailImage = await DevelopPreset.previewImage(texture: texture, adjustments: Adjustments(), renderer: renderer)
+        let thumbnail = try XCTUnwrap(thumbnailImage)
         let bytes = Array(try XCTUnwrap(thumbnail.dataProvider?.data) as Data)
-        let center = 90 * thumbnail.bytesPerRow + 120 * 8
+        XCTAssertEqual(thumbnail.width, 360)
+        XCTAssertEqual(thumbnail.height, 270)
+        let center = (thumbnail.height / 2) * thumbnail.bytesPerRow + (thumbnail.width / 2) * 8
         XCTAssertNotEqual(Array(bytes.prefix(8)), Array(bytes[center..<(center + 8)]), "the preview must contain a photograph, not just the canvas surround")
+        await client.stop()
+    }
+
+    func testPresetLinearSourceMatchesAdaptiveMeterAndRejectsDifferentInputs() async throws {
+        let url = try XCTUnwrap(copies(of: "A7m3/DSC03710.ARW").first)
+        var captured = Sidecar.newPhoto
+        captured.params.simulateCapture = true
+        try captured.save(for: url)
+        let session = Session(clipboardDefaults: try isolatedClipboard())
+        session.open(urls: [url])
+        try await waitUntil("the RAW to decode") { session.decoded != nil }
+        let current = try XCTUnwrap(session.decoded)
+        let opened = await session.ensureDeveloped()
+        XCTAssertNotNil(opened)
+        let resident = await session.presetLinearSource(for: url, decoded: current, settings: session.sidecar)
+        XCTAssertEqual(resident?.channels, 3)
+        var different = session.sidecar
+        different.decode.lensCorrection.toggle()
+        let mismatch = await session.presetLinearSource(for: url, decoded: current, settings: different)
+        XCTAssertNil(mismatch)
+        different = session.sidecar
+        different.params.doubleExposure.active = true
+        let composite = await session.presetLinearSource(for: url, decoded: current, settings: different)
+        XCTAssertNil(composite)
+
+        let factor = CGFloat(DevelopPreset.previewLongEdge) / max(current.pixelSize.width, current.pixelSize.height)
+        let source = try XCTUnwrap(resident)
+        let reduced = try XCTUnwrap(ImageDecoder.presetLinearImage(source, factor: factor))
+        let reference = current.linear.transformed(by: .init(scaleX: factor, y: factor))
+        XCTAssertEqual(reduced.extent, reference.extent)
+        let client = EngineClient(device: session.renderer.device)
+        let faces = try current.lifetime.faceEvidence(display: current.faceDisplay,
+            key: FrameFaceDetector.identity + ";" + CacheKey.encodedConfiguration(Optional<Geometry>.none),
+            frameExtent: reference.extent)
+        var delta = session.params.fullDelta
+        delta["preview_long_edge"] = .double(Double(DevelopPreset.previewLongEdge))
+        delta["product_defaults"] = .bool(true)
+        func meter(_ image: CIImage) async throws -> SolveResponse {
+            let frame = try ImageDecoder.engineFrame(from: image, device: session.renderer.device, facesJSON: faces)
+            let opened = try await client.open(frame, paramsDelta: delta)
+            return try await client.call(.solve, SolveRequest(sessionID: opened.sessionID, target: "both"))
+        }
+        let expected = try await meter(reference)
+        let actual = try await meter(reduced)
+        let meters = try XCTUnwrap(expected.exposureEvByMethod)
+        XCTAssertNotNil(meters["adaptive"])
+        for (method, ev) in meters {
+            XCTAssertEqual(try XCTUnwrap(actual.exposureEvByMethod?[method]), ev, accuracy: 0.01, method)
+        }
+        XCTAssertFalse(expected.solvedParams.isEmpty)
+        for (key, value) in expected.solvedParams {
+            XCTAssertEqual(try XCTUnwrap(actual.solvedParams[key]), value, accuracy: 0.01, key)
+        }
         await client.stop()
     }
 
@@ -671,6 +728,12 @@ final class SettingsClipboardSessionTests: XCTestCase {
         session.open(urls: [url])
         try await waitUntil("the RAW to decode") { session.decoded != nil }
         XCTAssertTrue(session.params.needsFaceEvidence)
+
+        var matching = session.sidecar.renderDecode
+        let current = try XCTUnwrap(session.decoded)
+        XCTAssertTrue(session.presetDecode(for: url, settings: matching)?.lifetime === current.lifetime)
+        matching.lensCorrection.toggle()
+        XCTAssertNil(session.presetDecode(for: url, settings: matching))
 
         let plain = DevelopPreset(name: "Plain", source: session.sidecar, items: PresetItem.style.union([.mode, .meter]))
         var bordered = DevelopPreset(name: "Square film", source: session.sidecar)
@@ -689,7 +752,11 @@ final class SettingsClipboardSessionTests: XCTestCase {
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 640),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = NSHostingView(rootView: DevelopPresetsSection(session: session))
+        // Give SwiftUI a visible, laid-out grid before waiting for card requests.
+        window.center()
         window.orderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.display()
         defer { window.orderOut(nil) }
         try await waitUntil("adaptive and direct preset card images", timeout: 30) {
             keys.allSatisfy { PresetPreviewCache.shared.image(for: $0) != nil }
@@ -748,11 +815,14 @@ final class SettingsClipboardSessionTests: XCTestCase {
         let withDate = try await client.render(.reprint, RenderRequest(sessionID: opened.sessionID))
         let texture = try XCTUnwrap(withDate.texture)
         XCTAssertGreaterThan(texture.width, 800, "film border must extend the picture")
-        let thumbnail = try XCTUnwrap(DevelopPreset.previewImage(texture: texture, adjustments: prepared.adjustments, device: gpu))
+        let renderer = try XCTUnwrap(Renderer(device: gpu))
+        let thumbnailImage = await DevelopPreset.previewImage(texture: texture, adjustments: prepared.adjustments, renderer: renderer)
+        let thumbnail = try XCTUnwrap(thumbnailImage)
         _ = try await client.call(.setParams, SetParamsRequest(sessionID: opened.sessionID,
             paramsDelta: ["date_imprint_active": .bool(false)])) as SetParamsResponse
         let withoutDate = try await client.render(.reprint, RenderRequest(sessionID: opened.sessionID))
-        let other = try XCTUnwrap(DevelopPreset.previewImage(texture: XCTUnwrap(withoutDate.texture), adjustments: prepared.adjustments, device: gpu))
+        let otherImage = await DevelopPreset.previewImage(texture: try XCTUnwrap(withoutDate.texture), adjustments: prepared.adjustments, renderer: renderer)
+        let other = try XCTUnwrap(otherImage)
         XCTAssertNotEqual(thumbnail.dataProvider?.data as Data?, other.dataProvider?.data as Data?, "date must reach thumbnail pixels")
         await client.stop()
     }
@@ -837,11 +907,13 @@ final class SettingsClipboardSessionTests: XCTestCase {
     func testPresetPreviewCacheKeepsPreviousImageWhileNewEffectIsMissing() {
         let cache = PresetPreviewCache()
         let image = NSImage(size: CGSize(width: 240, height: 180))
-        var preset = DevelopPreset(name: "Preview", source: Sidecar())
+        var preset = DevelopPreset(name: "Preview", source: Sidecar(), items: PresetItem.full)
         let url = URL(fileURLWithPath: "/tmp/preset-preview-a.tif")
         let previous = PresetPreviewCache.previousKey(for: preset, url: url)
-        cache.store(image, for: previous)
-        preset.settings.params.dateBack.active = true
+        let exact = PresetPreviewCache.key(for: preset, target: Sidecar(), url: url)
+        cache.store(image, for: exact)
+        cache.remember(exact, for: previous)
+        preset.settings.params.filmEdge.active.toggle()
         XCTAssertNil(cache.image(for: PresetPreviewCache.key(for: preset, target: Sidecar(), url: url)))
         XCTAssertTrue(cache.image(for: PresetPreviewCache.previousKey(for: preset, url: url)) === image)
         XCTAssertNil(cache.image(for: PresetPreviewCache.previousKey(for: preset,

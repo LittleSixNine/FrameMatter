@@ -44,18 +44,71 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
+/// Project-local Vision results only. Never retain the decode, its CI graph,
+/// a rendered preview or the exposure chosen by the engine.
+final class FaceEvidenceCache {
+    private final class Entry {
+        let evidence: FrameFaceDetector.Evidence
+        init(_ evidence: FrameFaceDetector.Evidence) { self.evidence = evidence }
+    }
+
+    private let entries = NSCache<NSString, Entry>()
+    init() { entries.countLimit = 128 }
+
+    func evidence(for decode: DecodeKey, source: String, domain: String, extent: CGRect,
+                  detect: () throws -> FrameFaceDetector.Evidence) throws -> FrameFaceDetector.Evidence {
+        let path = decode.url.standardizedFileURL.path
+        // A pair also depends on two external files. A path alone cannot
+        // distinguish a replaced source when the file fingerprint is unavailable.
+        guard !HalfFramePair.isPair(decode.url), source != path else { return try detect() }
+        let key = CacheKey.encodedConfiguration([path, source, CacheKey.decodeConfiguration(decode.settings),
+                                                 domain, NSStringFromRect(extent.integral)]) as NSString
+        if let cached = entries.object(forKey: key) { return cached.evidence }
+        let result = try detect()
+        try Task.checkCancellation()
+        entries.setObject(Entry(result), forKey: key)
+        return result
+    }
+}
+
 /// A class-backed identity for ownership tests and debug lifetime checks.
 final class DecodeLifetime: @unchecked Sendable {
     private let lock = NSLock()
-    private var faces: [String: String] = [:]
+    private var faces: [String: FrameFaceDetector.Evidence] = [:]
+    private var encodedFaces: [String: String] = [:]
+    private var shared: (cache: FaceEvidenceCache, decode: DecodeKey, source: String)?
+
+    /// Bind before publishing the decode. The adopted key includes the camera's
+    /// as-shot values, which may not have been known when the load started.
+    func shareFaceEvidence(in cache: FaceEvidenceCache, for key: DecodeKey, source: String) {
+        lock.withLock { shared = (cache, key, source) }
+    }
+
+    private func detectFaces(display: CIImage, key: String) throws -> FrameFaceDetector.Evidence {
+        func detect() throws -> FrameFaceDetector.Evidence {
+            try FrameFaceDetector.evidence(display: display, checkpoint: Task.checkCancellation)
+        }
+        guard let shared else { return try detect() }
+        return try shared.cache.evidence(for: shared.decode, source: shared.source, domain: key,
+                                         extent: display.extent, detect: detect)
+    }
+
     func faceEvidence(display: CIImage, key: String, frameExtent: CGRect? = nil) throws -> String {
-        let cacheKey = frameExtent.map { size in
-            key + ";\(size.integral.width)x\(size.integral.height)"
-        } ?? key
+        try Task.checkCancellation()
+        let size = try frameExtent.map { try FrameFaceDetector.sourceSize($0.integral) }
+        let cacheKey = size.map { key + ";\($0.width)x\($0.height)" } ?? key
         return try lock.withLock {
-            if let cached = faces[cacheKey] { return cached }
-            let value = try FrameFaceDetector.evidence(display: display, frameExtent: frameExtent)
-            faces[cacheKey] = value
+            try Task.checkCancellation()
+            if let cached = encodedFaces[cacheKey] { return cached }
+            // Vision always sees the same display decode for this crop. Its boxes
+            // are normalized. Only the wire dimensions depend on the engine tier.
+            let original = try faces[key] ?? detectFaces(display: display, key: key)
+            faces[key] = original
+            let evidence = size.map {
+                FrameFaceDetector.Evidence(width: $0.width, height: $0.height, faces: original.faces)
+            } ?? original
+            let value = String(decoding: try JSONEncoder().encode(evidence), as: UTF8.self)
+            encodedFaces[cacheKey] = value
             return value
         }
     }
@@ -138,6 +191,25 @@ struct PairMeterInput: @unchecked Sendable {
 }
 
 enum ImageDecoder {
+    /// Keep blocking preparation off the main actor at the caller's chosen
+    /// priority. Cancellation belongs to the owner (develop or preset worker),
+    /// not to any one caller waiting for the shared develop.
+    static func prepare<T: Sendable>(priority: TaskPriority = .userInitiated,
+                                     _ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            return try work()
+        }
+        return try await withTaskCancellationHandler {
+            let result = try await task.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     static let rawExtensions: Set<String> =
         ["nef", "arw", "dng", "cr2", "cr3", "raf", "rw2", "orf", "pef", "srw", "3fr", "iiq"]
     static let flatExtensions: Set<String> = ["tif", "tiff", "png", "jpg", "jpeg", "heic", "exr"]
@@ -375,6 +447,7 @@ enum ImageDecoder {
     }
 
     static func engineFrame(from image: CIImage, device: MTLDevice, facesJSON: String? = nil) throws -> EngineFrame {
+        try Task.checkCancellation()
         guard let space = linearProPhoto else { throw Failure.noColorSpace }
         // Checked before the `Int` conversion, which traps on infinity.
         guard !image.extent.isInfinite, !image.extent.isEmpty else { throw Failure.emptyFrame }
@@ -396,6 +469,45 @@ enum ImageDecoder {
                            format: .RGBAf, colorSpace: space)
         }
         return EngineFrame(buffer: buffer, width: width, height: height, channels: 4, facesJSON: facesJSON)
+    }
+
+    // This runs on the preset worker, never on the main engine's actor or queue.
+    static func presetLinearImage(_ source: EngineFrame, factor: CGFloat) -> CIImage? {
+        guard source.channels == 3, factor.isFinite, factor > 0,
+              source.width > 0, source.height > 0,
+              source.buffer.length >= source.width * source.height * 12 else { return nil }
+        // Leave at least 1.6× for Core Image's final high-quality resample.
+        // Rounding all the way down to the nearest tier softens fine detail.
+        var step = 1
+        while step < 16 && CGFloat(step * 2) * factor <= 1 / 1.6 { step *= 2 }
+        guard step >= 2, source.width % step == 0, source.height % step == 0,
+              let space = linearProPhoto else { return nil }
+        let w = source.width / step, h = source.height / step
+        let device = source.buffer.device
+        guard let library = try? device.makeDefaultLibrary(bundle: Bundle(for: Renderer.self)),
+              let kernel = library.makeFunction(name: "presetLinearBlocks"),
+              let pipeline = try? device.makeComputePipelineState(function: kernel),
+              let output = device.makeBuffer(length: w * h * 16, options: .storageModeShared),
+              let queue = device.makeCommandQueue(), let command = queue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else { return nil }
+        var layout = SIMD2(UInt32(source.width), UInt32(step))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(source.buffer, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 1)
+        encoder.setBytes(&layout, length: MemoryLayout.size(ofValue: layout), index: 2)
+        encoder.dispatchThreads(MTLSize(width: w, height: h, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 4, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { return nil }
+        // The CI recipe can outlive this scope. Its Data owns a reference to
+        // just the reduced buffer, never the complete engine source.
+        let bytes = Data(bytesNoCopy: output.contents(), count: output.length,
+                         deallocator: .custom { [output] _, _ in withExtendedLifetime(output) {} })
+        let scale = factor * CGFloat(step)
+        return CIImage(bitmapData: bytes, bytesPerRow: w * 16, size: CGSize(width: w, height: h),
+                       format: .RGBAf, colorSpace: space).transformed(by: .init(scaleX: scale, y: scale))
     }
 
     // MARK: display preview

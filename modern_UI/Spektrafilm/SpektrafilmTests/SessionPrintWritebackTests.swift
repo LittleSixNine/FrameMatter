@@ -22,14 +22,43 @@ final class SessionPrintWritebackTests: XCTestCase {
         return (first, second)
     }
 
-    private func diagnostics() throws -> Diagnostics {
+    private func diagnostics(sampler: MemorySampler? = nil) throws -> Diagnostics {
         let name = "spk-print-writeback-defaults-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: name) }
-        let diagnostics = Diagnostics(defaults: defaults)
+        let diagnostics = Diagnostics(defaults: defaults, sampler: sampler)
         // These sessions test cache admission, not the machine's free-memory reserve.
         diagnostics.memoryReserveMegabytes = 0
         return diagnostics
+    }
+
+    func testFirstPrintUsesRecoveredHeadroomButRespectsPersistentPressure() async throws {
+        for recovers in [true, false] {
+            let (url, _) = try frames()
+            let arena = MemoryArena()
+            let drained = Guarded(false)
+            let sampler = MemorySampler(arena: arena, readFree: {
+                // engine.open exhausts the reserve and evicts the preview.
+                // Report the recovery only on the next boundary.
+                guard arena.breakdown().contains(where: { $0.kind == "engine" }) else { return 4_000_000_000 }
+                if recovers && drained.value { return 2_824_000_000 }
+                if arena.evictableBytes == 0 { drained.value = true }
+                return 1_985_000_000
+            })
+            let diagnostics = try diagnostics(sampler: sampler)
+            diagnostics.memoryReserveMegabytes = 2_000
+            let root = FileManager.default.temporaryDirectory.appending(path: "print-pressure-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = Session(diagnostics: diagnostics, diskCache: try DiskCacheStore(root: root))
+            session.open(urls: [url])
+            try await waitUntil("decode") { session.decoded != nil && session.serviceReady }
+            _ = await session.ensureDeveloped()
+            XCTAssertTrue(drained.value)
+            XCTAssertEqual(session.frameStates[url], .processed)
+            let pending = session.renderer.store.takePendingPrint(for: url)
+            XCTAssertEqual(pending != nil, recovers)
+            if let pending { XCTAssertTrue(pending.texture === session.renderer.live) }
+        }
     }
 
     private func waitUntil(_ what: String, timeout: Double = 90,

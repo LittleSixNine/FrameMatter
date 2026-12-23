@@ -239,8 +239,11 @@ face eligibility, face brightness and the global exposure decision. No local
 retouching or material-profile edits are involved. A detected face can trade
 highlight detail for subject brightness; missing faces remain a limitation.
 
-Detection evidence is derived in memory and tied to its decoded frame/framing;
-it is not a copied setting or an editable Agent field. Crop/rotation baked into
+Detection evidence stays in memory. Returning to a photo in the same project
+can reuse the boxes when the source, decode and framing still match. The engine
+still measures the current pixels. Closing the project discards the cache.
+Switching away stops pending preparation between detection stages and before
+the full-resolution buffer is allocated. Crop/rotation baked into
 film/date framing and pair holes is applied to display and linear input together.
 Adaptive pair exposure is measured once from each independently framed source,
 before pair placement. Moving/scaling the frame reuses its EV; source WB, RAW
@@ -489,6 +492,15 @@ Two habits that made the last rework cheap and are worth keeping:
   a private copy of its settings. Export recipes live in `FrameMatter/export-recipes.json`.
   The disk cache uses `~/Library/Caches/FrameMatter/store/` and sessions log
   to `~/Library/Logs/FrameMatter/` by default.
+- A frame switch can reuse a display preview while the original file, decode
+  settings, preview size and engine version match. A resident preview also
+  carries the shooting readout. A click or arrow key can submit the pending
+  draw once the selection is installed. Layout and slider updates still
+  coalesce on the main queue. Only Cineon inputs load the 65³ decode table.
+  Developing and exporting still require the linear decode. The disk store keeps display previews and
+  live prints. The full-resolution print stays in memory for the current
+  frame. Older full-size disk entries expire under the existing size limit.
+  Closing a project releases its engine session, Metal pool and canvas targets.
 - The zoom pill's `Fit · N %` and the histogram are correct only once a print
   has landed; before that the decode preview is on screen.
 - Interactive gestures (slider scrub, curve drag, wheels) are exercised by
@@ -583,6 +595,13 @@ pitch. These are typography controls, not universal camera calibrations.
 ### Preset library
 
 The Presets tab is a full-height library with one header, inset search and independent favorite/category filters, a compact current-preset row and a two-column candidate grid filling the remaining height. The candidate grid is the page's only scroll area. It uses the editor's existing dark palette. Thumbnails render the current photograph with the saved adjustments only. Borders and date imprints require their own checkboxes. Visible cards render first, followed by one row of preloading. A bounded in-memory cache survives panel switches; names, categories and favorites do not invalidate render results. A previous image can be reused while rendering only within the same saved scope. Switching photographs never reuses the previous photograph as a placeholder.
+
+The preset grid renders at an 800 px long edge and draws 360 × 270 cards. Cards use the same normalized face detections as the canvas when the source decode and crop match. Each engine input keeps its own dimensions. Ordinary preset prints skip loading the Cineon view LUT. Scrolling updates the pending order without restarting the in-flight card. A panel-local renderer reads pixels asynchronously after GPU completion. For the current photo the grid borrows a matching single-photo decode when available and keeps up to four small linear inputs keyed by decode settings, frame cut, face evidence requirements and double exposure. The grid releases its full-size decode reference when the queue drains.
+
+When the main engine already holds the same whole RAW, preset cards can read its linear RGB buffer on a separate Metal queue. Power-of-two block averages reduce it before the final Core Image resize. The 800 px tier, face evidence and 360 × 270 output remain unchanged. Floating-point rounding can differ from a fresh Core Image render. No session is started for this shortcut. A missing or incompatible source, frame cut, perspective correction, pair, double exposure, unsuitable dimensions or unavailable Metal path uses the original Core Image route.
+
+Finished preset cards have a shared 128 MiB memory budget. The previous-card placeholder points to the same entry. A separate SQLite index in `preset-cards` beside the main cache stores the original 16-bit working-space pixels with a checksum. The disk key includes the app build, card format, source file state and effective preview inputs. Bump the card format when changing rendering within a build. Disk hits skip the preview engine. Settings → Performance & Cache → Disk cache sets a 1–10 GB ceiling (default 2 GB). Every 30 seconds of active use the budget is capped at 10% of free space plus reclaimable card storage taken together. Clearing disk cache clears both stores.
+
 Search and category/favorite filters select the library entries. The plus button saves
 an edit with a name, category and explicit parameter groups. Applying a preset replaces
 only its saved scope. Exposure, white balance and a double-exposure source photograph

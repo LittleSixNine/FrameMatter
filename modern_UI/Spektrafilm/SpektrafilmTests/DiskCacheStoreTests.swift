@@ -202,6 +202,33 @@ final class DiskCacheStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
     }
+
+    func testGarbageCollectionOnlyReclaimsAbandonedHiddenWrites() async throws {
+        let root = root()
+        let store = try DiskCacheStore(root: root)
+        let folder = root.appending(path: "aa")
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let digest = String(repeating: "a", count: 64)
+        func staging() -> URL {
+            folder.appending(path: ".\(digest).bin.\(UUID().uuidString).tmp")
+        }
+        let stale = staging(), recent = staging(), directory = staging()
+        let unrelated = folder.appending(path: ".other.tmp")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data([1]).write(to: directory.appending(path: "keep.bin"))
+        try Data([2]).write(to: recent)
+        for file in [stale, unrelated] {
+            try Data([3]).write(to: file)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -172_800)],
+                                 ofItemAtPath: file.path)
+        }
+        try await store.garbageCollect()
+        XCTAssertFalse(fm.fileExists(atPath: stale.path))
+        for file in [recent, unrelated, directory.appending(path: "keep.bin")] {
+            XCTAssertTrue(fm.fileExists(atPath: file.path))
+        }
+    }
 }
 
 extension DiskCacheStoreTests {
@@ -309,5 +336,45 @@ extension DiskCacheStoreTests {
     func testFreshInstallDoesNotShowMigration() throws {
         let paths = FrameMatterPaths(library: root())
         try paths.migrate { _ in XCTFail("No previous data") }
+    }
+}
+
+extension DiskCacheStoreTests {
+    func testPresetBudgetAdaptsWithinUserCeiling() {
+        XCTAssertEqual(PresetCardDisk.defaultGB, 2)
+        XCTAssertEqual(PresetCardDisk.budget(limit: 0, available: nil, used: 0), 1_000_000_000)
+        XCTAssertEqual(PresetCardDisk.budget(limit: 12, available: nil, used: 0), 10_000_000_000)
+        XCTAssertEqual(PresetCardDisk.budget(limit: 2, available: 9_000_000_000, used: 1_000_000_000), 1_000_000_000)
+        XCTAssertEqual(PresetCardDisk.budget(limit: 2, available: 30_000_000_000, used: 0), 2_000_000_000)
+    }
+
+    func testPresetCardReopensLosslesslyAndRejectsCorruption() async throws {
+        let folder = root()
+        let bytes = Data((0..<(360 * 270 * 8)).map { UInt8(truncatingIfNeeded: $0) })
+        let image = try XCTUnwrap(CGImage(width: 360, height: 270, bitsPerComponent: 16, bitsPerPixel: 64,
+            bytesPerRow: 360 * 8, space: ImageDecoder.workingSpace ?? ImageDecoder.displayP3,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue),
+            provider: CGDataProvider(data: bytes as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        await PresetCardDisk(root: folder).save(image, for: "original")
+        let reopened = PresetCardDisk(root: folder)
+        let hit = await reopened.load("original")
+        XCTAssertEqual(hit?.bitsPerComponent, 16)
+        XCTAssertEqual(hit?.colorSpace, image.colorSpace)
+        XCTAssertEqual(hit?.bitmapInfo, image.bitmapInfo)
+        XCTAssertEqual(hit?.dataProvider?.data as Data?, bytes)
+        let miss = await reopened.load("changed")
+        XCTAssertNil(miss)
+        let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)!
+        let file = try XCTUnwrap((files.allObjects as? [URL])?.first { $0.pathExtension == "bin" })
+        var damaged = try Data(contentsOf: file)
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: file)
+        let corrupt = await reopened.load("original")
+        XCTAssertNil(corrupt)
+        await reopened.save(image, for: "original")
+        let cleared = try await reopened.clear()
+        XCTAssertEqual(cleared, UInt64(bytes.count))
+        let empty = await reopened.load("original")
+        XCTAssertNil(empty)
     }
 }

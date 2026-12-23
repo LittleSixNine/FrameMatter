@@ -1,5 +1,7 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
+import Metal
 import SQLite3
 
 struct DiskCachePayload: Sendable {
@@ -117,6 +119,16 @@ actor DiskCacheStore {
         sqlite3_close(database)
     }
 
+    /// The shared preview texture is immutable once Core Image has completed.
+    func storePreview(_ picture: DisplayPicture, key: CacheKey) throws {
+        try Task.checkCancellation()
+        let texture = picture.texture
+        try store(key: key, data: texture.rgba16Bytes(), width: texture.width, height: texture.height,
+                  sourceWidth: Int(picture.sourceSize.width.rounded()),
+                  sourceHeight: Int(picture.sourceSize.height.rounded()),
+                  format: "rgba16Unorm", costMs: picture.costMs)
+    }
+
     func store(key: CacheKey, data: Data, width: Int, height: Int,
                sourceWidth: Int? = nil, sourceHeight: Int? = nil,
                format: String, costMs: Double) throws {
@@ -133,7 +145,7 @@ actor DiskCacheStore {
                                      sourceWidth: sourceWidth, sourceHeight: sourceHeight,
                                      format: format, payloadBytes: data.count)
         let headerData = try JSONEncoder().encode(header)
-        var file = Data()
+        var file = Data(capacity: 4 + headerData.count + data.count)
         var headerLength = UInt32(headerData.count).littleEndian
         withUnsafeBytes(of: &headerLength) { file.append(contentsOf: $0) }
         file.append(headerData)
@@ -144,11 +156,16 @@ actor DiskCacheStore {
                                                 withIntermediateDirectories: true)
         let temporary = destination.deletingLastPathComponent()
             .appending(path: ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
-        try file.write(to: temporary)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: destination)
+        do {
+            try file.write(to: temporary)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
+            } else {
+                try FileManager.default.moveItem(at: temporary, to: destination)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
         }
 
         let now = Date().timeIntervalSince1970
@@ -183,6 +200,7 @@ actor DiskCacheStore {
     }
 
     func load(_ key: CacheKey) throws -> DiskCachePayload? {
+        try Task.checkCancellation()
         var path: String?
         var width = 0
         var height = 0
@@ -221,7 +239,8 @@ actor DiskCacheStore {
                   file.count == decoded.byteCount + header.payloadBytes else {
                 throw Failure.corrupt
             }
-            let payload = file.subdata(in: decoded.byteCount..<file.count)
+            guard !Task.isCancelled else { return nil }
+            let payload = file.dropFirst(decoded.byteCount)
             guard payload.count == width * height * 8 else { throw Failure.corrupt }
             let nextHits = hits + 1
             let now = Date().timeIntervalSince1970
@@ -261,16 +280,39 @@ actor DiskCacheStore {
                 }
             }
         }
+        let keys: Set<URLResourceKey> = [.isHiddenKey, .isDirectoryKey, .isRegularFileKey]
         guard let enumerator = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
+            at: root, includingPropertiesForKeys: Array(keys)
         ) else { return }
-        for case let file as URL in enumerator
-        where file.pathExtension == "bin" || file.pathExtension == "tmp" {
+        let cutoff = Date(timeIntervalSinceNow: -86_400)
+        for case let file as URL in enumerator {
+            guard let info = try? file.resourceValues(forKeys: keys) else { continue }
+            let hidden = info.isHidden == true || file.lastPathComponent.hasPrefix(".")
+            if info.isDirectory == true {
+                if hidden { enumerator.skipDescendants() }
+                continue
+            }
+            guard info.isRegularFile == true, file.pathExtension == "bin" || file.pathExtension == "tmp"
+            else { continue }
+            if hidden && !isAbandonedWrite(file, before: cutoff) { continue }
             if !indexed.contains(file.standardizedFileURL.path) {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+    }
+
+    // A process exit can interrupt the atomic replacement. A second window
+    // or CLI may still be writing, so leave recent staging files alone.
+    private func isAbandonedWrite(_ file: URL, before cutoff: Date) -> Bool {
+        let parts = file.lastPathComponent.split(separator: ".", omittingEmptySubsequences: false)
+        let folder = file.deletingLastPathComponent()
+        guard parts.count == 5, parts[0].isEmpty, parts[1].count == 64, parts[1].allSatisfy(\.isHexDigit),
+              parts[2] == "bin", UUID(uuidString: String(parts[3])) != nil, parts[4] == "tmp",
+              parts[1].prefix(2) == folder.lastPathComponent,
+              folder.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
+              let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        else { return false }
+        return modified < cutoff
     }
 
     func totalBytes() throws -> UInt64 {
@@ -429,5 +471,99 @@ actor DiskCacheStore {
 
     private var lastError: String {
         Self.lastError(database)
+    }
+}
+
+/// Separate index and eviction budget so preview traffic cannot evict canvas frames.
+actor PresetCardDisk {
+    static let shared = PresetCardDisk(root: Session.diskCacheRoot.deletingLastPathComponent()
+        .appending(path: "preset-cards"))
+    static let width = 360
+    static let height = 270
+    static let preference = "cache.presetLimitGB"
+    static let defaultGB = 2
+    static let range = 1...10
+    private let root: URL
+    private var index: DiskCacheStore?
+    private var nextCheck = Date.distantPast
+    private var limit: Int
+    private static let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "dev"
+
+    init(root: URL, limit: Int = UserDefaults.standard.object(forKey: preference) as? Int ?? defaultGB) {
+        self.root = root
+        self.limit = limit
+    }
+
+    // Include reclaimable cards, otherwise shrinking the cache would immediately
+    // raise the budget again. Never reserve storage in advance.
+    static func budget(limit: Int, available: UInt64?, used: UInt64) -> UInt64 {
+        let cap = UInt64(min(range.upperBound, max(range.lowerBound, limit))) * 1_000_000_000
+        guard let available else { return cap }
+        return min(cap, (available + used) / 10)
+    }
+
+    private func store() async throws -> DiskCacheStore {
+        let disk: DiskCacheStore
+        if let index { disk = index }
+        else {
+            disk = try DiskCacheStore(root: root, capBytes: .max)
+            index = disk
+            // Keep directory traversal off the first card's read path.
+            Task(priority: .background) {
+                try? await Task.sleep(for: .seconds(5))
+                try? await disk.garbageCollect()
+            }
+        }
+        if Date() >= nextCheck {
+            nextCheck = Date().addingTimeInterval(30)
+            let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+            let used = try await disk.totalBytes()
+            let cap = Self.budget(limit: limit, available: free.map { UInt64(max(0, $0)) }, used: used)
+            try await disk.setCapBytes(cap)
+        }
+        return disk
+    }
+
+    func usage(limit: Int) async throws -> (used: UInt64, cap: UInt64) {
+        self.limit = limit
+        nextCheck = .distantPast
+        let disk = try await store()
+        return try await (disk.totalBytes(), disk.capBytes)
+    }
+
+    func clear() async throws -> UInt64 {
+        let disk = try await store()
+        let bytes = try await disk.totalBytes()
+        try await disk.clearAll()
+        return bytes
+    }
+
+    private func digest(_ data: Data) -> String {
+        Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    private func key(_ identity: String) -> CacheKey {
+        CacheKey(kind: .presetCard, sourceIdentity: digest(Data(identity.utf8)),
+                 configuration: "card-v1-\(Self.width)x\(Self.height)", engineVersion: Self.build)
+    }
+
+    func save(_ image: CGImage, for identity: String) async {
+        guard image.width == Self.width, image.height == Self.height, image.bitsPerComponent == 16,
+              image.bytesPerRow == image.width * 8, let bytes = image.dataProvider?.data else { return }
+        let data = bytes as Data
+        guard let disk = try? await store(), await disk.capBytes >= data.count else { return }
+        try? await disk.store(key: key(identity), data: data, width: image.width, height: image.height,
+                              format: "rgba16le:" + digest(data), costMs: 1)
+    }
+
+    func load(_ identity: String) async -> CGImage? {
+        guard let disk = try? await store(), !Task.isCancelled,
+              let row = try? await disk.load(key(identity)), row.width == Self.width, row.height == Self.height,
+              row.format == "rgba16le:" + digest(row.data),
+              let provider = CGDataProvider(data: row.data as CFData) else { return nil }
+        return CGImage(width: row.width, height: row.height, bitsPerComponent: 16, bitsPerPixel: 64,
+                       bytesPerRow: row.width * 8, space: ImageDecoder.workingSpace ?? ImageDecoder.displayP3,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }

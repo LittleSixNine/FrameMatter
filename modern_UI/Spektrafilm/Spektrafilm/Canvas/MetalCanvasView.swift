@@ -190,17 +190,20 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
     /// `MTKView.draw()` runs the delegate immediately, so it is the mechanism
     /// that actually holds. It is coalesced to one call per runloop turn (a
     /// slider drag sets several pieces of state per event) and deferred, so a
-    /// draw can never re-enter a SwiftUI layout pass that is still running.
+    /// layout update cannot re-enter SwiftUI. A direct click or arrow key may
+    /// consume this draw early once the whole frame has been installed.
     func scheduleDraw() {
-        needsDisplay = true          // keeps live-resize redraws working
+        if inLiveResize { needsDisplay = true }
         guard !drawScheduled else { return }
         drawScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.drawScheduled = false
-            guard self.window != nil, self.bounds.width > 0, self.bounds.height > 0 else { return }
-            self.draw()
-        }
+        DispatchQueue.main.async { [weak self] in self?.drawIfScheduled() }
+    }
+
+    private func drawIfScheduled() {
+        guard drawScheduled else { return }
+        drawScheduled = false
+        guard window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        draw()
     }
 
     func syncViewport() {
@@ -777,6 +780,10 @@ extension CanvasNSView {
         view.layer?.backgroundColor = CGColor(srgbRed: 0x5F / 255.0, green: 0x5F / 255.0, blue: 0x5F / 255.0, alpha: 1)
         let renderer = host.renderer
         renderer.needsDraw = { [weak view] in view?.scheduleDraw() }
+        renderer.presentSelection = { [weak view] in
+            guard let view, view.window?.isVisible == true, !view.inLiveResize else { return }
+            view.drawIfScheduled()
+        }
         return view
     }
 }

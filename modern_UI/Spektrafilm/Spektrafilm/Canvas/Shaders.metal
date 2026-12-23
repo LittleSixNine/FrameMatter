@@ -1004,3 +1004,18 @@ kernel void outputTransform(texture2d<float, access::read>  src [[texture(0)]],
 
     dst.write(float4(enc, 1.0f), gid);
 }
+
+// Session input is top-row-first packed float RGB, with no display transform.
+// Reduce only whole power-of-two blocks. Core Image does the fractional fit.
+kernel void presetLinearBlocks(const device packed_float3 *src [[buffer(0)]],
+                               device float4 *dst [[buffer(1)]],
+                               constant uint2 &layout [[buffer(2)]],
+                               uint2 p [[thread_position_in_grid]]) {
+    uint step = layout.y;
+    uint start = (p.y * layout.x + p.x) * step;
+    float3 sum = 0;
+    for (uint y = 0; y < step; ++y)
+        for (uint x = 0; x < step; ++x)
+            sum += float3(src[start + y * layout.x + x]);
+    dst[p.y * (layout.x / step) + p.x] = float4(sum / float(step * step), 1);
+}

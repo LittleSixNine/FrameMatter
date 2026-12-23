@@ -604,6 +604,7 @@ public:
         return BufferRef(this, new Buffer{mtl, bytes, 1, false, true});
     }
 
+    void* metal_buffer(Buffer* b) const override { return b->mtl; }
     void* contents(Buffer* b) override { return b->mtl->contents(); }
     size_t size_bytes(Buffer* b) const override { return b->bytes; }
 

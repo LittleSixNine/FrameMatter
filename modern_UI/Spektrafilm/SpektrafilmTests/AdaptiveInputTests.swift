@@ -1,4 +1,5 @@
 import CoreImage
+import Metal
 import XCTest
 
 @MainActor
@@ -180,6 +181,67 @@ final class AdaptiveInputTests: XCTestCase {
         XCTAssertTrue(Session(clipboardDefaults: defaults).clipboardGroups.contains(.rawInterpretation))
     }
 
+    func testCancelledDevelopStopsBeforeVisionAndFullFrame() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            // A cancelled stage must stop before it even inspects the image.
+            XCTAssertThrowsError(try DecodeLifetime().faceEvidence(display: .empty(), key: "cancel")) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+            XCTAssertThrowsError(try ImageDecoder.engineFrame(from: CIImage.empty(), device: device)) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+        }
+        try await task.value
+    }
+
+    func testFaceReuseRequiresSameFileDecodeDetectorCropAndDisplayExtent() throws {
+        let cache = FaceEvidenceCache()
+        var calls = 0
+        let url = URL(fileURLWithPath: "/test/a.arw")
+        func meter(_ source: String = "version1", settings: DecodeSettings = DecodeSettings(),
+                   domain: String = "vision1;whole", width: Int = 64, file: URL? = nil) throws {
+            let decode = DecodeKey(url: file ?? url, settings: settings)
+            let rect = CGRect(x: 0, y: 0, width: width, height: 48)
+            _ = try cache.evidence(for: decode, source: source, domain: domain, extent: rect) {
+                calls += 1
+                return FrameFaceDetector.Evidence(width: width, height: 48, faces: [])
+            }
+        }
+        try meter()
+        try meter()
+        XCTAssertEqual(calls, 1, "a successful no-face result is reusable too")
+        var custom = DecodeSettings()
+        custom.whiteBalance = .custom
+        try meter(settings: custom)
+        try meter("version2")
+        try meter(domain: "vision2;whole")
+        try meter(domain: "vision1;crop")
+        try meter(width: 48)
+        try meter(file: url.deletingLastPathComponent().appending(path: "b.arw"))
+        XCTAssertEqual(calls, 7)
+        try meter(url.path)
+        try meter(url.path)
+        let pair = url.appendingPathExtension(HalfFramePair.fileExtension)
+        try meter(file: pair)
+        try meter(file: pair)
+        XCTAssertEqual(calls, 11, "unversioned files and composites must bypass the cache")
+    }
+
+    func testFailedFaceDetectionCannotReplaceAValidRetry() throws {
+        let cache = FaceEvidenceCache()
+        let decode = DecodeKey(url: URL(fileURLWithPath: "/test/a.arw"), settings: DecodeSettings())
+        let extent = CGRect(x: 0, y: 0, width: 64, height: 48)
+        XCTAssertThrowsError(try cache.evidence(for: decode, source: "v1", domain: "whole", extent: extent) {
+            throw CancellationError()
+        })
+        let result = try cache.evidence(for: decode, source: "v1", domain: "whole", extent: extent) {
+            FrameFaceDetector.Evidence(width: 64, height: 48, faces: [])
+        }
+        XCTAssertEqual(result.width, 64)
+    }
+
     func testSuccessfulNoFaceEvidenceAndPerDecodeCache() throws {
         let solid = CIImage(color: CIColor(red: 0.2, green: 0.2, blue: 0.2))
             .cropped(to: CGRect(x: 0, y: 0, width: 64, height: 48))
@@ -191,6 +253,15 @@ final class AdaptiveInputTests: XCTestCase {
         XCTAssertEqual(json["detector"] as? String, FrameFaceDetector.identity)
         XCTAssertEqual((json["faces"] as? [[String: Any]])?.count, 0)
         // A hit must not invoke Vision or try to render another image.
+        XCTAssertEqual(try lifetime.faceEvidence(display: CIImage.empty(), key: "same-domain"), evidence)
+        // A preset using the same crop only needs dimensions for the smaller
+        // engine input. Empty display would fail if it tried to run Vision again.
+        let preview = try lifetime.faceEvidence(display: CIImage.empty(), key: "same-domain",
+                                                frameExtent: CGRect(x: 0, y: 0, width: 32, height: 24))
+        let small = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(preview.utf8)) as? [String: Any])
+        XCTAssertEqual(small["width"] as? Int, 32)
+        XCTAssertEqual(small["height"] as? Int, 24)
+        XCTAssertEqual((small["faces"] as? [[String: Any]])?.count, 0)
         XCTAssertEqual(try lifetime.faceEvidence(display: CIImage.empty(), key: "same-domain"), evidence)
         XCTAssertThrowsError(try lifetime.faceEvidence(display: CIImage.empty(), key: "changed-domain"))
         XCTAssertThrowsError(try DecodeLifetime().faceEvidence(display: CIImage.empty(), key: "same-domain"))

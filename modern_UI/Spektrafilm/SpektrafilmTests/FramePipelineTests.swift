@@ -44,6 +44,28 @@ final class FramePipelineTests: XCTestCase {
         func exit() { lock.withLock { active -= 1 } }
     }
 
+    func testCancellingPreparationReachesWorkerBeforeNextStage() async throws {
+        let started = expectation(description: "first stage running")
+        let proceed = DispatchSemaphore(value: 0)
+        let nextStage = LockedFlag()
+        let owner = Task {
+            try await ImageDecoder.prepare {
+                started.fulfill()
+                _ = proceed.wait(timeout: .now() + 5)
+                try Task.checkCancellation()
+                nextStage.setTrue()
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
+        owner.cancel()
+        proceed.signal()
+        do {
+            try await owner.value
+            XCTFail("cancelled preparation returned a result")
+        } catch is CancellationError {}
+        XCTAssertFalse(nextStage.isSet)
+    }
+
     /// A job whose generation was superseded before it started never runs its
     /// body: the first checkpoint throws, `jobsSkipped` counts it, and the
     /// caller sees `CancellationError` rather than a result.

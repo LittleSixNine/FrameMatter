@@ -300,6 +300,8 @@ public:
     // the caller reuses or frees the memory the moment it gets control back.
     virtual BufferRef borrow(void* mtl_buffer, size_t bytes, std::string& error) = 0;
 
+    // Borrowed, never transferred. Non-Metal backends do not expose a handle.
+    virtual void* metal_buffer(Buffer*) const { return nullptr; }
     virtual void* contents(Buffer* b) = 0;
     virtual size_t size_bytes(Buffer* b) const = 0;
 

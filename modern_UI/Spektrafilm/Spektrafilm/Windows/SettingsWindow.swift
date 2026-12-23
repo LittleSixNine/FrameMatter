@@ -26,6 +26,8 @@ struct SettingsWindow: View {
     @State private var target: PreferenceSection?
     @State private var pending: SettingsAction?
     @State private var positions: [SettingsPage: ScrollPosition] = [:]
+    @AppStorage(PresetCardDisk.preference) private var cardLimit = PresetCardDisk.defaultGB
+    @State private var cardUsage: (used: UInt64, cap: UInt64)?
     @State private var cacheMessage: String?
     @State private var clearing = false
 
@@ -221,7 +223,9 @@ struct SettingsWindow: View {
             Task {
                 defer { clearing = false }
                 do {
-                    let released = try await session.clearDiskCacheNow()
+                    var released = try await session.clearDiskCacheNow()
+                    released += try await PresetCardDisk.shared.clear()
+                    cardUsage = try await PresetCardDisk.shared.usage(limit: cardLimit)
                     cacheMessage = L("Cleared \(bytes(released))", zh: "已清理 \(bytes(released)) 缓存")
                 } catch { cacheMessage = error.localizedDescription }
             }
@@ -267,6 +271,8 @@ struct SettingsWindow: View {
                 diagnostics.memoryCapMegabytes = Diagnostics.defaultMemoryCapMB
                 diagnostics.allowOverReserve = false
                 diagnostics.diskCacheCapMegabytes = Diagnostics.defaultDiskCacheCapMB
+                cardLimit = PresetCardDisk.defaultGB
+                Task { _ = try? await PresetCardDisk.shared.usage(limit: cardLimit) }
             case .diagnostics:
                 diagnostics.includeFileNamesInBundle = false
                 diagnostics.perNodeGPUTimings = false
@@ -489,6 +495,19 @@ struct SettingsWindow: View {
                 }
                 caption(L("Speeds up reopening photos. Cleared entries rebuild on demand. Originals and edits are kept.", zh: Self.zh[Diagnostics.diskCacheCapNote] ?? ""))
                 Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
+                intRow(L("Preset preview limit", zh: "预设预览上限"), cardLimit, "GB", PresetCardDisk.range) {
+                    cardLimit = $0
+                }
+                .task(id: cardLimit) {
+                    let usage = try? await PresetCardDisk.shared.usage(limit: cardLimit)
+                    if !Task.isCancelled { cardUsage = usage }
+                }
+                if let cardUsage {
+                    readout(L("Preset previews", zh: "预设预览已用"), "\(bytes(cardUsage.used)) / \(bytes(cardUsage.cap))")
+                }
+                caption(L("Separate budget. Uses space on demand and shrinks when disk space is low.",
+                          zh: "预设预览单独计量，按需占用。磁盘剩余空间不足时，实际上限会自动降低。"))
+                Divider().overlay(Theme.plotGrid).padding(.vertical, 4)
                 labelled(L("Location", zh: "位置")) {
                     Text(Session.diskCacheRoot.path)
                         .font(.system(size: 13)).foregroundStyle(Theme.text)
@@ -506,11 +525,11 @@ struct SettingsWindow: View {
                     }
                     .buttonStyle(.bordered).font(.system(size: 13))
                     Button(L("Empty cache…", zh: "清空缓存…"), role: .destructive) {
-                        pending = .cache(session.diskCacheBytes)
+                        pending = .cache(session.diskCacheBytes + (cardUsage?.used ?? 0))
                     }
                     .buttonStyle(.bordered).font(.system(size: 13))
-                    .disabled(!session.hasDiskCache || clearing || session.diskCacheBytes == 0)
-                    .help(L("Deletes every cached decode and print. Nothing of yours is in it.", zh: "删除所有缓存的解码与印放结果。其中没有任何你的作品。"))
+                    .disabled(clearing || (session.diskCacheBytes == 0 && (cardUsage?.used ?? 0) == 0))
+                    .help(L("Deletes every cached decode, print and preset preview. Nothing of yours is in it.", zh: "删除所有缓存的解码、印放结果与预设预览。其中没有任何你的作品。"))
                     Spacer()
                 }
                 .padding(.top, 2)
@@ -910,7 +929,7 @@ enum PreferenceSection: CaseIterable {
         case .covers: (.covers,"Cover selection","封面选择","第二版 默认 自定义 品牌 artwork alternate")
         case .preview: (.memory,"Interactive preview","交互预览","快速相纸预览 分辨率 渲染 画质 清晰度 fast stock resolution")
         case .memory: (.memory,"Memory","内存","占用 可用 工作集上限 预留 允许超出预留 不限制 RAM reserve unlimited")
-        case .disk: (.memory,"Disk cache","磁盘缓存","空间 硬盘 清空缓存 清理 位置 容量 上限 storage clear limit")
+        case .disk: (.memory,"Disk cache","磁盘缓存","预设预览 空间 硬盘 清空缓存 清理 位置 容量 上限 storage clear limit")
         case .agents: (.agents,"Agent access","智能体访问","访问权限 编辑权限 导出权限 命令行 安装 自动化 Codex Claude MCP CLI tools")
         case .bundle: (.diagnostics,"Diagnostic bundle","诊断包","保存诊断包 包含图像文件名 隐私 privacy filename")
         case .machine: (.diagnostics,"Session","本次会话","引擎 渲染核心 日志文件 上次会话 错误 engine error")

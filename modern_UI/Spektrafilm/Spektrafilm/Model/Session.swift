@@ -1101,7 +1101,39 @@ final class Session: CanvasHost {
         let source: String
         let decode: DecodeSettings
     }
+    // Only borrow a matching single-photo decode. As-shot ignores the two
+    // display values filled in after the camera metadata becomes available.
+    func presetDecode(for url: URL, settings: DecodeSettings) -> DecodedImage? {
+        guard !decodeIsStale, selection == url, !HalfFramePair.isPair(url),
+              decodeResidency.key?.url == url, let input = decodedPrintInput,
+              input.source == CacheKey.sourceIdentity(for: url) else { return nil }
+        var actual = input.decode
+        if actual.whiteBalance == .asShot {
+            actual.temperature = settings.temperature
+            actual.tint = settings.tint
+        }
+        return actual == settings ? decoded : nil
+    }
+
+    func presetLinearSource(for url: URL, decoded image: DecodedImage, settings: Sidecar) async -> EngineFrame? {
+        // The engine drops alpha. Only a whole, unwarped RAW can be borrowed
+        // here without reapplying crop, orientation or composite operations.
+        guard image.isRAW, settings.renderDecode.perspective.isNeutral,
+              let id = serviceSessionID, pair == nil, engineFraming == nil,
+              !params.cutsFrame, !params.doubleExposure.active,
+              !settings.params.cutsFrame, !settings.params.doubleExposure.active,
+              let input = enginePrintInput, let current = decodedPrintInput,
+              input.source == current.source, input.decode == current.decode,
+              presetDecode(for: url, settings: settings.renderDecode)?.lifetime === image.lifetime,
+              image.linear.extent.origin == .zero, image.linear.extent.size == image.pixelSize,
+              let source = await client.linearSource(sessionID: id),
+              serviceSessionID == id, decoded?.lifetime === image.lifetime,
+              CGSize(width: source.width, height: source.height) == image.pixelSize else { return nil }
+        return source
+    }
+
     private var decodedPrintInput: PrintInput?
+    @ObservationIgnored private var faceEvidenceCache = FaceEvidenceCache()
     private var enginePrintInput: PrintInput?
     private var engineHasFaceEvidence = false
 
@@ -1452,6 +1484,7 @@ final class Session: CanvasHost {
 
     /// Awaited before the first `open`. Nil once boot has been paid.
     private var bootTask: Task<Void, Never>?
+    @ObservationIgnored private var projectRelease: Task<Void, Never>?
     /// What `warm_up` cost, for the open-path log.
     private var warmUpMs: Double?
 
@@ -1612,6 +1645,8 @@ final class Session: CanvasHost {
         renderer.dropFullRender()
         renderer.setLive(nil)
         renderer.original = nil
+        renderer.releaseFrameStorage()
+        pairLastRender = nil
         cancelNativeOriginal()
         decodedGeneration = 0
         scheduler.invalidate()
@@ -1774,7 +1809,11 @@ final class Session: CanvasHost {
             return
         }
         if !picked.contains(url) { picked = [url] }
+        let previous = selection
         select(url)
+        if previous != url, selection == url, renderer.live != nil {
+            renderer.presentSelection?()
+        }
     }
 
     func endMultiSelection() {
@@ -1820,13 +1859,17 @@ final class Session: CanvasHost {
 
     func select(_ url: URL) {
         if let projects, projects.active == nil || !frames.contains(where: { $0.id == url }) { return }
-        do { _ = try checkedProjectEdit(for: url) }
+        let checked: Sidecar?
+        do { checked = try checkedProjectEdit(for: url) }
         catch { projects?.message = error.localizedDescription; return }
         guard url != selection || decoded == nil else { return }
+        let sameFrame = url == selection
         guard flushSave() || projects == nil else { return }
+        let saved = projects == nil || sameFrame ? loadEdit(for: url) : checked
         renderer.store.dropIdleScratch()
         if let leaving = selection, leaving != url {
             enqueuePrintWriteback(for: leaving)
+            renderer.store.dropFullRender()
         }
         reopenTask?.cancel(); reopenTask = nil
         loadTask?.cancel()
@@ -1857,7 +1900,6 @@ final class Session: CanvasHost {
         developTask?.cancel(); developTask = nil
         renderer.dropFullRender()
         activeDevelopPresetID = nil
-        let saved = loadEdit(for: url)
         sidecar = saved ?? Sidecar.newPhoto
         lastSynced[url] = saved
         // The file this frame's edits live in: from here on, a write made
@@ -1869,7 +1911,10 @@ final class Session: CanvasHost {
         // frame would open onto its bare decode. Nothing else saves `.stale`.
         if sidecar.state == .stale { wantsDevelop = true }
         adoptPair(for: url)
-        exif = EXIFReadout.read(pair?.left?.url ?? url)
+        // The same identity check that admits the preview also covers its
+        // shooting data. Resolve this before seeding the film edge.
+        let source = residentDisplay(for: url, settings: sidecar.renderDecode)
+        exif = source?.exif ?? EXIFReadout.read(pair?.left?.url ?? url)
         seedFilmEdge(for: url)
         resolveFilmEdge()
         pushLayer2(sidecar.adjustments)
@@ -1899,16 +1944,17 @@ final class Session: CanvasHost {
                 renderer.store.invalidatePrint(for: url)
             }
         }
+        displaySourceSize = source?.sourceSize
         if let cached = renderer.store.print(for: url) {
             printOnCanvas = url
             renderer.setLive(cached, logical: printLogicalSize(for: cached, params: sidecar.params, frame: nativeSourceSize)
                              ?? CGSize(width: cached.width, height: cached.height)); previewSoft = true
-        } else if let src = renderer.store.source(for: url) {
-            renderer.setLive(src, logical: nativeSourceSize ?? CGSize(width: src.width, height: src.height)); previewSoft = true
+        } else if let source {
+            renderer.setLive(source.texture, logical: source.sourceSize); previewSoft = true
         } else {
             renderer.setLive(nil)
         }
-        renderer.original = renderer.store.source(for: url)
+        renderer.original = source?.texture
         cancelNativeOriginal()
         decodedGeneration = 0
         scheduler.invalidate()
@@ -2226,7 +2272,7 @@ final class Session: CanvasHost {
 
     /// Resolve a finished print from disk without decoding or opening the
     /// engine. Layer 2 and geometry are applied at draw time, so the stored
-    /// bytes are the same live/full engine output the canvas would otherwise
+    /// bytes are the same live engine output the canvas would otherwise
     /// wait to recompute.
     var afterPrintLookupForTesting: (() -> Void)?
 
@@ -2243,25 +2289,28 @@ final class Session: CanvasHost {
               !Task.isCancelled, selection == url,
               payload.kind == .printLive,
               payload.format == "rgba16Unorm",
-              let texture = renderer.store.uploadRGBA16(
-                  data: payload.data, width: payload.width, height: payload.height
-              ) else { return nil }
+              let texture = await renderer.store.uploadPreview(payload).texture,
+              !Task.isCancelled, selection == url else { return nil }
         return (texture,
                 CGSize(width: payload.sourceWidth, height: payload.sourceHeight),
                 payload.costMs,
                 key)
     }
 
-    /// Resolve a display picture without constructing a `DecodedImage`.
-    ///
-    /// The disk entry is deliberately RGBA-only. It may be drawn and compared,
-    /// but it is not allowed to satisfy `decoded`, the engine input, or the
-    /// white-balance sampler.
-    func displayPicture(for url: URL, settings: DecodeSettings) async -> DisplayPicture? {
-        let key = DecodeKey(url: url, settings: settings)
-        if decodeResidency.contains(key), let d = decoded,
-           let texture = renderer.store.source(for: url) {
-            return DisplayPicture(texture: texture, sourceSize: d.pixelSize, costMs: 0)
+    // The decoded CIImages have a single owner. The small display copy survives
+    // a frame switch, but only for the exact file, settings and preview tier.
+    private func residentDisplay(for url: URL, settings: DecodeSettings) -> DisplayPicture? {
+        guard pair == nil, let version = diagnostics.engineVersion,
+              renderer.store.source(for: url) != nil else { return nil }
+        let key = Self.displayCacheKey(url: url, settings: settings, previewLongEdge: previewLongEdge,
+                                       engineVersion: version)
+        return renderer.store.source(for: url, matching: key)
+    }
+
+    private func displayPicture(for url: URL, settings: DecodeSettings) async -> DisplayPicture? {
+        if let hit = residentDisplay(for: url, settings: settings) {
+            lastDisplayCacheMiss = nil
+            return hit
         }
         guard let diskCache else { return noteDisplayMiss(.noStore, url: url) }
         guard let engineVersion = diagnostics.engineVersion else {
@@ -2277,18 +2326,20 @@ final class Session: CanvasHost {
         let payload: DiskCachePayload?
         do { payload = try await diskCache.load(cacheKey) }
         catch { return noteDisplayMiss(.lookupFailed, url: url, error: error) }
+        guard !Task.isCancelled, selection == url, settings == sidecar.renderDecode else { return nil }
         guard let payload else { return noteDisplayMiss(.noEntry, url: url) }
         guard payload.kind == .decode else { return noteDisplayMiss(.wrongKind, url: url) }
         guard payload.format == "rgba16Unorm" else { return noteDisplayMiss(.wrongFormat, url: url) }
-        guard let texture = renderer.store.uploadRGBA16(
-            data: payload.data, width: payload.width, height: payload.height
-        ) else { return noteDisplayMiss(.uploadFailed, url: url) }
+        let uploaded = await renderer.store.uploadPreview(payload)
+        guard !Task.isCancelled, selection == url, settings == sidecar.renderDecode,
+              cacheKey == Self.displayCacheKey(url: url, settings: settings, previewLongEdge: previewLongEdge,
+                                               engineVersion: engineVersion) else { return nil }
+        guard let texture = uploaded.texture else { return noteDisplayMiss(.uploadFailed, url: url) }
         lastDisplayCacheMiss = nil
-        return DisplayPicture(
-            texture: texture,
-            sourceSize: CGSize(width: payload.sourceWidth, height: payload.sourceHeight),
-            costMs: Date().timeIntervalSince(started) * 1000
-        )
+        let size = CGSize(width: payload.sourceWidth, height: payload.sourceHeight)
+        let cost = Date().timeIntervalSince(started) * 1000
+        renderer.store.setSource(texture, for: url, costMs: cost, cacheKey: cacheKey, sourceSize: size, exif: exif)
+        return DisplayPicture(texture: texture, sourceSize: size, costMs: cost)
     }
 
     /// Record why the display cache did not answer, and return the `nil` the
@@ -2346,15 +2397,19 @@ final class Session: CanvasHost {
             guard !Task.isCancelled, selection == url else { return }
             sourceLongEdge = max(picture.sourceSize.width, picture.sourceSize.height)
             displaySourceSize = picture.sourceSize
-            renderer.store.setPrint(
-                picture.texture, stamp: Self.printStamp(sidecar.params), for: url,
-                costMs: picture.costMs, cacheKey: picture.key,
-                sourceWidth: Int(picture.sourceSize.width.rounded()),
-                sourceHeight: Int(picture.sourceSize.height.rounded())
-            )
+            if renderer.store.print(for: url) !== picture.texture {
+                renderer.store.setPrint(
+                    picture.texture, stamp: Self.printStamp(sidecar.params), for: url,
+                    costMs: picture.costMs, cacheKey: picture.key,
+                    sourceWidth: Int(picture.sourceSize.width.rounded()),
+                    sourceHeight: Int(picture.sourceSize.height.rounded()), restored: true
+                )
+            }
             printOnCanvas = url
-            renderer.setLive(picture.texture, logical: printLogicalSize(for: picture.texture, params: sidecar.params,
-                                                                        frame: picture.sourceSize))
+            let logical = printLogicalSize(for: picture.texture, params: sidecar.params, frame: picture.sourceSize)
+            if renderer.live !== picture.texture || renderer.sourceSize != logical {
+                renderer.setLive(picture.texture, logical: logical)
+            }
             previewSoft = false
             if loadingGeneration == generation { loadingGeneration = nil }
             clock.lap("print-cache")
@@ -2365,10 +2420,10 @@ final class Session: CanvasHost {
             if let display = await displayPicture(for: url, settings: settings) {
                 guard !Task.isCancelled, selection == url else { return }
                 displaySourceSize = display.sourceSize
-                renderer.store.setSource(display.texture, for: url, costMs: display.costMs)
-                renderer.original = display.texture
+                if renderer.original !== display.texture { renderer.original = display.texture }
                 clock.lap("original")
             }
+            guard !Task.isCancelled, selection == url else { return }
             noteOpen(clock, url: url, mode: "print-cache", pixels: picture.sourceSize)
             status = "\(url.lastPathComponent)  ·  restored print"
             return
@@ -2384,9 +2439,8 @@ final class Session: CanvasHost {
             displayCacheHitCount += 1
             sourceLongEdge = max(picture.sourceSize.width, picture.sourceSize.height)
             displaySourceSize = picture.sourceSize
-            renderer.store.setSource(picture.texture, for: url, costMs: picture.costMs)
-            renderer.original = picture.texture
-            if renderer.store.print(for: url) == nil, !holdsFilmCanvas {
+            if renderer.original !== picture.texture { renderer.original = picture.texture }
+            if renderer.live !== picture.texture, renderer.store.print(for: url) == nil, !holdsFilmCanvas {
                 renderer.setLive(picture.texture, logical: picture.sourceSize)
                 previewSoft = true
             }
@@ -2398,6 +2452,7 @@ final class Session: CanvasHost {
         // Decode and preview, and then the frame is *on the canvas* — that is
         // the whole of an open. The develop is `develop(_:_:clock:)`, below,
         // and it runs only if it has been asked for (`wantsDevelop`).
+        guard !Task.isCancelled, selection == url else { return }
         let decodedImage: DecodedImage?
         decodeCount += 1
         if FeatureFlags.framePipeline {
@@ -2422,9 +2477,15 @@ final class Session: CanvasHost {
             noteOpen(clock, url: url, mode: "superseded", pixels: nil)
             return
         }
+        // Developing a cached photo still needs a real linear decode, but the
+        // display pass would render the same immutable RGBA preview twice.
+        let cached = residentDisplay(for: url, settings: settings)
+        let reused = cached?.sourceSize == d.pixelSize && edge == previewLongEdge ? cached?.texture : nil
         let lease = DecodeLease(d)
         let preview: TextureBox
-        if FeatureFlags.framePipeline {
+        if let reused {
+            preview = TextureBox(reused)
+        } else if FeatureFlags.framePipeline {
             preview = (try? await withTaskCancellationHandler {
                 try await pipeline.run(generation: generation) { checkpoint in
                     try checkpoint()
@@ -2443,7 +2504,9 @@ final class Session: CanvasHost {
             lease.release()
         }
         clock.lap("preview-texture")
-        guard !Task.isCancelled, selection == url else {
+        // The next input edit may still be in its debounce. Never stamp the
+        // previous pixels with those new settings, even for the same URL.
+        guard !Task.isCancelled, selection == url, settings == sidecar.renderDecode else {
             noteOpen(clock, url: url, mode: "superseded", pixels: nil)
             return
         }
@@ -2454,6 +2517,7 @@ final class Session: CanvasHost {
             sidecar.decode.tint = tn
         }
         let key = DecodeKey(url: url, settings: sidecar.renderDecode)
+        d.lifetime.shareFaceEvidence(in: faceEvidenceCache, for: key, source: printInput.source)
         decodeResidency.adopt(d, for: key)
         decodedPrintInput = printInput
         decodedGeneration = generation
@@ -2467,25 +2531,24 @@ final class Session: CanvasHost {
         // whatever the *last* frame's aspect was.
         recomputeFilmFormat(beforeOpen: true)
         sampleMemory("decode")
-        var diskWrite: (key: CacheKey, data: Data, width: Int, height: Int,
-                        sourceWidth: Int, sourceHeight: Int, costMs: Double)?
+        var diskWrite: (key: CacheKey, picture: DisplayPicture)?
         if let tex = preview.texture, !Task.isCancelled, selection == url {
-            renderer.store.setSource(tex, for: url, costMs: clock.totalMs())
-            renderer.original = tex
+            if reused == nil {
+                let cacheKey = Self.displayCacheKey(
+                    url: url, settings: sidecar.renderDecode, previewLongEdge: edge,
+                    engineVersion: diagnostics.engineVersion ?? "unknown"
+                )
+                if cacheKey.sourceIdentity == printInput.source {
+                    let picture = DisplayPicture(texture: tex, sourceSize: d.pixelSize, costMs: clock.totalMs())
+                    renderer.store.setSource(tex, for: url, costMs: picture.costMs,
+                                             cacheKey: cacheKey, sourceSize: d.pixelSize, exif: exif)
+                    diskWrite = (cacheKey, picture)
+                }
+            }
+            if renderer.original !== tex { renderer.original = tex }
             if renderer.store.print(for: url) == nil, !holdsFilmCanvas {
                 renderer.setLive(tex, logical: d.pixelSize)
                 previewSoft = true
-            }
-            if diskCache != nil {
-                let cacheKey = Self.displayCacheKey(
-                    url: url,
-                    settings: sidecar.renderDecode,
-                    previewLongEdge: edge,
-                    engineVersion: diagnostics.engineVersion ?? "unknown"
-                )
-                diskWrite = (cacheKey, tex.rgba16Bytes(), tex.width, tex.height,
-                             Int(d.pixelSize.width.rounded()),
-                             Int(d.pixelSize.height.rounded()), clock.totalMs())
             }
         }
         // Native original is deferred until evidence says it is useful: this
@@ -2494,16 +2557,8 @@ final class Session: CanvasHost {
         if !wantsDevelop, loadingGeneration == generation { loadingGeneration = nil }
         requestNativeOriginal(trigger: "idle_delay")
         if let diskCache, let diskWrite {
-            try? await diskCache.store(
-                key: diskWrite.key,
-                data: diskWrite.data,
-                width: diskWrite.width,
-                height: diskWrite.height,
-                sourceWidth: diskWrite.sourceWidth,
-                sourceHeight: diskWrite.sourceHeight,
-                format: "rgba16Unorm",
-                costMs: diskWrite.costMs
-            )
+            try? await diskCache.storePreview(diskWrite.picture, key: diskWrite.key)
+            guard !Task.isCancelled, selection == url else { return }
         }
         guard wantsDevelop else {
             clock.lap("decode-only")
@@ -2544,7 +2599,7 @@ final class Session: CanvasHost {
     /// sampling, neutral picking, export — comes through here and turns the
     /// preview-only landing into a real decode.
     func ensureDecoded() async -> DecodedImage? {
-        guard let url = selection else { return nil }
+        guard !Task.isCancelled, let url = selection else { return nil }
         // Explicit develop/export/Agent edits must join the latest debounced decode edit.
         while let reopen = reopenTask {
             await reopen.value
@@ -2558,7 +2613,7 @@ final class Session: CanvasHost {
             }
             guard let load = loadTask else { break }
             await load.value
-            guard selection == url else { return nil }
+            guard !Task.isCancelled, selection == url else { return nil }
             if !decodeIsStale, decodeResidency.key?.url == url, let image = decoded {
                 return image
             }
@@ -2573,7 +2628,7 @@ final class Session: CanvasHost {
         let task = Task { await load(url, generation: generation, requiresDecode: true) }
         loadTask = task
         await task.value
-        guard selection == url, !decodeIsStale,
+        guard !Task.isCancelled, selection == url, !decodeIsStale,
               decodeResidency.key?.url == url else { return nil }
         return decoded
     }
@@ -2607,10 +2662,10 @@ final class Session: CanvasHost {
         // waits for that one instead. It terminates because a load is only
         // superseded by a newer load — which this then waits on — and every
         // iteration awaits a task that is already cancelled or will finish.
+        guard !Task.isCancelled, let url = selection else { return nil }
         wantsDevelop = true
-        guard let url = selection else { return nil }
         while selection == url, !Task.isCancelled {
-            guard await ensureDecoded() != nil else { return nil }
+            guard await ensureDecoded() != nil, !Task.isCancelled, selection == url else { return nil }
             if let sid = serviceSessionID {
                 if engineFraming != wantedEngineFraming || (params.needsFaceEvidence && !engineHasFaceEvidence) {
                     releaseEngineFrame()
@@ -2671,7 +2726,8 @@ final class Session: CanvasHost {
             return
         }
         let exposureID = exposureReopenID
-        Task {
+        Task { [selection] in
+            guard self.selection == selection else { return }
             await ensureDeveloped()
             if let exposureID, exposureReopenID == exposureID { exposureReopenID = nil }
         }
@@ -2707,6 +2763,7 @@ final class Session: CanvasHost {
     private func openInService(_ d: DecodedImage, for url: URL, clock: LoadClock) async -> String? {
         let clock = clock
         await awaitBoot(clock)
+        await projectRelease?.value
         guard isCurrentDecode(d, for: url) else { return nil }
         if serviceBlocked != nil { status = serviceBlocked!; return nil }
         // §11.5, before the engine takes the frame on: what this is expected to
@@ -2756,13 +2813,13 @@ final class Session: CanvasHost {
                     return try d.lifetime.faceEvidence(display: display, key: faceKey)
                 }
                 let doubleExposure = params.doubleExposure
-                var frame = try await Task.detached(priority: .userInitiated) {
+                var frame = try await ImageDecoder.prepare {
                     var image = Session.engineImage(d.linear, size: d.pixelSize, cut: cut)
                     if let stops, let layout { image = PairComposer.exposed(image, layout: layout, stops: stops) }
                     image = try doubleExposure.compose(image)
                     let faces = needsFaces ? try makeFaces() : nil
                     return try ImageDecoder.engineFrame(from: image, device: device, facesJSON: faces)
-                }.value
+                }
                 clock.lap("frame")
                 guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
                 opened = sidecar.params
@@ -2770,14 +2827,14 @@ final class Session: CanvasHost {
                 afterOpenDeltaForTesting?()
                 guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
                 if (opened.needsFaceEvidence || sidecar.params.needsFaceEvidence), frame.facesJSON == nil {
-                    frame.facesJSON = try await Task.detached(priority: .userInitiated, operation: makeFaces).value
+                    frame.facesJSON = try await ImageDecoder.prepare(makeFaces)
                     guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
                 }
                 r = try await client.open(frame, paramsDelta: delta)
                 guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
                 // An edit can land while open awaits the engine. Reuse the same buffer.
                 if sidecar.params.needsFaceEvidence, frame.facesJSON == nil {
-                    frame.facesJSON = try await Task.detached(priority: .userInitiated, operation: makeFaces).value
+                    frame.facesJSON = try await ImageDecoder.prepare(makeFaces)
                     guard isCurrentDecode(d, for: url), framing == wantedEngineFraming else { return nil }
                     opened = sidecar.params
                     r = try await client.open(frame, paramsDelta: Self.openDelta(sidecar: sidecar, previewLongEdge: previewLongEdge))
@@ -2862,6 +2919,7 @@ final class Session: CanvasHost {
         } catch is CancellationError {
             return nil
         } catch {
+            guard isCurrentDecode(d, for: url) else { return nil }
             noteFailure(error, operation: "develop", frame: url.lastPathComponent,
                         pixels: Int(d.pixelSize.width * d.pixelSize.height))
             // The status line keeps the *raw* text here, as it did before the
@@ -2931,19 +2989,26 @@ final class Session: CanvasHost {
         // Before the store takes it: whether this is the frame's first print
         // decides whether it is a memory boundary (§3).
         let firstPrint = renderer.store.print(for: url) == nil
+        // Only the first print in the editor gets a shorter settling period.
+        // Cache eviction during a slider drag must not make a print "first".
+        let initialPrint = printOnCanvas == nil && projects?.active != nil && decoded?.isRAW == true
+            && pair == nil && !batchExporting && !sidecar.params.doubleExposure.active
         let sourceSize = decoded?.pixelSize
         let native = r.tier == "full"
         let sourceWidth = sourceSize.map { Int($0.width.rounded()) }
         let sourceHeight = sourceSize.map { Int($0.height.rounded()) }
+        func cacheLivePrint() {
+            renderer.store.setPrint(tex, stamp: Self.printStamp(scheduler.sent), for: url,
+                costMs: r.elapsedMs + (openClock?.setupMs ?? 0), cacheKey: cacheKey,
+                sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+        }
         if native {
             renderer.store.setFullRender(tex, stamp: printStamp, costMs: r.elapsedMs,
                 cacheKey: residentPrintKey(for: url, params: scheduler.sent, tier: .full),
                 sourceWidth: sourceWidth, sourceHeight: sourceHeight, for: url)
             renderer.setFullRender(tex)
         } else {
-            renderer.store.setPrint(tex, stamp: Self.printStamp(scheduler.sent), for: url,
-                costMs: r.elapsedMs + (openClock?.setupMs ?? 0), cacheKey: cacheKey,
-                sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+            cacheLivePrint()
             // Nil keeps the logical size the decode established (D4).
             renderer.setLive(tex, logical: scheduler.sent.cutsFrame && !sidecar.noFilm
                              ? filmCanvasLogicalSize(for: tex, frame: nativeSourceSize) : nativeSourceSize)
@@ -2975,7 +3040,15 @@ final class Session: CanvasHost {
         updateThumbnail(url, from: sidecar.noFilm ? (renderer.original ?? tex) : tex)
         scheduleLatitudeRefresh()
         resolvePendingPlacement()
-        if firstPrint { sampleMemory("first_print") }
+        if firstPrint {
+            sampleMemory("first_print")
+            // Admission used the earlier engine.open sample. If the input
+            // buffers have since drained, give this same texture one more
+            // chance to reach disk on selection change, under the same limits.
+            if !native, cacheKey != nil, renderer.store.print(for: url) == nil {
+                cacheLivePrint()
+            }
+        }
         // The native render is the next step. A resident one made from
         // *different* parameters is no longer the print on screen, and showing
         // it would be showing a different film; one made from these parameters
@@ -3004,7 +3077,7 @@ final class Session: CanvasHost {
         } else {
             renderer.dropFullRender()
             renderer.store.dropFullRender()
-            scheduleFullRender(exposure: finishingExposure || exposureReopenID != nil)
+            scheduleFullRender(exposure: finishingExposure || exposureReopenID != nil, initial: initialPrint)
         }
     }
 
@@ -4256,7 +4329,7 @@ final class Session: CanvasHost {
     /// keeps a dragged slider from starting one per step; the generation is
     /// what keeps a slow render from landing on a frame or a grade the user
     /// has moved on from.
-    private func scheduleFullRender(exposure: Bool = false) {
+    private func scheduleFullRender(exposure: Bool = false, initial: Bool = false) {
         fullTask?.cancel()
         fullTask = nil
         fullPending = false
@@ -4265,42 +4338,29 @@ final class Session: CanvasHost {
         fullGeneration += 1
         let gen = fullGeneration
         exposureFullGeneration = exposure ? gen : nil
+        // Give a new selection a chance to supersede the initial preview.
+        // Subsequent edits and exposure gestures keep the usual 400 ms.
+        let delay = initial && !exposure ? 120 : Session.fullRenderDebounceMs
         fullTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(Session.fullRenderDebounceMs))
+            try? await Task.sleep(for: .milliseconds(delay))
             guard let self, !Task.isCancelled, gen == self.fullGeneration else { return }
             await self.renderFullRender(for: url, sessionID: sid, generation: gen)
             if self.exposureFullGeneration == gen { self.exposureFullGeneration = nil }
         }
     }
 
-    /// Hand a frame's finished print textures to the bounded disk writer.
-    /// This runs on leaving a frame; the current frame's live tier stays in
-    /// RAM because restoring it would cost more than its warm reprint.
+    /// Only the live tier is restored from disk. The native texture stays in
+    /// its single undo slot until we leave the frame or invalidate the print.
     private func enqueuePrintWriteback(for url: URL) {
-        guard let printWriteback else { return }
-        let live = renderer.store.printEntry(for: url)
-        let full = renderer.store.fullEntry(for: url)
+        guard let printWriteback, let live = renderer.store.takePendingPrint(for: url),
+              let key = live.cacheKey else { return }
         Task {
-            if let live, let key = live.cacheKey {
-                await printWriteback.enqueue(StagedPrint(
-                    key: key,
-                    texture: live.texture,
-                    sourceWidth: live.sourceWidth,
-                    sourceHeight: live.sourceHeight,
-                    costMs: live.costMs
-                ))
-            }
-            if let full, let key = full.cacheKey {
-                await printWriteback.enqueue(StagedPrint(
-                    key: key,
-                    texture: full.texture,
-                    sourceWidth: full.sourceWidth,
-                    sourceHeight: full.sourceHeight,
-                    costMs: full.costMs
-                ))
-            }
+            await printWriteback.enqueue(StagedPrint(
+                key: key, texture: live.texture, sourceWidth: live.sourceWidth,
+                sourceHeight: live.sourceHeight, costMs: live.costMs
+            ))
+            schedulePrintWriteback()
         }
-        schedulePrintWriteback()
     }
 
     /// Drain only when the current frame is settled. New work reschedules
@@ -4986,6 +5046,7 @@ struct DisplayPicture: @unchecked Sendable {
     let texture: MTLTexture
     let sourceSize: CGSize
     let costMs: Double
+    var exif: EXIFReadout?
 }
 
 /// Why a disk-cache lookup did not produce a picture.
@@ -5370,10 +5431,10 @@ extension Session {
                 let lifetime = canonical?.lifetime ?? d.lifetime
                 let faceKey = FrameFaceDetector.identity + ";canonical-pair;" + CacheKey.encodedConfiguration(hole.geometry)
                 pairMeterRuns += 1
-                let frame = try await Task.detached(priority: .userInitiated, operation: {
+                let frame = try await ImageDecoder.prepare {
                     let faces = needsFaces ? try lifetime.faceEvidence(display: display!, key: faceKey) : nil
                     return try ImageDecoder.engineFrame(from: image, device: device, facesJSON: faces)
-                }).value
+                }
                 guard isCurrentDecode(d, for: url) else { return nil }
                 let r = try await client.open(frame, paramsDelta: delta)
                 guard isCurrentDecode(d, for: url) else { return nil }
@@ -6327,6 +6388,7 @@ extension Session {
     }
 
     private func endProjectSession() {
+        faceEvidenceCache = FaceEvidenceCache()
         syncFailure = nil
         lastProjectSave = nil
         importNotice = nil
@@ -6343,6 +6405,13 @@ extension Session {
         if tool == .crop { cancelCrop() }
         endPointPreview()
         unloadSelection()
+        // The renderer no longer owns the picture, but the engine still holds
+        // the linear source, negatives and Metal pool. Serialize with a rapid
+        // reopen so a late stop can never tear down the next project's frame.
+        projectRelease = Task { [client, projectRelease] in
+            await projectRelease?.value
+            await client.stopIfHoldingFrame()
+        }
         frames = []
         picked = []
         frameStates = [:]

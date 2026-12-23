@@ -272,6 +272,10 @@ actor EngineClient {
 
 
 
+    func stopIfHoldingFrame() {
+        if session != nil { stop() }
+    }
+
     func stop() {
         releaseSession()
         if let engine { spk_engine_destroy(engine) }
@@ -637,6 +641,16 @@ actor EngineClient {
         let data = Data(json.utf8)
         do { return try JSONDecoder().decode(R.self, from: data) }
         catch { throw ClientError.badResponse(String(json.prefix(400))) }
+    }
+
+    // Acquire a strong Metal reference on the actor before another open can
+    // release the C session. No main-engine work is submitted by this call.
+    func linearSource(sessionID id: String) -> EngineFrame? {
+        guard sessionID == id, let session else { return nil }
+        let image = spk_session_linear_source(session)
+        guard let raw = image.buffer, image.channels == 3,
+              let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else { return nil }
+        return EngineFrame(buffer: buffer, width: Int(image.width), height: Int(image.height), channels: 3)
     }
 
     /// Open one frame: the engine borrows `frame`'s buffer for this call, runs

@@ -342,6 +342,40 @@ final class AdaptiveSessionTests: XCTestCase {
         await session.client.stop()
     }
 
+    func testQueuedPrintNeverStartsADevelopForTheNextPhoto() async throws {
+        let first = try image(), next = try image(gradient: true)
+        let session = Session()
+        session.open(urls: [first, next])
+        session.select(first)
+        try await wait { session.decoded != nil && !session.working }
+        session.requestPrint()
+        session.select(next)
+        try await wait { session.decoded?.sourceURL == next && !session.working }
+        XCTAssertNil(session.serviceSessionIDForExport)
+        XCTAssertEqual(session.rendersLanded, 0)
+        await session.client.stop()
+    }
+
+    func testCancellingOneWaiterKeepsTheSharedDevelopAlive() async throws {
+        let session = Session()
+        session.open(urls: [try image()])
+        try await wait { session.decoded != nil && !session.working }
+        let waiter = Task { await session.ensureDeveloped() }
+        var opens = 0
+        session.afterOpenDeltaForTesting = {
+            opens += 1
+            waiter.cancel()
+        }
+        let active = await session.ensureDeveloped()
+        let cancelled = await waiter.value
+        session.afterOpenDeltaForTesting = nil
+        XCTAssertNil(cancelled)
+        XCTAssertNotNil(active)
+        XCTAssertEqual(session.serviceSessionIDForExport, active)
+        XCTAssertEqual(opens, 1)
+        await session.client.stop()
+    }
+
     func testCancelledQueuedEngineOpenDoesNotRun() async throws {
         let source = try image()
         let decoded = try ImageDecoder.decode(source, settings: DecodeSettings())

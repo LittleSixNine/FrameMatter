@@ -239,6 +239,38 @@ final class EngineClientTests: XCTestCase {
         await client.stop()
     }
 
+    func testLinearSourceSurvivesSessionChangeAndPreservesRGBOrder() async throws {
+        let gpu = try device()
+        let client = EngineClient(device: gpu)
+        let original = try makeFrame(device: gpu)
+        let first = try await client.open(original, paramsDelta: nil)
+        let borrowed = await client.linearSource(sessionID: first.sessionID)
+        let source = try XCTUnwrap(borrowed)
+        XCTAssertEqual(source.channels, 3)
+        XCTAssertEqual(source.width, original.width)
+        XCTAssertEqual(source.height, original.height)
+        _ = try await client.open(try makeHighlightFrame(device: gpu), paramsDelta: nil)
+        let stale = await client.linearSource(sessionID: first.sessionID)
+        XCTAssertNil(stale)
+        await client.stop()
+
+        let input = original.buffer.contents().assumingMemoryBound(to: Float.self)
+        let rgb = source.buffer.contents().assumingMemoryBound(to: Float.self)
+        for i in [0, 1, original.width * original.height - 1] {
+            for c in 0..<3 { XCTAssertEqual(input[i * 4 + c], rgb[i * 3 + c]) }
+        }
+        XCTAssertNil(ImageDecoder.presetLinearImage(original, factor: 0.25))
+        XCTAssertNil(ImageDecoder.presetLinearImage(source, factor: 1))
+        let image = try XCTUnwrap(ImageDecoder.presetLinearImage(source, factor: 0.25))
+        let small = try ImageDecoder.engineFrame(from: image, device: gpu)
+        XCTAssertEqual(small.width, 32)
+        XCTAssertEqual(small.height, 24)
+        let pixels = small.buffer.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertLessThan(pixels[0], pixels[31 * 4])
+        XCTAssertLessThan(pixels[2], pixels[(23 * 32) * 4 + 2])
+        XCTAssertEqual(pixels[1], 0.3, accuracy: 0.001)
+    }
+
     func testOpenAndRenderProduceATexture() async throws {
         let frameSize = 96
         let gpu = try device()

@@ -42,7 +42,8 @@ struct FullRenderEntry: @unchecked Sendable {
     let sourceHeight: Int
 }
 
-private struct PrintRenderEntry: @unchecked Sendable {
+struct PrintRenderEntry: @unchecked Sendable {
+    var needsWriteback: Bool
     let texture: MTLTexture
     let stamp: String
     let costMs: Double
@@ -89,7 +90,7 @@ final class TextureStore: @unchecked Sendable {
     }
 
     let device: MTLDevice
-    private var sources: [URL: MTLTexture] = [:]
+    private var sources: [URL: (key: CacheKey?, picture: DisplayPicture)] = [:]
     private var prints: [URL: PrintRenderEntry] = [:]
     /// The frame's print at its **own** resolution — what the canvas settles
     /// on once an edit stops moving. One slot, current frame only: a 45 MP
@@ -120,17 +121,27 @@ final class TextureStore: @unchecked Sendable {
         self.arena = arena
     }
 
-    func source(for url: URL) -> MTLTexture? { lock.withLock { sources[url] } }
-    func print(for url: URL) -> MTLTexture? { lock.withLock { prints[url]?.texture } }
-    func printEntry(for url: URL) -> (texture: MTLTexture, stamp: String, costMs: Double,
-                                      cacheKey: CacheKey?, sourceWidth: Int,
-                                      sourceHeight: Int)? {
+    func source(for url: URL) -> MTLTexture? { lock.withLock { sources[url]?.picture.texture } }
+
+    func source(for url: URL, matching key: CacheKey) -> DisplayPicture? {
         lock.withLock {
-            guard let entry = prints[url] else { return nil }
-            return (entry.texture, entry.stamp, entry.costMs, entry.cacheKey,
-                    entry.sourceWidth, entry.sourceHeight)
+            guard let entry = sources[url], entry.key == key else { return nil }
+            touch(url)
+            return entry.picture
         }
     }
+
+    func print(for url: URL) -> MTLTexture? { lock.withLock { prints[url]?.texture } }
+    func printEntry(for url: URL) -> PrintRenderEntry? { lock.withLock { prints[url] } }
+
+    func takePendingPrint(for url: URL) -> PrintRenderEntry? {
+        lock.withLock {
+            guard let entry = prints[url], entry.needsWriteback else { return nil }
+            prints[url]?.needsWriteback = false
+            return entry
+        }
+    }
+
     func fullEntry(for url: URL) -> FullRenderEntry? {
         lock.withLock { full?.url == url ? full : nil }
     }
@@ -150,7 +161,8 @@ final class TextureStore: @unchecked Sendable {
     /// canvas still holds the texture. `evicted_mb` counts the dropped cache
     /// references; `MemorySampler`'s fresh free reading is what decides whether
     /// another batch is needed.
-    func setSource(_ t: MTLTexture, for url: URL, costMs: Double = 0) {
+    func setSource(_ t: MTLTexture, for url: URL, costMs: Double = 0,
+                   cacheKey: CacheKey? = nil, sourceSize: CGSize? = nil, exif: EXIFReadout? = nil) {
         lock.withLock {
             if let h = sourceHandles.removeValue(forKey: url) { arena.release(h) }
             let slot = HandleSlot()
@@ -164,7 +176,8 @@ final class TextureStore: @unchecked Sendable {
                 return
             }
             slot.handle = admitted
-            sources[url] = t
+            let size = sourceSize ?? CGSize(width: t.width, height: t.height)
+            sources[url] = (cacheKey, DisplayPicture(texture: t, sourceSize: size, costMs: costMs, exif: exif))
             sourceHandles[url] = admitted
             touch(url)
         }
@@ -172,7 +185,7 @@ final class TextureStore: @unchecked Sendable {
 
     func setPrint(_ t: MTLTexture?, stamp: String = "", for url: URL, costMs: Double = 0,
                   cacheKey: CacheKey? = nil, sourceWidth: Int? = nil,
-                  sourceHeight: Int? = nil) {
+                  sourceHeight: Int? = nil, restored: Bool = false) {
         lock.withLock {
             if let h = printHandles.removeValue(forKey: url) { arena.release(h) }
             guard let t else {
@@ -192,6 +205,7 @@ final class TextureStore: @unchecked Sendable {
             }
             slot.handle = admitted
             prints[url] = PrintRenderEntry(
+                needsWriteback: !restored && cacheKey != nil,
                 texture: t, stamp: stamp, costMs: costMs, cacheKey: cacheKey,
                 sourceWidth: sourceWidth ?? t.width,
                 sourceHeight: sourceHeight ?? t.height
@@ -390,6 +404,13 @@ final class TextureStore: @unchecked Sendable {
               let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
               data.count >= width * height * 8 else { return nil }
         return uploadRGBA16(data: data, width: width, height: height)
+    }
+
+    /// Reading a mapped file can fault in pages during the Metal copy. Keep
+    /// that work off the main actor, including when the file is already open.
+    @concurrent func uploadPreview(_ payload: DiskCachePayload) async -> TextureBox {
+        guard !Task.isCancelled else { return TextureBox(nil) }
+        return TextureBox(uploadRGBA16(data: payload.data, width: payload.width, height: payload.height))
     }
 
     /// The same upload from bytes already held by the disk cache.

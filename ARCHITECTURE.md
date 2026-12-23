@@ -384,8 +384,10 @@ single RAW before applying any part of the patch.
 
 - **Preview:** interactive renders use the preview long edge — 3840,
   2560 (default), 1920 or 1080 — the engine's `live` tier.
-- **Original:** a render at the frame's own pixels, started 400 ms after the
-  edit stops and shown when it lands. One alive at a time.
+- **Original:** the first live print of a single RAW in the project editor
+  schedules a native render after 120 ms. Later edits, exposure gestures,
+  pairs, double exposures and batch jobs keep the 400 ms delay. A superseding
+  edit or selection invalidates the pending result. One alive at a time.
 - **Zoom selects neither** (2026-09-12). The canvas is soft above the preview
   edge until the original lands — the `preview` badge — and `full` means the
   frame is on the canvas at its own size, at any zoom.
@@ -481,12 +483,25 @@ a frame in its hole reuses its measured EV, so exposure cannot pump; source
 white balance, input version or geometry changes invalidate it. The legacy
 meters retain their composed-hole 1024 input and cache keys. Embedded previews
 are never used as face evidence. Retaining the canonical CI recipes avoids a
-second filter construction, but their first render can still trigger demosaicing. Derived boxes are cached only for a
-decoded lifetime/framing, passed atomically through the face-aware open C ABI,
-and shared by live/full/export renders of that engine session. They are absent
+second filter construction, but their first render can still trigger demosaicing.
+Each decode memoizes normalized boxes per framing and encodes the dimensions of
+each engine tier separately. A project-local memory cache (128 entries) also
+reuses successful single-photo detections, including empty results, across
+decodes. A hit requires the same path, file fingerprint, adopted decode settings,
+detector, baked crop and display extent. Pair sources keep their existing rules.
+The cache holds only detection data and is replaced when the project closes.
+The engine receives the boxes atomically through the face-aware open C ABI
+and shares them across live, full and export renders of that session. They are absent
 from sidecars, undo snapshots, clipboard and Agent edits. Adaptive finished-print
 and pair-meter identities include the detector/equation version; legacy decode
 cache configuration omits the new field and retains its historical bytes.
+
+The shared develop and the preset worker each own their preparation task.
+Cancellation reaches the checkpoints around Vision requests and before the
+full float buffer allocation. An in-flight synchronous call can finish. The
+next checkpoint stops obsolete work, and the session checks the current
+decode again before publishing. Cancelling a single waiter leaves the shared
+develop available to its other callers.
 
 ### 7.6 State: what lives where
 
