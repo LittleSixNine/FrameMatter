@@ -86,8 +86,9 @@ bash platform/windows/build-installer.sh
 ```
 
 The packages are unsigned. The installer uses a per-user directory.
-For UI tests run `npm run check` and `npm run test:e2e` in the prepared
-desktop directory with Playwright Chromium installed.
+For unit tests in a fresh snapshot, run `npm run gen:assets` before
+`npm run check` in the prepared desktop directory. The end-to-end suite
+uses `npm run test:e2e` with Playwright Chromium installed.
 
 
 Run the standalone regression checks for the transfer tool and metering on macOS.

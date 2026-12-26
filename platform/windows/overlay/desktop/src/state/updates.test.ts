@@ -27,6 +27,6 @@ it('offers Windows Build 2 to older Windows installs and ignores Mac builds',()=
     return {name,browser_download_url:prefix+name};
   });
   const list=[{tag_name:'build-6'},{tag_name,assets}];
-  expect(pick(list,'0.1.1')).toMatchObject({version:'0.2.0',setup:assets[0].browser_download_url,zip:assets[1].browser_download_url});
+  expect(pick(list,'0.1.1')).toMatchObject({version:'0.2.0',setup:prefix+'FrameMatter-Windows-0.2.0-x64-Setup.exe',zip:prefix+'FrameMatter-Windows-0.2.0-x64.zip'});
   expect(pick(list,'0.2.0')).toBeUndefined();
 });
