@@ -8,7 +8,7 @@ from pathlib import Path
 host=Path(__file__).resolve().parent.parent/"overlay/engine/host/main.cpp"
 src=host.read_text()
 begin=src.index("std::map<std::string,std::string> faceCache;")
-end=src.index("    if(!evidence.empty())handle=spk_open_with_faces",begin)
+end=src.index("    if(!evidence.empty())handle=",begin)
 sig=src[begin:end]
 assert "spk_session* engine_open(" in sig
 body=sig[sig.index("#ifdef _WIN32")+len("#ifdef _WIN32"):]
@@ -18,7 +18,10 @@ assert src.count(assignment+";")==2
 ptr=""
 if "std::string* printSource" in sig:
     ptr="std::string* printSource=&output;"+sig[sig.index("    if(printSource)"):sig.index("#ifdef _WIN32")]
-    assert src.count("opened, open_ms,&printSource);")==2
+    assert src.count("opened, open_ms,&printSource);")==1
+    assert src.count("opened, open_ms,&printSource,resident);")==1
+    assert "fm_open_resident(resident,evidence.c_str()" in src
+    assert "spk_open_with_faces(g.engine,&image,evidence.c_str()" in src
 cpp="""
 #include <string>
 #include <map>
