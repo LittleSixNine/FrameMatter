@@ -510,7 +510,7 @@ static void ifd0_fields(IfdBuilder& ifd, const Exif* e) {
         ifd.ascii(271, e->make);
         ifd.ascii(272, e->model);
     }
-    ifd.ascii(305, "FrameMatter 0.1.1");
+    ifd.ascii(305, "FrameMatter 0.2.0");
 }
 
 std::vector<uint8_t> exif_block(const Exif& e, uint32_t w, uint32_t h) {
@@ -559,6 +559,24 @@ static std::vector<uint8_t> compress_strip(const uint8_t* input,size_t length){
     emit(257);
     if(bits)out.push_back(uint8_t(held<<(8-bits)));
     return out;
+}
+
+std::array<float,3> cineon_view(const uint16_t* src, const std::vector<float>& lut) {
+    unsigned origin=0;
+    float f[3];
+    for(int j=2;j>=0;--j){
+        float v=src[j]*64.f/65535.f;
+        unsigned lo=std::min(63u,unsigned(v));
+        origin=65*origin+lo;f[j]=v-lo;
+    }
+    std::array<float,3> channels{};
+    for(unsigned mask=0;mask<8;mask++){
+        unsigned idx=origin+(mask&1)+65*((mask>>1)&1)+4225*(mask>>2);
+        float weight=1;
+        for(int j=0;j<3;j++)weight*=mask&(1u<<j)?f[j]:1.f-f[j];
+        for(int j=0;j<3;j++)channels[j]+=lut[idx*3+j]*weight;
+    }
+    return channels;
 }
 
 bool encode_tiff(const void* rgb, uint32_t w, uint32_t h, uint32_t bits, const std::vector<uint8_t>& icc,
@@ -652,20 +670,7 @@ bool encode_tiff(const void* rgb, uint32_t w, uint32_t h, uint32_t bits, const s
             size_t i=3*((size_t(y)*h/yh)*w+size_t(x)*w/xw);
             if(cineon){
                 const auto* src=static_cast<const uint16_t*>(rgb)+i;
-                unsigned origin=0;
-                float f[3];
-                for(int j=2;j>=0;--j){
-                    float v=src[j]*64.f/65535.f;
-                    unsigned lo=std::min(63u,unsigned(v));
-                    origin=65*origin+lo;f[j]=v-lo;
-                }
-                float channels[3]={};
-                for(unsigned mask=0;mask<8;mask++){
-                    unsigned idx=origin+(mask&1)+65*((mask>>1)&1)+4225*(mask>>2);
-                    float weight=1;
-                    for(int j=0;j<3;j++)weight*=mask&(1u<<j)?f[j]:1.f-f[j];
-                    for(int j=0;j<3;j++)channels[j]+=(*cineon)[idx*3+j]*weight;
-                }
+                const auto channels=cineon_view(src,*cineon);
                 for(float v:channels)out.push_back(uint8_t(std::clamp(v,0.f,1.f)*255+.5f));
                 continue;
             }

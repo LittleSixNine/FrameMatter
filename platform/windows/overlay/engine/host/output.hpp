@@ -65,6 +65,7 @@ struct Exif {
 };
 
 // Interleaved 3-channel encoded samples. `exif` may be null.
+std::array<float,3> cineon_view(const uint16_t* src, const std::vector<float>& lut);
 bool encode_tiff(const void* rgb, uint32_t width, uint32_t height, uint32_t bits,
                  const std::vector<uint8_t>& icc, std::vector<uint8_t>& out, std::string& error,
                  const Exif* exif = nullptr, bool lzw=false, bool preview=false,const std::vector<float>* cineon=nullptr,const std::vector<uint8_t>* preview_icc=nullptr);

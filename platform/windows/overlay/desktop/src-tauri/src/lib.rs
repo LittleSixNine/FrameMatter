@@ -7,9 +7,13 @@
 //! the session, the menus — is the TypeScript app in `desktop/src`.
 
 mod workflow;
+#[cfg(windows)]
+mod recycle;
 pub mod files;
 pub mod framing;
 pub mod host;
+#[cfg(windows)]
+mod shared_frame;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -32,15 +36,7 @@ struct AppState {
 
 fn reply_bytes(reply: host::Reply) -> Response {
     match reply {
-        Ok((header, payload)) => {
-            // Keep only what the webview reads: ok + result/error.
-            let h = if header["ok"] == json!(true) {
-                json!({"ok": true, "result": header["result"]})
-            } else {
-                json!({"ok": false, "error": header["error"]})
-            };
-            Response::new(framing::encode(&h, &payload))
-        }
+        Ok((_, packet)) => Response::new(packet),
         Err(e) => Response::new(framing::encode(&e.to_header(), &[])),
     }
 }
@@ -53,15 +49,34 @@ fn timeout_of(ms: Option<u64>) -> Duration {
 /// one binary response; `src/host/client.ts` splits it.
 #[tauri::command]
 async fn host_request(
+    webview: tauri::Webview,
+    share_ticket: Option<String>,
     state: State<'_, AppState>,
     method: String,
     params: Value,
     timeout_ms: Option<u64>,
 ) -> Result<Response, String> {
     let started=std::time::Instant::now();
-    let reply = state.host.request(&method, params, Vec::new(), timeout_of(timeout_ms)).await;
+    let mut reply = state.host.request(&method, params, &[], timeout_of(timeout_ms)).await;
     if let Ok(mut trace)=state.trace.lock(){trace.record(&method,started.elapsed().as_millis() as u64,&reply)}
+    #[cfg(windows)]
+    if method == "render" {
+        if let (Some(ticket),Ok((_,packet)))=(share_ticket,reply.as_mut()){
+            let bytes = std::mem::take(packet);
+            return Ok(Response::new(shared_frame::deliver(webview,ticket,bytes).await));
+        }
+    }
+    #[cfg(not(windows))]
+    let _=(webview,share_ticket);
     Ok(reply_bytes(reply))
+}
+
+#[tauri::command]
+fn frame_received(ticket: String) {
+    #[cfg(windows)]
+    shared_frame::acknowledge(&ticket);
+    #[cfg(not(windows))]
+    let _=ticket;
 }
 
 /// A request that carries a binary payload (an image to write). The body is a
@@ -76,7 +91,7 @@ async fn host_request_upload(state: State<'_, AppState>, request: Request<'_>) -
     let params = header.get("params").cloned().unwrap_or(json!({}));
     let timeout = timeout_of(header.get("timeout_ms").and_then(Value::as_u64));
     let started=std::time::Instant::now();
-    let reply = state.host.request(&method, params, payload.to_vec(), timeout).await;
+    let reply = state.host.request(&method, params, payload, timeout).await;
     if let Ok(mut trace)=state.trace.lock(){trace.record(&method,started.elapsed().as_millis() as u64,&reply)}
     Ok(reply_bytes(reply))
 }
@@ -99,8 +114,8 @@ async fn host_restart(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_images(dir: String) -> Result<Vec<files::Entry>, String> {
-    files::list_images(&PathBuf::from(dir))
+async fn list_images(dir: String,recursive:Option<bool>) -> Result<Vec<files::Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move||files::list_tree(&PathBuf::from(dir),recursive.unwrap_or(false))).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
@@ -108,9 +123,94 @@ fn expand_paths(paths: Vec<String>) -> Vec<files::Entry> {
     files::expand(&paths)
 }
 
+// The isolated WebView profile is on the application's local data volume.
+// Return available-to-caller bytes, respecting per-user disk quotas.
 #[tauri::command]
-fn sidecar_load(state: State<'_, AppState>, image: String) -> Option<Value> {
-    state.sidecars.load(&PathBuf::from(image))
+fn preset_disk_free(app: AppHandle) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut dir = app.path().app_local_data_dir().ok()?;
+        while !dir.is_dir() {
+            if !dir.pop() {return None;}
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(windows))]
+    { let _ = app; None }
+}
+
+#[tauri::command]
+fn allow_card_hint(image: String) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use std::path::{Path,Component,Prefix};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDriveTypeW,FILE_ATTRIBUTE_REPARSE_POINT,FILE_ATTRIBUTE_OFFLINE
+        };
+        let path = Path::new(&image);
+        if !path.is_absolute(){return false;}
+        let Some(Component::Prefix(prefix))=path.components().next() else {return false;};
+        if !matches!(prefix.kind(),Prefix::Disk(_)){return false;}
+        let Some(root)=path.ancestors().last() else {return false;};
+        let wide:Vec<u16>=root.as_os_str().encode_wide().chain(Some(0)).collect();
+        // DRIVE_FIXED. Check each component before following a directory junction.
+        if unsafe {GetDriveTypeW(wide.as_ptr())}!=3{return false;}
+        let mut prefix=PathBuf::new();
+        for part in path.components(){
+            prefix.push(part);
+            if matches!(part,Component::Prefix(_)|Component::RootDir){continue}
+            if !matches!(part,Component::Normal(_)){return false}
+            let Ok(meta)=std::fs::symlink_metadata(&prefix) else {return false;};
+            if meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE)!=0{return false;}
+        }
+        path.is_file()
+    }
+    #[cfg(not(windows))]
+    {let _ = image; false}
+}
+
+#[tauri::command]
+fn card_sidecar(state: State<'_, AppState>, image: String) -> Result<Option<Value>,String> {
+    state.sidecars.lookup(&PathBuf::from(image), false)
+}
+
+#[tauri::command]
+fn preview_identity(image:String)->Result<Value,String>{
+    files::projects::fingerprint(&image)
+}
+
+#[tauri::command]
+async fn project(state:State<'_,AppState>, mode:State<'_,AgentMode>, op:String, id:String, data:Value)->Result<Value,String>{
+    let dir=state.sidecars.dir.with_file_name("Projects");
+    if op=="recycle" && mode.active {return Err("Interactive project window required".into())}
+    tauri::async_runtime::spawn_blocking(move||{
+    static LOCK:Mutex<()>=Mutex::new(());
+    let _guard=LOCK.lock().map_err(|_|"Project lock unavailable")?;
+    let db=files::projects::Projects(dir);
+    #[cfg(windows)]
+    if op=="recycle" {
+        let record=db.removed_record(&id)?;
+        recycle::send(record)?;
+        return Ok(Value::Bool(true));
+    }
+    db.run(&op,&id,data)
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+fn sidecar_load(state: State<'_, AppState>, mode:State<'_,AgentMode>, image: String) -> Result<Option<Value>,String> {
+    // Only an interactive legacy editor may migrate on open. Agents and
+    // project imports read old edits without touching the shared store.
+    state.sidecars.lookup(&PathBuf::from(image),!mode.active)
 }
 
 #[tauri::command]
@@ -160,18 +260,28 @@ fn store_read(app: AppHandle, area: String, name: String) -> Result<Option<Value
             }
         }
     }
-    Ok(std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()))
+    if !p.try_exists().map_err(|e|e.to_string())? {return Ok(None)}
+    let raw=std::fs::read(&p).map_err(|e|e.to_string())?;
+    let data:Value=serde_json::from_slice(&raw).map_err(|e|format!("Unreadable {name}: {e}"))?;
+    if matches!((area.as_str(),name.as_str()),("Export","recipes.json")|("Pairs","index.json")) && !data.is_array(){
+        return Err(format!("Invalid {name}"))
+    }
+    Ok(Some(data))
 }
 
 #[tauri::command]
 fn store_write(app: AppHandle, area: String, name: String, value: Value) -> Result<(), String> {
     let p = store_path(&app, &area, &name)?;
+    if matches!((area.as_str(),name.as_str()),("Export","recipes.json")|("Pairs","index.json")){
+        if !value.is_array(){return Err(format!("Invalid {name}"))}
+        store_read(app,area,name)?;
+    }
     files::write_atomic(&p, &serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)
 }
 
 fn store_path(app: &AppHandle, area: &str, name: &str) -> Result<PathBuf, String> {
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !s.starts_with('.');
-    if area.trim_end_matches('.').eq_ignore_ascii_case("ApprovedApplications") || !ok(area) || !ok(name) {
+    if area.trim_end_matches('.').eq_ignore_ascii_case("Projects") || area.trim_end_matches('.').eq_ignore_ascii_case("ApprovedApplications") || !ok(area) || !ok(name) {
         return Err("bad store name".into());
     }
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join(area).join(name))
@@ -456,12 +566,24 @@ fn agent_enabled(app:&AppHandle)->bool{
     access_file(app).ok().and_then(|p|std::fs::read(p).ok()).is_some_and(|s|s==b"true")
 }
 #[tauri::command]
-fn agent_settings(window:tauri::WebviewWindow,app:AppHandle,mode:State<'_,AgentMode>,enabled:Option<bool>)->Result<Value,String>{
+fn agent_settings(window:tauri::WebviewWindow,app:AppHandle,mode:State<'_,AgentMode>,enabled:Option<bool>,edit:Option<bool>,export:Option<bool>)->Result<Value,String>{
+    let rights=access_file(&app)?.with_file_name("AgentRights.json");
+    let mut flags=match std::fs::read(&rights) {
+      Ok(s)=>serde_json::from_slice::<Value>(&s).ok().filter(Value::is_object).unwrap_or(json!({})),
+      Err(e) if e.kind()==std::io::ErrorKind::NotFound=>json!({"edit":true,"export":true}),
+      Err(_)=>json!({})
+    };
+    if edit.is_some()||export.is_some(){
+        if mode.active || window.label()!="main" {return Err("Only the editor may grant access".into())}
+        if let Some(v)=edit{flags["edit"]=json!(v)}
+        if let Some(v)=export{flags["export"]=json!(v)}
+        files::write_atomic(&rights,flags.to_string().as_bytes())?;
+    }
     if let Some(value)=enabled {
         if mode.active || window.label()!="main" {return Err("Only the editor may grant access".into())}
         files::write_atomic(&access_file(&app)?,if value {b"true"} else {b"false"})?;
     }
-    Ok(json!({"enabled":agent_enabled(&app),"active":mode.active,"mcp":mode.mcp,
+    Ok(json!({"enabled":agent_enabled(&app),"edit":flags["edit"]==true,"export":flags["export"]==true,"active":mode.active,"mcp":mode.mcp,
       "exe":std::env::current_exe().map_err(|e|e.to_string())?}))
 }
 #[tauri::command]
@@ -502,6 +624,33 @@ fn export_job_log(path:String,recipe:String,width:u32,height:u32,source:String,e
     writeln!(f,"{}",record).and_then(|_|f.sync_all()).map_err(|e|e.to_string())
 }
 
+#[cfg(windows)]
+mod placement;
+
+#[cfg(windows)]
+fn fit_editor(window: &tauri::Window) -> tauri::Result<()> {
+    if window.is_maximized()? || window.is_fullscreen()? || window.is_minimized()? {
+        return Ok(());
+    }
+    let Some(monitor) = window.current_monitor()? else { return Ok(()) };
+    let work = monitor.work_area();
+    let pos = window.outer_position()?;
+    let size = window.outer_size()?;
+    let (x, w) = placement::fit_axis(pos.x, size.width, work.position.x, work.size.width);
+    let (y, h) = placement::fit_axis(pos.y, size.height, work.position.y, work.size.height);
+    if (w, h) != (size.width, size.height) {
+        let inner = window.inner_size()?;
+        window.set_size(tauri::PhysicalSize::new(
+            w.saturating_sub(size.width.saturating_sub(inner.width)).max(1),
+            h.saturating_sub(size.height.saturating_sub(inner.height)).max(1),
+        ))?;
+    }
+    if (x, y) != (pos.x, pos.y) {
+        window.set_position(tauri::PhysicalPosition::new(x, y))?;
+    }
+    Ok(())
+}
+
 pub fn run() {
     let mut ctx=tauri::generate_context!();
     let argv:Vec<_>=std::env::args().skip(1).collect();
@@ -538,6 +687,18 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_window_state::Builder::default()
             .with_state_flags(StateFlags::all() - StateFlags::DECORATIONS)
             .with_denylist(&["previous-profile"]).build());
+        // Register after window-state so a saved off-screen position is repaired too.
+        #[cfg(windows)]
+        {
+            builder = builder.plugin(tauri::plugin::Builder::<tauri::Wry>::new("editor-placement")
+                .on_window_ready(|window| {
+                    if window.label() == "main" {
+                        if let Err(e) = fit_editor(&window) {
+                            log::warn!("Cannot fit editor in desktop work area: {e}");
+                        }
+                    }
+                }).build());
+        }
     }
     let result=builder
         .plugin(
@@ -584,15 +745,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             agent_settings,agent_read,agent_reply,export_job_log,
             previous_profile,return_profile,
-            workflow::trace_settings, workflow::pair_read, workflow::workflow_save,
+            workflow::trace_settings, workflow::pair_read, workflow::workflow_open,workflow::workflow_save,
             host_request,
+            frame_received,
             host_request_upload,
             host_state,
             host_diagnostics,
             host_restart,
             list_images,
             expand_paths,
-            sidecar_load,
+            preset_disk_free,allow_card_hint,card_sidecar,preview_identity,project,sidecar_load,
             sidecar_save,
             sidecar_stamp,sidecar_path,
             sidecar_remove,

@@ -28,6 +28,7 @@
 // per-run argument, so the parameter works. That is a knowing divergence and
 // the render-parity harness reports it as one.
 #pragma once
+#include <atomic>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -105,12 +106,23 @@ struct Strip {
 // With `detailed`, each node flushes before its timer stops, so the numbers
 // are real GPU time and the batching is given up for the run. Set
 // `SPEKTRAFILM_NODE_TIMINGS=1` to ask for it.
+// Only the cancellation bit crosses from the host reader to the render
+// worker. Keep value semantics for the worker's per-render Progress reset.
+class CancelFlag {
+    std::atomic<bool> value{false};
+public:
+    CancelFlag() = default;
+    CancelFlag(const CancelFlag& x) : value(x.value.load()) {}
+    CancelFlag& operator=(const CancelFlag& x) { return *this = x.value.load(); }
+    CancelFlag& operator=(bool x) { value.store(x); return *this; }
+    operator bool() const { return value.load(); }
+};
 struct Progress {
     std::string progress_id;
     int total_nodes = 0;
     int fired = 0;
     std::string stage = "queued";
-    bool cancelled = false;
+    CancelFlag cancelled;
     bool done = false;
     bool detailed = false;
     std::unordered_map<std::string, double> node_ms;

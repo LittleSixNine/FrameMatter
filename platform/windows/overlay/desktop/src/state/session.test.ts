@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const calls: string[] = [];
+const confirmDiscard=vi.fn(async()=>false);
 const save = vi.fn(async (_path:string,_data:unknown)=> "");
 vi.mock('../host/client', () => {
   class HostCallError extends Error {
@@ -13,6 +14,7 @@ vi.mock('../host/client', () => {
     state:vi.fn().mockResolvedValueOnce({phase:'starting'}).mockResolvedValue({phase:'ready',hello:{methods:[]}}),
     onState:()=>()=>{},
     configureDisplay:()=>{},
+    sceneLatitude:vi.fn(),
     setParams: vi.fn(async () => {
       calls.push('set_params');
       return {};
@@ -29,12 +31,12 @@ vi.mock('../host/client', () => {
   return { HostCallError, host: () => h };
 });
 vi.mock('../platform', () => ({
-  platform: () => ({ onOpenPaths:()=>{},onDrop:()=>{},takeLaunchPaths:async()=>[],log: () => {}, sidecarSave: save }),
+  platform: () => ({ onOpenPaths:()=>{},onDrop:()=>{},takeLaunchPaths:async()=>[],log: () => {}, sidecarSave: save, confirm:confirmDiscard }),
   baseName: (p: string) => p.split(/[\\/]/).pop() ?? p,
   dirName: (p: string) => p,
 }));
 
-import { select, requestPrint, boot,recomputeFilmFormat, sessionStore, setDecode, setGeometry, setParams, undo } from './session';
+import { canLeaveFrame,retrySave,select, requestPrint, boot,recomputeFilmFormat, sessionStore, setDecode, setGeometry, setParams, undo } from './session';
 import type { HelloResult } from '@shared/protocol';
 import { settingsStore } from './settings';
 import { newSidecar } from '@shared/sidecar';
@@ -58,6 +60,15 @@ beforeEach(() => {
 });
 
 describe('the derived film format', () => {
+  it('keeps the source format when reopening a film gate',()=>{
+    const sc=newSidecar();
+    sc.params={...sc.params,filmEdge:{...sc.params.filmEdge,active:true},filmFormatMM:36};
+    sessionStore.setState({sidecar:sc,nativeSize:{width:960,height:1432}});
+    recomputeFilmFormat();
+    expect(sessionStore.getState().sidecar.params.filmFormatMM).toBe(36);
+    expect(sessionStore.getState().undo).toHaveLength(0);
+  });
+
   it('is written without an undo step', () => {
     const before = sessionStore.getState().sidecar.params.filmFormatMM;
     sessionStore.setState({ sidecar: { ...newSidecar(), params: { ...newSidecar().params, filmFormatMM: before + 7 } } });
@@ -80,6 +91,18 @@ describe('the derived film format', () => {
     await vi.waitFor(() => expect(calls).toContain('render:live'));
   });
 
+  it('keeps each rapid edge and paper switch as one undo step', () => {
+    setParams(p => ({ ...p, filmEdge: { ...p.filmEdge, active: true } }));
+    setParams(p => ({ ...p, paperBorder: 'ins-w' }));
+    expect(sessionStore.getState().sidecar.params.filmEdge.active).toBe(false);
+    undo();
+    const p = sessionStore.getState().sidecar.params;
+    expect(p.filmEdge.active).toBe(true);
+    expect(p.paperBorder).toBeFalsy();
+    undo();
+    expect(sessionStore.getState().sidecar.params.filmEdge.active).toBe(false);
+  });
+
   it('a real edit still makes an undo step', () => {
     setParams((p) => ({ ...p, exposureCompensationEV: 1 }));
     expect(sessionStore.getState().undo).toHaveLength(1);
@@ -87,6 +110,7 @@ describe('the derived film format', () => {
 });
 
 describe('white balance at decode (R2)', () => {
+  beforeEach(()=>{const sc=newSidecar();sc.params.simulateCapture=true;sessionStore.setState({sidecar:sc})});
   const hello = { methods: ['open', 'redecode', 'render'] } as unknown as HelloResult;
 
   it('a decode edit is one undo step and re-decodes the session, then renders', async () => {
@@ -207,4 +231,126 @@ it('marks a saved stale edit processed when the live print lands',async()=>{
   sessionStore.setState({sidecar:sc});
   await requestPrint();
   expect(sessionStore.getState().sidecar.state).toBe('processed');
+});
+
+it('presents successive live renders while the slider is still moving and drops results after cancel',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const {host}=await import('../host/client');
+  const {frameImages}=await import('./frames');
+  const {previewLatitude,finishLatitude}=await import('./session');
+  const old=sessionStore.getState().hello, base=frameImages.print;
+  const sc=newSidecar();
+  sc.params={...sc.params,simulateCapture:true,noFilm:false};
+  sessionStore.setState({hello:{...old,methods:['draft_ev']} as HelloResult,sidecar:sc});
+  const render=vi.mocked(host().render);
+  const release: Array<()=>void>=[];
+  const seen:number[]=[];
+  for(let i=0;i<3;i++)render.mockImplementationOnce((_id,_tier,opts)=>{
+    seen.push(opts!.draftEV!);
+    return new Promise(resolve=>release.push(()=>resolve({
+      width:4,height:4,data:new Uint8Array(64).fill(i+1),colorSpace:'sRGB',tier:'live',reprinted:false,ms:40
+    } as Awaited<ReturnType<typeof render>>)));
+  });
+  try{
+    previewLatitude('s1',.2);
+    await vi.advanceTimersByTimeAsync(16);
+    previewLatitude('s1',.4);previewLatitude('s1',.6);
+    expect(seen).toEqual([.2]);
+    release[0]!();await vi.advanceTimersByTimeAsync(1);
+    expect(seen).toEqual([.2,.6]);
+    const mid=frameImages.print?.data[0];
+    previewLatitude('s1',.8);
+    release[1]!();await vi.advanceTimersByTimeAsync(1);
+    const newer=frameImages.print?.data[0];
+    expect(seen).toEqual([.2,.6,.8]);
+    finishLatitude('s1',false);
+    release[2]!();await vi.advanceTimersByTimeAsync(1);
+    expect(frameImages.print).toBe(base);
+    expect(sessionStore.getState().sidecar).toBe(sc);
+    expect(sessionStore.getState().undo).toHaveLength(0);
+    expect([mid,newer]).toEqual([1,2]);
+  }finally{
+    finishLatitude('s1',false);sessionStore.setState({hello:old});vi.useRealTimers();
+  }
+});
+
+it('rejects an infeasible pull-back without blocking the restored frame or its export', async () => {
+  const {host}=await import('../host/client');
+  const {gate}=sessionStore.getState();
+  const sc=newSidecar();
+  sc.params.simulateCapture=true;
+  sessionStore.setState({gate:{...gate,sceneLatitude:true},sidecar:sc,sourceError:false,status:''});
+  try {
+    await requestPrint();
+    const imageVersion=sessionStore.getState().imageVersion;
+    vi.mocked(host().sceneLatitude).mockResolvedValueOnce({fit:{
+      issues:[{code:'pull_back_below_minimum',side:'highlight'}],
+      highlight:{minimum_pull_back:1.071},shadow:{minimum_pull_back:0}
+    }});
+    const params={...sc.params,sceneLatitude:{...sc.params.sceneLatitude,highlightPullBack:1}};
+    sessionStore.setState({sidecar:{...sc,params}});
+    await requestPrint();
+    const next=sessionStore.getState();
+    expect(next.status).toContain('1.07');
+    expect(next.sidecar.params.sceneLatitude.highlightPullBack).toBe(0);
+    expect(next.sourceError).toBe(false);
+    expect(next.imageVersion).toBeGreaterThan(imageVersion);
+    await requestPrint();
+    expect(sessionStore.getState().status).toBe('');
+  } finally {
+    sessionStore.setState({gate});
+  }
+});
+
+it('keeps editor picks across export preview and ignores removed photos', async()=>{
+  const {setPages}=await import('./session');
+  const {selection,frames,picked}=sessionStore.getState();
+  const files=['a','b','c'].map(name=>({name,path:name,size:1,mtime_ms:0}));
+  try{
+    sessionStore.setState({frames:files,selection:'a',picked:['a','c']});
+    setPages({exportOpen:true});
+    sessionStore.setState({picked:['b'],selection:'b'});
+    setPages({exportOpen:true});
+    sessionStore.setState({selection:'a',picked:['a']});
+    setPages({exportOpen:false});
+    expect(sessionStore.getState().picked).toEqual(['a','c']);
+    setPages({exportOpen:true});
+    sessionStore.setState({selection:'b',picked:['b'],frames:files.slice(1)});
+    setPages({exportOpen:false});
+    expect(sessionStore.getState().selection).toBe('b');
+    expect(sessionStore.getState().picked).toEqual(['b']);
+  }finally{
+    sessionStore.setState({selection,frames,picked,exportOpen:false});
+  }
+});
+
+it('serializes the discard decision and retry after a blocked save',async()=>{
+  await flushSave();
+  save.mockClear();
+  save.mockRejectedValueOnce(Error('locked'));
+  let release!:()=>void;
+  const asked=new Promise<void>(resolve=>confirmDiscard.mockImplementationOnce(()=>new Promise<boolean>(done=>{
+    release=()=>done(false);
+    resolve();
+  })));
+  setParams(p=>({...p,exposureCompensationEV:.875}));
+  const leaving=canLeaveFrame();
+  await asked;
+  await retrySave();
+  const count=save.mock.calls.length;
+  release();
+  expect(await leaving).toBe(false);
+  await retrySave();
+  expect(count).toBe(1);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(sessionStore.getState().saveFailure).toBeUndefined();
+});
+
+it('ignores a delayed selection that never entered the project', async()=>{
+  const {projectId,frames,selection,lastError,engineSession}=sessionStore.getState();
+  try{
+    sessionStore.setState({projectId:'test-project',frames:[],lastError:null});
+    await select('/x/not-admitted.tif');
+    expect(sessionStore.getState()).toMatchObject({selection,engineSession,lastError:null});
+  }finally{sessionStore.setState({projectId,frames,lastError})}
 });

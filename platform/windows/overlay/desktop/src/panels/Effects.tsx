@@ -1,10 +1,12 @@
-import {switchLeak} from '@shared/effects';
+import {useState} from 'react';
+import {Thumb,useThumbUpdates} from '../windows/Filmstrip';
+import {GEOMETRY_DEFAULT} from '@shared/geometry';
 import {trimOf} from '@shared/pairPrint';
-import {Checkbox,PillMenu,ScrubSlider,Section,ToggleRow} from '../controls/controls';
+import {Checkbox,SegmentedSwitch,PillMenu,ScrubSlider,Section,ToggleRow} from '../controls/controls';
 import {tz} from '../i18n';
 import {baseName,platform} from '../platform';
-import {setParams,useSession,sessionStore,createPair,forgetPair,makeHole} from '../state/session';
-import {placement,diffusionDefault,doubleDefault,wearDefault,wearFormats,type Hole,type Pair} from '@shared/effects';
+import {setParams,useSession,sessionStore,forgetPair,makeHole,importPair,exportPair} from '../state/session';
+import {switchLeak,placement,diffusionDefault,doubleDefault,wearDefault,wearFormats,type Hole,type Pair} from '@shared/effects';
 import {sheets} from '@shared/paper';
 import {isRawPath,WB_MODES,modeOf,withPreset,withTemperature,withTint} from '@shared/whiteBalance';
 
@@ -18,7 +20,7 @@ function PairPicker({pair,path,paths,change}:{pair:Pair;path:string;paths:string
   const label=tz('Filter by name','按文件名筛选');
   return <div className="pair-picker">
     <input type="search" value={query} placeholder={label} aria-label={label} onChange={e=>filter(e.target.value)}
-      onKeyDown={e=>{if(e.key==='Escape'&&query){e.preventDefault();e.stopPropagation();filter('')}}}/>
+      onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229&&e.key==='Escape'&&query){e.preventDefault();e.stopPropagation();filter('')}}}/>
     <div className="pair-photos">
       {visible.map(p=><button key={p} title={p} type="button" aria-pressed={p===path}
         data-used={p===pair.left?.path||p===pair.right?.path} onClick={()=>change(p)}>
@@ -46,9 +48,9 @@ function Photo({path,change,pair}:{path:string;change:(v:string)=>void;pair?:Pai
 }
 function Position({p,set}:{p:typeof placement,set:(v:Partial<typeof placement>)=>void}){
   return <>
-    <button className="btn" onClick={()=>set({turns:(p.turns+1)%4})}>↻ 90°</button>
+    <div className="pair-actions"><button className="btn" onClick={()=>set({turns:(p.turns+1)%4})}>↻ 90°</button>
     <button className="btn" aria-pressed={p.flipped} onClick={()=>set({flipped:!p.flipped})}>{tz('Flip','水平翻转')}</button>
-    <button className="btn" onClick={()=>set(placement)}>{tz('Reset','复位')}</button>
+    <button className="btn" onClick={()=>set(placement)}>{tz('Reset','复位')}</button></div>
     <ScrubSlider snap={0.05} label={tz('Scale','缩放')} value={p.scale} range={[1,4]} zero={1} onChange={scale=>set({scale})}/>
     <ScrubSlider snap={0.05} label={tz('Horizontal','水平')} value={p.x} range={[-1,1]} onChange={x=>set({x})}/>
     <ScrubSlider snap={0.05} label={tz('Vertical','垂直')} value={p.y} range={[-1,1]} onChange={y=>set({y})}/>
@@ -61,13 +63,13 @@ export function Optics(){
   const reason=noFilm?tz('Select a film first','请先选择胶片'):undefined;
   return <>
     <Section id="diffusion" title={tz('Diffusion','柔光镜')} unsupported={reason} onReset={()=>diff(diffusionDefault)}
-      trailing={<Checkbox disabled={noFilm} on={d.active} onChange={active=>diff({active})}/>}>
+      trailing={<Checkbox label={tz('Diffusion','柔光镜')} disabled={noFilm} on={d.active} onChange={active=>diff({active})}/>}>
       <PillMenu label={tz('Filter','镜片')} value={d.family} options={[{value:'black_pro_mist',label:tz('Black Pro-Mist','黑柔')},{value:'pro_mist',label:tz('Pro-Mist','白柔')}]} onChange={family=>diff({active:true,family})}/>
       <ScrubSlider snap={0.01} testId="mist" label={tz('Strength','强度')} value={d.strength} range={[0,1]} zero={.5} onChange={strength=>diff({active:true,strength})}/>
       <ScrubSlider snap={0.05} label={tz('Radius','范围')} value={d.spatialScale} range={[.25,4]} zero={1} onChange={spatialScale=>diff({active:true,spatialScale})}/>
     </Section>
     <Section id="double" title={tz('Double exposure','双重曝光')} unsupported={reason} onReset={()=>mix(doubleDefault)}
-      trailing={<Checkbox disabled={noFilm||!b.path} on={b.active} onChange={active=>mix({active})}/>}>
+      trailing={<Checkbox label={tz('Double exposure','双重曝光')} disabled={noFilm||!b.path} on={b.active} onChange={active=>mix({active})}/>}>
       <Photo path={b.path} change={path=>mix({...placement,path,active:!!path})}/>
       {b.path&&<>
         <button className="btn" onClick={()=>mix(doubleDefault)}>{tz('Remove','移除')}</button>
@@ -80,9 +82,9 @@ export function Optics(){
 export function PaperBorder(){
   const id=useSession(s=>s.sidecar.params.paperBorder);
   const choose=(paperBorder:string)=>setParams(p=>({...p,paperBorder}));
-  return <Section id="border" title={tz('Paper border','相纸边框')} onReset={()=>choose('')}
-    trailing={<Checkbox on={!!id} onChange={v=>choose(v?'ins-w':'')}/>}>
-    <PillMenu testId="border" label={tz('Paper','相纸')} value={id} onChange={choose} options={[{value:'',label:tz('None','无')},...Object.keys(sheets).map(value=>({value,label:value.toUpperCase().replace('-',' ')}))]}/>
+  return <Section id="border" title={tz('Paper border','相纸边框')} onReset={()=>choose('')} resetEnabled={!!id} foldedNote={id.toUpperCase().replace('-',' ')}>
+    <PillMenu testId="border" fill label={tz('Style','样式')} value={id} onChange={choose} options={[{value:'',label:tz('Off','关闭')},...Object.keys(sheets).map(value=>({value,label:value.toUpperCase().replace('-',' ')}))]}/>
+    <div className="caption">{tz('Choosing a paper border turns off the film edge.','选择相纸边框后，片边会自动关闭。')}</div>
   </Section>;
 }
 export function Wear(){
@@ -91,9 +93,8 @@ export function Wear(){
   const ready=!noFilm&&fe.active&&(pair||wearFormats.includes(fe.format));
   const slider=(k:keyof typeof w,en:string,zh:string)=><ScrubSlider snap={0.01} label={tz(en,zh)} value={Number(w[k])} range={[0,k==='dustAmount'?4:1]} zero={Number(wearDefault[k])} onChange={v=>set({[k]:v})}/>;
   return <Section id="wear" title={tz('Scratches & dust','划痕与灰尘')} onReset={()=>set(wearDefault)}
-    trailing={<Checkbox disabled={!ready} on={w.active} onChange={active=>set({active})}/>}>
+    trailing={<Checkbox testId="wear" label={tz('Scratches & dust','划痕与灰尘')} disabled={!ready} on={w.active} onChange={active=>set({active})}/>}>
     {!ready?<button className="btn" disabled={noFilm} onClick={()=>setParams(p=>({...p,filmEdge:{...fe,format:pair?'135_half':'135',active:true},scratches:{...w,active:true}}))}>{tz('Enable 135 film edge','启用 135 片边及划痕')}</button>:<>
-      <ToggleRow testId="wear" label={tz('Wear','划痕与灰尘')} on={w.active} onChange={active=>set({active})}/>
       {slider('longLines','Long scratches','长划痕')}{slider('strength','Strength','划痕强度')}{slider('edgeMarks','Edge marks','边缘磨痕')}
       {slider('dustAmount','Dust','灰尘数量')}{slider('dustSize','Size','大小')}{slider('dustStrength','Opacity','灰尘强度')}{slider('dustFiberRatio','Fibres','纤维比例')}
       <ToggleRow label={tz('Full frame','覆盖全画面')} on={w.dustFullFrame} onChange={dustFullFrame=>set({dustFullFrame})}/>
@@ -103,46 +104,75 @@ export function Wear(){
     <Aging/>
   </Section>;
 }
-export function Layer(){
-  const pair=useSession(s=>s.sidecar.params.pair),key=useSession(s=>s.hole);
-  if(!pair)return null;
-  return <PillMenu label={tz('Edit','编辑')} value={key??'film'} options={[
-    {value:'film',label:tz('Whole strip','整卷')},
-    {value:'left',label:pair.turned?tz('Top','上格'):tz('Left','左格')},
-    {value:'right',label:pair.turned?tz('Bottom','下格'):tz('Right','右格')}
-  ]} onChange={v=>sessionStore.setState({hole:v==='left'||v==='right'?v:undefined})}/>;
+export function pairLabel(turned:boolean,key:'left'|'right') {
+  return key==='left'?(turned?tz('Top frame','上格'):tz('Left frame','左格')):
+    (turned?tz('Bottom frame','下格'):tz('Right frame','右格'));
 }
-import {useState} from 'react';
-import {Thumb,useThumbUpdates} from '../windows/Filmstrip';
-import {GEOMETRY_DEFAULT} from '@shared/geometry';
-import {importPair,exportPair} from '../state/session';
+function PairLayers({pair,strip}:{pair:Pair;strip:boolean}){
+  useThumbUpdates();
+  const active=useSession(s=>s.hole);
+  const missing=useSession(s=>s.offline);
+  const gap=strip?1:pair.spacing;
+  return <div className="pair-layers" role="group" aria-label={tz('Half-frame layers','半格图层')} data-testid="slot">
+    <button className="pair-layer" aria-pressed={!active} onClick={()=>sessionStore.setState({hole:undefined})}>
+      <span className="pair-tile"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+        <rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m-4 6h4m12-6h4m-4 6h4M6 12h12"/>
+      </svg></span>
+      <span><b>{tz('Film','胶片')}</b><small>{tz('135 half · ','135 半格 · 间距 ')}{Number(gap.toFixed(2))} mm</small></span>
+    </button>
+    {(['left','right'] as const).map(side=>{
+      const frame=pair[side],name=frame?baseName(frame.path):tz('Empty','空格');
+      const absent=frame&&missing.includes(frame.path);
+      return <button className="pair-layer" key={side} aria-pressed={active===side}
+        title={frame?.path??tz('Add photo','添加照片')} data-testid={'pair-'+side} onClick={()=>sessionStore.setState({hole:side})}>
+        <span className="pair-tile" data-turned={pair.turned}>
+          {frame?<Thumb key={frame.path} path={frame.path} geometry={frame.geometry??GEOMETRY_DEFAULT} height={72}/>:<span>＋</span>}
+        </span>
+        <span><b>{pairLabel(pair.turned,side)}</b><small>{absent?tz('Missing · ','找不到 · '):''}{name}</small></span>
+      </button>;
+    })}
+  </div>;
+}
 export function HalfFrame(){
   const [macFolder,setMacFolder]=useState('');
-  const {pair,filmEdge}=useSession(s=>s.sidecar.params);
+  const {pair,filmEdge,simulateCapture}=useSession(s=>s.sidecar.params);
   const selected=useSession(s=>s.hole);
   const selection=useSession(s=>s.selection);
-  const key=selected??'right',h=pair?.[key];
+  const h=selected?pair?.[selected]:null;
   const set=(v:Partial<Pair>)=>setParams(p=>p.pair?{...p,pair:{...p.pair,...v}}:p);
-  const update=(v:Partial<Hole>)=>h&&set({[key]:{...h,...v}});
-  return <Section id="half" title={tz('Half frame','半格')}>
-    {platform().kind==='tauri'&&<button className="btn" onClick={()=>void importPair()}>{tz('Import .spektrapair','导入半格文件')}</button>}
-    {!pair?<button className="btn" disabled={!selection} onClick={()=>void createPair()}>{tz('Create half frame','新建半格')}</button>:<>
-      <button className="btn" onClick={()=>set({left:pair.right,right:pair.left})}>⇄ {tz('Swap','换位')}</button>
-      <button className="btn" onClick={()=>set({turned:!pair.turned})}>{pair.turned?tz('Side by side','左右排列'):tz('Stack','上下排列')}</button>
-      <ToggleRow label={tz('Film strip','连片')} on={filmEdge.active} onChange={active=>setParams(p=>({...p,filmEdge:{...p.filmEdge,active,format:'135_half',pair:true}}))}/>
+  const update=(v:Partial<Hole>)=>selected&&h&&set({[selected]:{...h,...v}});
+  if(!pair)return null;
+  return <Section id="half" title={tz('Half-frame pair','半格拼接')}
+    foldedNote={selected?pairLabel(pair.turned,selected):tz('Film','胶片')}>
+    <PairLayers pair={pair} strip={filmEdge.active}/>
+    {!selected?<><div className="row pair-layout">
+        <span className="row-label">{tz('Layout','排列')}</span>
+        <SegmentedSwitch value={pair.turned?'stack':'across'} options={[
+          {value:'across',label:tz('Side by side','左右排列')},{value:'stack',label:tz('Stack','上下排列')}
+        ]} onChange={value=>set({turned:value==='stack'})}/>
+      </div>
+      <ToggleRow label={tz('Film edge','片边')} on={filmEdge.active} onChange={active=>setParams(p=>({...p,filmEdge:{...p.filmEdge,active,format:'135_half',pair:true}}))}/>
       <ScrubSlider snap={0.1} disabled={filmEdge.active} label={tz('Gap (mm)','间距 (mm)')} range={[.5,2]} value={filmEdge.active?1:pair.spacing} zero={1} onChange={spacing=>set({spacing})}/>
-      <PillMenu label={tz('Edit','编辑')} testId="slot" value={key} options={[{value:'left',label:pair.turned?tz('Top','上格'):tz('Left','左格')},{value:'right',label:pair.turned?tz('Bottom','下格'):tz('Right','右格')}]} onChange={hole=>sessionStore.setState({hole})}/>
-      <Photo key={selection} pair={pair} path={h?.path??''} change={async path=>{
-        if(!path&&!(key==='left'?pair.right:pair.left))return;
-        const replacement=path?await makeHole(path):null;
-        const active=sessionStore.getState();
-        if(active.selection===selection&&active.sidecar.params.pair===pair)set({[key]:replacement});
-      }}/>
+      <button className="btn" onClick={()=>set({left:pair.right,right:pair.left})}>{tz('Swap frames','两格对调')}</button>
+      <p className="caption">{tz('Select a frame on the canvas to reposition it. Right-click to replace it.','点击画布中的一格即可选中，拖动调整位置，右键可替换照片。')}</p>
+      {platform().kind==='tauri'&&<details className="edge-more pair-more">
+        <summary>{tz('Transfer pair','半格互传')}</summary>
+        <label className="row"><span>{tz('Mac folder','Mac 原图目录')}</span><input className="unit-field" placeholder={tz('Optional','可选')} value={macFolder} onChange={e=>setMacFolder(e.target.value)}/></label>
+        <div className="pair-actions">
+          <button className="btn" onClick={()=>void importPair()}>{tz('Import pair…','导入半格文件…')}</button>
+          <button className="btn" onClick={()=>void exportPair(macFolder)}>{tz('Export pair…','导出半格文件…')}</button>
+        </div>
+        <p className="caption">{tz('Copy the originals separately. Use PairTransfer.swift to restore shared edits on Mac.','原图需另行复制。用 PairTransfer.swift 在 Mac 还原整组编辑。')}</p>
+      </details>}
+      <button className="btn pair-remove" onClick={()=>{if(confirm(tz('Remove pair and keep both originals?','移除半格并保留两张原图？')))void forgetPair()}}>{tz('Remove pair','移除半格')}</button>
+    </>:<>
       {h&&<>
-        <ToggleRow label={tz('Print also affects film','放大机同步到片边')} on={h.printFilm!==false} onChange={printFilm=>update({printFilm})}/>
-        <ToggleRow label={tz('Exposure also affects film','曝光同步到整卷')} on={!!h.exposureFilm} onChange={exposureFilm=>update({exposureFilm})}/>
-        {(h.grade||h.trim)&&<button className="btn" onClick={()=>update({grade:undefined,trim:undefined})}>{tz('Use strip print and grade','恢复整卷放大与调色')}</button>}
+        <div className="edge-subhead">{tz('Crop in frame','格内裁剪')}</div>
         <Position p={h} set={update}/>
+        <div className="edge-subhead">{tz('Exposure and print','曝光与放大')}</div>
+        <ToggleRow label={tz('Print also affects film','放大机同步到片边')} on={h.printFilm!==false} onChange={printFilm=>update({printFilm})}/>
+        <ToggleRow label={tz('Exposure also affects film','曝光同步到胶片')} on={!!h.exposureFilm} onChange={exposureFilm=>update({exposureFilm})}/>
+        {(h.grade||h.trim)&&<button className="btn" onClick={()=>update({grade:undefined,trim:undefined})}>{tz('Use strip print and grade','恢复胶片的放大与调色')}</button>}
         <ToggleRow label={tz('Meter','自动测光')} on={h.auto} onChange={auto=>update({auto})}/>
         {h.auto&&<PillMenu value={h.meter} options={opts(['adaptive','balanced','center','protect_highlights','protect_shadows'])} onChange={meter=>update({meter})}/>}
         <ScrubSlider snap={0.3333333333333333} label={tz('Exposure','曝光补偿')} range={[-5,5]} value={h.ev} onChange={ev=>{
@@ -150,21 +180,24 @@ export function HalfFrame(){
           setParams(p=>{
             const keep=(slot:Hole|null)=>slot&&({...slot,trim:slot.trim??trimOf(p)});
             return {...p,printBrightnessStops:Math.max(-3,Math.min(3,p.printBrightnessStops+ev-h.ev)),
-              pair:{...pair,left:keep(pair.left),right:keep(pair.right),[key]:keep({...h,ev})}};
+              pair:{...pair,left:keep(pair.left),right:keep(pair.right),[selected]:keep({...h,ev})}};
           });
         }}/>
-        {isRawPath(h.path)&&<>
+        {simulateCapture&&isRawPath(h.path)&&<>
           <PillMenu label={tz('White balance','白平衡')} value={modeOf(h.decode)} options={WB_MODES.map(value=>({value,label:value}))} onChange={v=>update({decode:withPreset(h.decode,null,v)})}/>
           <ScrubSlider snap={100} label={tz('Temperature','色温')} range={[2000,50000]} zero={5500} value={h.decode.temperature} onChange={v=>update({decode:withTemperature(h.decode,null,v)})}/>
           <ScrubSlider snap={5} label={tz('Tint','色调')} range={[-150,150]} value={h.decode.tint} onChange={v=>update({decode:withTint(h.decode,null,v)})}/>
         </>}
       </>}
-      {platform().kind==='tauri'&&<>
-        <label className="row"><span>Mac {tz('folder','原图目录')}</span><input className="unit-field" style={{flex:1,minWidth:0}} placeholder="/Users/…" value={macFolder} onChange={e=>setMacFolder(e.target.value)}/></label>
-        <button className="btn" onClick={()=>void exportPair(macFolder)}>{tz('Export .spektrapair','导出半格文件')}</button>
-        <p className="caption">{tz('References originals. Set the destination Mac folder for Mac use.','文件不含原图。传到 Mac 前填写原图在 Mac 上的目录。')}</p>
-      </>}
-      <button className="btn" onClick={()=>{if(confirm(tz('Remove pair and keep both originals?','移除半格并保留两张原图？')))void forgetPair()}}>{tz('Remove pair','移除半格')}</button>
+      <details className="edge-more pair-more" key={selection+':'+selected+':'+(h?.path??'')} open={!h}>
+        <summary>{h?tz('Replace photo','替换照片'):tz('Choose photo','选择照片')}</summary>
+        <Photo pair={pair} path={h?.path??''} change={async path=>{
+          if(!path&&!(selected==='left'?pair.right:pair.left))return;
+          const replacement=path?await makeHole(path):null;
+          const active=sessionStore.getState();
+          if(active.selection===selection&&active.sidecar.params.pair===pair&&active.hole===selected)set({[selected]:replacement});
+        }}/>
+      </details>
     </>}
   </Section>;
 }
@@ -193,7 +226,7 @@ export function Leaks(){
     setParams(q=>({...q,leakIndex,wide:{...q.wide,...transform,seed:seed()}}));
   }
   const amount=(leakAmount:number)=>setParams(q=>({...q,leakAmount,leaksEnabled:true,wideEnabled:true}));
-  return <Section trailing={<Checkbox on={p.leaksEnabled} onChange={leaksEnabled=>setParams(q=>({...q,leaksEnabled}))}/>} id="textures" title={tz('Light leaks','漏光')} onReset={()=>setParams(q=>({...q,leakIndex:1,leakAmount:0,wide:{scale:1.2,depth:.28,softness:0,direction:0,flip:0,seed:1},scratches:{...q.scratches,leakEnabled:false}}))}>
+  return <Section trailing={<Checkbox label={tz('Light leaks','漏光')} on={p.leaksEnabled} onChange={leaksEnabled=>setParams(q=>({...q,leaksEnabled}))}/>} id="textures" title={tz('Light leaks','漏光')} onReset={()=>setParams(q=>({...q,leakIndex:1,leakAmount:0,wide:{scale:1.2,depth:.28,softness:0,direction:0,flip:0,seed:1},scratches:{...q.scratches,leakEnabled:false}}))}>
     <fieldset disabled={!p.leaksEnabled} style={{border:0,padding:0,margin:0,minWidth:0}} inert={!p.leaksEnabled}>
     {ready?<>
       <ToggleRow label={tz('Sprocket leaks','齿孔漏光')} disabled={!p.leaksEnabled} on={w.leakEnabled} onChange={leakEnabled=>set({leakEnabled})}/>
@@ -220,7 +253,7 @@ export function Aging(){
   const p=useSession(s=>s.sidecar.params);
   const amount=(ageAmount:number)=>setParams(q=>({...q,ageAmount,ageEnabled:true}));
   return <Section id="aging" title={tz('Aging textures','做旧纹理')} onReset={()=>setParams(q=>({...q,ageIndex:1,ageAmount:0,ageBorder:false,ageFlip:0,ageRotation:0}))}
-    trailing={<Checkbox on={p.ageEnabled&&p.ageAmount>0&&!p.digitalIntermediate} onChange={ageEnabled=>setParams(q=>({...q,ageEnabled,ageAmount:q.ageAmount||.5}))}/>}>
+    trailing={<Checkbox label={tz('Aging textures','做旧纹理')} on={p.ageEnabled&&p.ageAmount>0&&!p.digitalIntermediate} onChange={ageEnabled=>setParams(q=>({...q,ageEnabled,ageAmount:q.ageAmount||.5}))}/>}>
     <PillMenu label={tz('Style','款式')} value={p.ageIndex} options={[1,2,3,4,5].map(value=>({value,label:String(value)}))} onChange={ageIndex=>setParams(q=>({...q,ageIndex}))}/>
     <ScrubSlider snap={0.01} label={tz('Strength','强度')} value={p.ageAmount} range={[0,1]} zero={.5} onChange={amount}/>
     <ToggleRow label={tz('Border only','仅片边')} on={p.ageBorder} onChange={ageBorder=>setParams(q=>({...q,ageBorder}))}/>

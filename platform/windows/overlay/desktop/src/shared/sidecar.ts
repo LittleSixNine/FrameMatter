@@ -14,7 +14,16 @@ import { macEffects, encodeDate, type FilmParams, FILM_PARAMS_DEFAULT, decodeFil
 
 export type FrameState = 'unprocessed' | 'processed' | 'stale';
 
+import {cleanInput,type Input} from './input';
+export function effective(p:FilmParams):FilmParams{
+ if(p.simulateCapture)return p;
+ return {...p,autoExposure:false,autoExposureMethod:'balanced',exposureCompensationEV:0,placementIsRight:false,
+  sceneLatitude:FILM_PARAMS_DEFAULT.sceneLatitude,sceneLatitudeOther:FILM_PARAMS_DEFAULT.sceneLatitudeOther,
+  sceneCurve:FILM_PARAMS_DEFAULT.sceneCurve,sceneMid:.5};
+}
 export interface DecodeSettings {
+  manualInput?:Input;
+  inputBalance?:Input;
   perspective?:{vertical:number;horizontal:number};
   rawInterpretation?:'legacy'|'shadowNeutralV1';
   whiteBalance: string;
@@ -48,7 +57,7 @@ export function newSidecar(): Sidecar {
     schemaVersion: 3,
     decoder: 'libraw',
     decode: {...DECODE_DEFAULT,rawInterpretation:'shadowNeutralV1'},
-    params: {...structuredClone(FILM_PARAMS_DEFAULT),autoExposureMethod:'adaptive'},
+    params: {...structuredClone(FILM_PARAMS_DEFAULT),autoExposureMethod:'adaptive',simulateCapture:false},
     adjustments: ADJUSTMENTS_DEFAULT,
     geometry: GEOMETRY_DEFAULT,
     solvedEV: null,
@@ -74,6 +83,8 @@ export function decodeSidecar(raw: unknown): Sidecar {
   let geometry = GEOMETRY_DEFAULT;
   if (o.geometry) geometry = decodeGeometry(o.geometry);
   else if (o.crop) geometry = decodeGeometry({ crop: o.crop });
+  const params={...(o.params?decodeFilmParams(o.params):FILM_PARAMS_DEFAULT), ...(o.paperBorder!==undefined?{paperBorder:paperId(o.paperBorder)}:{}), ...(o.noFilm===true?{noFilm:true}:{})};
+  if(params.filmEdge.active)params.paperBorder='';
   return {
     schemaVersion: 3,
     decoder: typeof o.decoder === 'string' ? o.decoder : 'coreimage',
@@ -83,9 +94,10 @@ export function decodeSidecar(raw: unknown): Sidecar {
       tint: typeof d.tint === 'number' ? d.tint : DECODE_DEFAULT.tint,
       lensCorrection: d.lensCorrection === true,
       rawInterpretation:d.rawInterpretation==='shadowNeutralV1'?'shadowNeutralV1':'legacy',
+      manualInput:cleanInput(d.manualInput),inputBalance:cleanInput(d.inputBalance),
       perspective:axes(d.perspective),
     },
-    params: {...(o.params?decodeFilmParams(o.params):FILM_PARAMS_DEFAULT), ...(o.paperBorder!==undefined?{paperBorder:paperId(o.paperBorder)}:{}), ...(o.noFilm===true?{noFilm:true}:{})},
+    params,
     adjustments: o.adjustments ? decodeAdjustments(o.adjustments) : ADJUSTMENTS_DEFAULT,
     geometry,
     solvedEV: typeof o.solvedEV === 'number' ? o.solvedEV : null,

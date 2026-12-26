@@ -187,6 +187,10 @@ struct spk_session {
     // `spk_open` is documented not to retain the caller's pointer, so exactly
     // one copy is unavoidable; this makes that copy the upload.
     Image source;
+    // A resident child owns its own negative, grade and session settings.
+    // Only the unmodified, exact 800-pixel input follows the original GPU
+    // image. The render worker serialises producers and consumers.
+    std::shared_ptr<Image> card_input=std::make_shared<Image>();
 
     Params params;
     std::optional<std::vector<meter::FaceBox>> faces;
@@ -782,6 +786,10 @@ namespace {
 // Where `open`'s pixels are: a host array (`spk_open`) or a buffer already on
 // the device (`spk_open_device`). Exactly one of the two pointers is set.
 struct FrameIn {
+    // Windows host only. The render worker owns this reference until open
+    // returns. Image assignment retains the immutable RGB buffer, never the
+    // donor's params, negative, metering, transforms or render scratch.
+    const Image* resident = nullptr;
     const float* host = nullptr;
     void* device = nullptr;
     uint32_t width = 0, height = 0, channels = 0;
@@ -977,7 +985,9 @@ spk_session* open_frame(spk_engine* engine, const FrameIn& frame, const char* pa
     // A device frame always goes through `spk_take_rgb`, even at three
     // channels: the kernel is the copy, and the caller's buffer is only
     // borrowed for this call, so the session must not keep it as its source.
-    {
+    if (frame.resident) {
+        session->source = *frame.resident;
+    } else {
         engine->gpu->begin_frame();
         Image uploaded;
         uploaded.h = frame.height;
@@ -1070,6 +1080,29 @@ spk_session* spk_open(spk_engine* engine, const spk_image* input, const char* pa
     return open_frame(engine, frame, params_delta_json, out_json);
 }
 
+// Private entry points of this Windows host, deliberately not part of the
+// cross-platform spk_engine.h API. Calls are serialized on its render worker.
+spk_session* fm_open_resident(spk_session* donor, const char* faces_json,
+                              const char* params, char** reply) {
+    FrameIn frame;
+    frame.resident = &donor->source;
+    frame.width = donor->source.w;
+    frame.height = donor->source.h;
+    frame.channels = donor->source.c;
+    auto* child=open_frame(donor->engine, frame, params, reply, faces_json);
+    if(child){
+        child->card_input=donor->card_input;
+        // Source identity includes the direct flag. Copy only the identical
+        // measurement; ensure_meter checks all of its settings on every use.
+        if(!faces_json && !donor->faces && donor->meter.valid) child->meter=donor->meter;
+    }
+    return child;
+}
+
+size_t fm_release_idle(spk_engine* engine) {
+    return engine && engine->gpu ? engine->gpu->trim_pool(0) : 0;
+}
+
 spk_session* spk_open_device(spk_engine* engine, const spk_device_image* input,
                              const char* params_delta_json, char** out_json) {
     if (!engine || !input || !input->buffer) { g_error = "engine or buffer is null"; return nullptr; }
@@ -1110,6 +1143,12 @@ bool tier_image(spk_session* session, const Tier& tier, Image& out, std::string&
     gpu::Gpu* gpu = session->engine->gpu;
     // Already on the device, three channels, from `spk_open`.
     const Image& full = session->source;
+    if(edge==800 && session->card_input->valid()){
+        state.image=*session->card_input;
+        state.image_long_edge=edge;
+        out=state.image;
+        return true;
+    }
     Image scaled;
     if (!downscale(gpu, full, edge, scaled, error)) return false;
     if (scaled.buf.get() == full.buf.get()) {
@@ -1129,6 +1168,7 @@ bool tier_image(spk_session* session, const Tier& tier, Image& out, std::string&
         state.image = kept;
     }
     state.image_long_edge = edge;
+    if(edge==800)*session->card_input=state.image;
     out = state.image;
     return true;
 }
@@ -1363,6 +1403,13 @@ spk_status render_tier(spk_session* session, const char* tier_name, bool use_rep
 
 spk_status spk_reprint(spk_session* session, const char* tier, spk_result* out) {
     return render_tier(session, tier, /*use_reprint=*/true, out);
+}
+
+int spk_session_outputs_cineon(spk_session* session) {
+    if (!session) return 0;
+    std::lock_guard<std::mutex> guard(session->lock);
+    const auto& p = session->params;
+    return p.io.digital_intermediate && !p.io.scan_film && !p.film.info.is_positive();
 }
 
 spk_status spk_render(spk_session* session, const char* tier, spk_result* out) {
@@ -2459,7 +2506,7 @@ spk_status spk_progress(spk_session* session, const char* progress_id, char** ou
         out.set("strip_segments", std::move(segments));
     }
     out.set("done", Json(p.done));
-    out.set("cancelled", Json(p.cancelled));
+    out.set("cancelled", Json(bool(p.cancelled)));
     if (out_json) *out_json = dup_json(out);
     return SPK_OK;
 }

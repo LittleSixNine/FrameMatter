@@ -6,6 +6,7 @@ test('latitude previews one drag without writing intermediate exposures', async 
   await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full', {timeout:20000});
   await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   const plot=page.getByTestId('latitude-plot');
   await expect(plot).toBeVisible();
   const exposure=()=>page.evaluate(()=> (window as unknown as Window & { __spk: { sessionStore: typeof sessionStore } }).__spk.sessionStore.getState().sidecar.params.exposureCompensationEV);

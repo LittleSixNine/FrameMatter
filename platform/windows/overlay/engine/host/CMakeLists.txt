@@ -10,6 +10,25 @@ add_executable(spektralab-host
     white_balance.cpp
 )
 target_compile_features(spektralab-host PRIVATE cxx_std_20)
+
+# The engine library may be unchanged after a host-only fix. Track the
+# separate decoder/compositor revision even when the release tag is unchanged.
+file(GLOB host_inputs CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*.cpp" "*.hpp" "*.h")
+set(host_sources "")
+foreach(input IN ITEMS "../cmake/LibRaw.cmake" "../cmake/fm_ahd.hpp")
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${input}" digest)
+    string(APPEND host_sources "${input}:${digest}|")
+endforeach()
+string(APPEND host_sources "ahd=${FM_PARALLEL_AHD}:${ahd_sha}|")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/fm_ahd.hpp")
+foreach(input IN LISTS host_inputs)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${input}")
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${input}" digest)
+    string(APPEND host_sources "${input}:${digest}|")
+endforeach()
+string(SHA256 host_revision "${host_sources}")
+string(SUBSTRING "${host_revision}" 0 20 host_revision)
+set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS FM_HOST_REVISION="${host_revision}")
 target_include_directories(spektralab-host PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../include"

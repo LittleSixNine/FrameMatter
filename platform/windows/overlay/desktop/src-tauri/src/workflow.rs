@@ -31,6 +31,8 @@ pub async fn workflow_save(
     data: Value,
 ) -> Result<Option<String>, String> {
     let (label, ext) = match kind.as_str() {
+        "presets" => ("FrameMatter-presets","json"),
+        "preferences" => ("FrameMatter-preferences", "json"),
         "pair" => ("Half-Frame", "spektrapair"),
         "report" => ("FrameMatter-diagnostics", "json"),
         _ => return Err("Invalid format".into()),
@@ -51,9 +53,26 @@ pub async fn workflow_save(
     {
         return Err(format!("Expected .{ext}"));
     }
+    if path.try_exists().map_err(|e|e.to_string())? {
+        return Err("Choose a new file name / 请选择新文件名".into());
+    }
     let raw = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+    if kind=="presets"&&raw.len()>16*1024*1024{return Err("Archive too large".into())}
     files::write_atomic(&path, &raw)?;
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn workflow_open(app:AppHandle,kind:Option<String>)->Result<Option<Value>,String>{
+    let presets=kind.as_deref()==Some("presets");
+    let limit=if presets{16*1024*1024}else{1024*1024};
+    let Some(file)=app.dialog().file().add_filter(if presets{"FrameMatter presets"}else{"FrameMatter preferences"},&["json"]).blocking_pick_file() else{return Ok(None)};
+    let path=file.into_path().map_err(|e|e.to_string())?;
+    if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("json")){return Err("Expected .json".into())}
+    let mut data=Vec::new();
+    fs::File::open(path).map_err(|e|e.to_string())?.take(limit+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+    if data.len()>limit as usize{return Err("Archive too large".into())}
+    serde_json::from_slice(&data).map(Some).map_err(|e|e.to_string())
 }
 
 use std::io::Write;

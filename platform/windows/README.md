@@ -1,4 +1,18 @@
-# FrameMatter Windows 0.1.1
+# FrameMatter Windows Build 2
+
+[Download the installer or portable archive](https://github.com/LittleSixNine/FrameMatter/releases/tag/windows-v0.2.0)
+for Windows x64. The version used for updates is `0.2.0`.
+See the [release notes](../../docs/releases/windows-build-2.md).
+
+Both packages are unsigned. Compare the SHA-256 of your download with
+`SHA256SUMS.txt` using `Get-FileHash -Algorithm SHA256`. For the portable
+version, extract the complete ZIP to a writable folder and run
+`FrameMatter.exe` there. Leave the DLLs, host and resources in place.
+
+The installer defaults to a separate per-user folder for Build 2.
+Existing Windows 0.1.1 settings and edits use the same application profile.
+In an existing installation folder, confirm the upgrade to keep the previous
+directory as a backup. Close the editor before upgrading.
 
 The Windows desktop uses Tauri, WebView2 and a Vulkan host. The files under
 `overlay/` replace or extend the corresponding repository files only inside
@@ -8,13 +22,12 @@ resources and DLLs together. See [half-frame exchange](PairTransfer.md).
 
 ## Compatibility
 
-The x64 build needs WebView2 and a Vulkan driver. The installer and portable package
-are unsigned. The application ID is `app.framematter.windows`. If a current
+The x64 build needs WebView2 and a Vulkan driver. The application ID is `app.framematter.windows`. If a current
 edit is missing, a matching validation profile edit takes precedence over
 an adjacent settings file. Adjacent records are copied, never deleted.
 Keep older profiles for recovery. WebView preferences are profile-specific.
 
-0.1.1 runs alongside 0.1. For an image without a current edit or a neighbouring
+For an image without a current edit or a neighbouring
 sidecar, Windows can import an older edit from the 0.1 app profile. It checks
 the original path and file size and rejects files created or modified after
 the record was saved. Version 0.1 did not store a Windows file ID. Its record
@@ -27,16 +40,16 @@ fonts. CoreText and Windows outlines can produce visibly different letters.
 Changing the text rasterizer invalidates the print cache.
 
 The engine build runs `build-photo.sh` for hash-pinned Exiv2 and Lensfun
-dependencies. Corrections require a matching RAW lens profile. Supported
-exports preserve descriptive metadata including GPS when present.
+dependencies. Corrections require a matching RAW lens profile. By default,
+exports retain supported camera, date and author fields. GPS requires an explicit opt-in.
 
 ## Cross-build from Apple silicon
 
-Install Xcode command-line tools, Python 3, Node/npm, CMake, Ninja, MinGW-w64
+Install Xcode command-line tools, Python 3, Node 24 with npm, CMake 3.20 or later, Ninja, MinGW-w64
 (POSIX threads), Vulkan Headers, glslang, SPIR-V Tools, NSIS and Rust with
 rust-src. The scripts use the Homebrew prefix /opt/homebrew. The release
 build uses Rust 1.98.1 and builds the standard library for x86_64-pc-windows-gnu.
-Run these commands from the repository root.
+Put the current Node and CMake tools first on PATH. Run these commands from the repository root.
 
 ```sh
 python3 platform/windows/prepare.py
@@ -75,3 +88,11 @@ bash platform/windows/build-installer.sh
 The packages are unsigned. The installer uses a per-user directory.
 For UI tests run `npm run check` and `npm run test:e2e` in the prepared
 desktop directory with Playwright Chromium installed.
+
+
+Run the standalone regression checks for the transfer tool and metering on macOS.
+
+```sh
+python3 platform/windows/validation/test_pair_transfer.py
+python3 platform/windows/validation/test-meter-key.py
+```

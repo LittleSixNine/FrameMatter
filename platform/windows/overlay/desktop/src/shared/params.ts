@@ -1,3 +1,4 @@
+import {cleanInput} from './input';
 import type { FileMetadata } from './protocol';
 // params.ts — Layer 1: the engine's parameters as the interface holds them.
 // A port of `Model/Params.swift` (FilmParams) with the same two rules:
@@ -462,12 +463,15 @@ export function dateText(stamp:string,order:string){
 import {dateGate,gates,diffusionDefault,doubleDefault,wearDefault,wearFormats,holeDefault,type Pair} from './effects';
 import {paperId} from './paper';
 export interface FilmParams {
+  simulateCapture:boolean;
   diffusion:typeof diffusionDefault;
   doubleExposure:typeof doubleDefault;
   scratches:typeof wearDefault;
   pair:Pair|null;
   paperBorder:string;
   noFilm?: boolean;
+  cropScaleOverride?: boolean;
+  blueOverride?: boolean;
   filmStock: string;
   printStock: string;
   exposureCompensationEV: number;
@@ -510,6 +514,7 @@ export interface FilmParams {
 }
 
 export const FILM_PARAMS_DEFAULT: FilmParams = {
+  simulateCapture:true,
   filmStock: 'kodak_portra_400',
   printStock: 'kodak_supra_endura',
   exposureCompensationEV: 0,
@@ -585,6 +590,8 @@ function decodeShape<T extends object>(raw: unknown, d: T): T {
 export function decodeFilmParams(raw: unknown): FilmParams {
   const o = obj(raw);
   const base = decodeShape(o, FILM_PARAMS_DEFAULT);
+  if(typeof o.cropScaleOverride==='boolean') base.cropScaleOverride=o.cropScaleOverride;
+  if(typeof o.blueOverride==='boolean') base.blueOverride=o.blueOverride;
   base.autoExposureMethod =
     'autoExposureMethod' in o ? (typeof o.autoExposureMethod === 'string' ? o.autoExposureMethod : null) : null;
   if (!('filmStock' in o)) base.autoExposureMethod = FILM_PARAMS_DEFAULT.autoExposureMethod;
@@ -612,6 +619,7 @@ export function decodeFilmParams(raw: unknown): FilmParams {
     return h.path?{...h,geometry:o.geometry?decodeGeometry(o.geometry):undefined,grade:o.grade?decodeAdjustments(o.grade):undefined,
       trim:o.trim?decodeShape(o.trim,{printBrightnessStops:0,yFilterShift:0,mFilterShift:0,preflashExposure:0}):undefined,
       printFilm:o.printFilm!==false,exposureFilm:o.exposureFilm===true,decode:{...decodeShape(o.decode,{whiteBalance:'As Shot',temperature:5500,tint:0,lensCorrection:false}),
+        manualInput:cleanInput(obj(o.decode).manualInput),inputBalance:cleanInput(obj(o.decode).inputBalance),
         rawInterpretation:obj(o.decode).rawInterpretation==='shadowNeutralV1'?'shadowNeutralV1':'legacy',
         perspective:decodeShape(obj(o.decode).perspective,{horizontal:0,vertical:0})}}:null;
   };
@@ -811,7 +819,7 @@ export function wire(p: FilmParams, gate: FeatureGate = ALL_FEATURES): WireField
       { name: 'digital_intermediate', value: di, layer: 'print' },
       {
         name: 'digital_intermediate_blue_compensation',
-        value: di && gate.diBlueCompensation,
+        value: di && (p.blueOverride ?? gate.diBlueCompensation),
         layer: 'print',
       },
     );

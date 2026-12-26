@@ -41,13 +41,20 @@ export function cutsFrame(sc:Sidecar){
 export function printGeometry(sc:Sidecar){
   return cutsFrame(sc)?GEOMETRY_DEFAULT:sc.geometry;
 }
+import {cleanInput} from './input';
+function effectiveDecode(d:DecodeSettings,raw:boolean,simulate:boolean):WireDecode|null{
+ const wb=decodeWire(simulate?d:{...d,whiteBalance:'As Shot'},raw);
+ const input=cleanInput(simulate?{warmth:d.inputBalance?.warmth,tint:d.inputBalance?.tint}:d.manualInput);
+ return simulate&&!Object.values(input).some(Boolean)?wb:{...wb,...(!simulate?{direct:true}:{}),...(Object.values(input).some(Boolean)?{input}:{})};
+}
 export function sourceRequest(path:string,sc:Sidecar,raw=isRawPath(path)){
   const {pair,doubleExposure:d,filmEdge,noFilm}=sc.params;
   const actual=pair?.left?.path||pair?.right?.path||path;
-  const base=pair?null:decodeWire(sc.decode,raw);
+  const sim=sc.params.simulateCapture;
+  const base=pair?{direct:true}:effectiveDecode(sc.decode,raw,sim);
   const overlay=d.active&&d.path&&!noFilm?d:undefined;
-  const slot=(h:Hole|null)=>h&&({path:h.path,geometry:h.geometry,turns:h.turns,flipped:h.flipped,scale:h.scale,x:h.x,y:h.y,ev:h.ev,auto:h.auto,meter:h.meter,
-    decode:decodeWire(h.decode,isRawPath(h.path))});
+  const slot=(h:Hole|null)=>h&&({path:h.path,geometry:h.geometry,turns:h.turns,flipped:h.flipped,scale:h.scale,x:h.x,y:h.y,ev:sim?h.ev:0,auto:sim&&h.auto,meter:h.meter,
+    decode:effectiveDecode(h.decode,isRawPath(h.path),sim)});
   const [long,short]=gates[filmEdge.format]??gates['135']!;
   const gate=onFilm(sc)?{ratio:long/short,orientation:filmEdge.orientation,geometry:cropGeometry(sc)}
     :cutsFrame(sc)?{ratio:0,geometry:sc.geometry}:undefined;

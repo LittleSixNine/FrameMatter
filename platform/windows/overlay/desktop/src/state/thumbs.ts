@@ -13,11 +13,20 @@ interface Entry {
 const MAX_CONCURRENT = 2;
 
 import {settingsStore} from './settings';
-import {cached,remember} from './thumbDisk';
+import {invoke} from '@tauri-apps/api/core';
+import {inTauri} from '../host/transport';
+import {cached,remember,cacheGeneration} from './thumbDisk';
 import type {FileEntry} from '../platform';
 class ThumbCache {
   private keys=new Map<string,string>();
   private generation=0;
+  private build='';
+  setBuild(build:string){
+    if(this.build===build)return;
+    this.build=build;
+    this.reset();
+    this.emit();
+  }
   index(files:FileEntry[]){
     this.keys=new Map(files.map(f=>[f.path,JSON.stringify([f.path,f.mtime_ms,f.size])]));
   }
@@ -84,13 +93,15 @@ class ThumbCache {
   private pump() {
     while (this.running < MAX_CONCURRENT && this.queue.length) {
       const path = this.queue.shift()!;
-      const generation=this.generation;
+      const generation=this.generation,diskGeneration=cacheGeneration();
       this.running++;
       void (async () => {
         try {
-          const key=this.keys.get(path)??'';
+          const stamp=inTauri()?await invoke('preview_identity',{image:path}).catch(()=>null):null;
+          const key=stamp&&this.build?'photo:'+JSON.stringify([this.build,320,stamp]):inTauri()?'':this.keys.get(path)??'';
+          if(generation!==this.generation)return;
           const url=await cached(key).catch(()=>null)??await rgbaToURL(await host().thumbnail(path,320),undefined,
-            blob=>void remember(key,blob).catch(()=>{}));
+            blob=>void remember(key,blob,diskGeneration).catch(()=>{}));
           if(generation!==this.generation||this.map.get(path)?.print){if(url)URL.revokeObjectURL(url);return}
           if (url && !this.map.get(path)?.print) this.map.set(path, { url, print: false });
           else if (!url) this.failed.add(path);

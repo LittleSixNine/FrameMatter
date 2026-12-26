@@ -34,7 +34,7 @@ void shooting_metadata(const std::filesystem::path& path, Metadata& m) {
 }
 // Copy descriptive fields only. The encoder owns orientation, layout, ICC,
 // bit depth and dimensions; never replay source edits or raw previews.
-static bool descriptive(const Exiv2::Xmpdatum& d) {
+static bool descriptive(const Exiv2::Xmpdatum& d,int policy) {
     static const std::set<std::string> names{
         "dc.creator","dc.rights","dc.description","dc.subject","dc.title",
         "xmp.Rating","xmp.Label","xmp.CreateDate","exif.GPSProcessingMethod","exif.GPSAreaInformation",
@@ -47,10 +47,14 @@ static bool descriptive(const Exiv2::Xmpdatum& d) {
         "iptc.SubjectCode","iptc.CreatorContactInfo"
     };
     const auto tag=d.tagName();
+    if(d.groupName()=="exif"&&tag.starts_with("GPS"))return policy&8;
+    if(tag=="CreateDate"||tag=="DateCreated")return policy&2;
+    if(!(policy&4))return false;
     return names.contains(d.groupName()+"."+tag.substr(0,tag.find_first_of("[/")));
 }
 
-void export_metadata(const std::filesystem::path& path, std::vector<uint8_t>& bytes, uint32_t w, uint32_t h) {
+void export_metadata(const std::filesystem::path& path, std::vector<uint8_t>& bytes, uint32_t w, uint32_t h,int policy) {
+    if(policy<0||policy>15)throw std::runtime_error("Invalid metadata policy");
     static const bool xmp=Exiv2::XmpParser::initialize();
     Exiv2::ExifData fields;
     Exiv2::IptcData iptc;
@@ -65,21 +69,29 @@ void export_metadata(const std::filesystem::path& path, std::vector<uint8_t>& by
                 static const std::set<std::string> image{"Make","Model","Artist","Copyright","ImageDescription","DateTime"};
                 for(const auto& d:src->exifData()){
                     const auto group=d.groupName(), name=d.tagName();
+                    const bool date=name.find("Time")!=std::string::npos&&name!="ExposureTime"&&name!="SelfTimerMode";
+                    const bool author=name=="Artist"||name=="Copyright"||name=="CameraOwnerName"||name=="ImageDescription"||name=="UserComment";
+                    if(!(policy & (group=="GPSInfo"?8:author?4:date?2:1))) continue;
                     if((group=="Image" && image.contains(name)) || group=="GPSInfo" ||
                        (group=="Photo" && name!="MakerNote" && name!="ColorSpace" &&
                         name!="ComponentsConfiguration" && name!="CompressedBitsPerPixel" && name!="CFAPattern" &&
                         name!="PixelXDimension" && name!="PixelYDimension" && name!="InteroperabilityTag" &&
                         !name.starts_with("0x"))) fields.add(d);
                 }
-                iptc=src->iptcData();
+                // Do not forward opaque IPTC payloads when any category is private.
+                for(const auto& v:src->iptcData()){
+                    const auto name=v.tagName();
+                    if(policy==15 || ((policy&4)&&(name=="Byline"||name=="Copyright"||name=="Credit")) ||
+                       ((policy&2)&&(name=="DateCreated"||name=="TimeCreated")))iptc.add(v);
+                }
                 if(xmp){
-                    for(const auto& d:src->xmpData()) if(descriptive(d)) tags.add(d);
+                    for(const auto& d:src->xmpData()) if(descriptive(d,policy)) tags.add(d);
                     // PNG stores IPTC in a legacy raw profile. Also provide the
                     // equivalent descriptive fields for XMP-only readers.
                     Exiv2::XmpData mapped;
                     Exiv2::copyIptcToXmp(iptc,mapped);
                     for(const auto& d:mapped)
-                        if(descriptive(d) && tags.findKey(Exiv2::XmpKey(d.key()))==tags.end()) tags.add(d);
+                        if(descriptive(d,policy) && tags.findKey(Exiv2::XmpKey(d.key()))==tags.end()) tags.add(d);
                 }
             } catch(const Exiv2::Error&) {
                 // LibRaw also supports formats that Exiv2 cannot identify.
@@ -97,7 +109,7 @@ void export_metadata(const std::filesystem::path& path, std::vector<uint8_t>& by
         if(existing!=ex.end()) ex.erase(existing);
         ex.add(d);
     }
-    ex["Exif.Image.Software"]="FrameMatter 0.1.1";
+    ex["Exif.Image.Software"]="FrameMatter 0.2.0";
     ex["Exif.Photo.ColorSpace"]=uint16_t(65535);
     ex["Exif.Image.Orientation"]=uint16_t(1);
     ex["Exif.Photo.PixelXDimension"]=w;

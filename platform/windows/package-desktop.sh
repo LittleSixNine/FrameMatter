@@ -6,7 +6,21 @@ packages="$PWD/packages"
 mkdir -p "$packages"
 stage="$(mktemp -d "$PWD/ui-stage.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
-name=FrameMatter-Windows-0.1.1-x64
+name=FrameMatter-Windows-0.2.0-x64
+profile="$(python3 - <<'PY_PROFILE'
+import json
+from pathlib import Path
+app = json.loads(Path("snapshot/desktop/src-tauri/tauri.conf.json").read_text())
+if app["version"] != "0.2.0" or app["identifier"] not in {"app.framematter.windows", "app.framematter.windows.lab26"}:
+    raise SystemExit("Unexpected Windows application version or profile")
+print(app["identifier"])
+PY_PROFILE
+)"
+if test "$profile" = app.framematter.windows.lab26; then
+    name=FrameMatter-Windows-Lab26-x64
+    packages="$PWD/validation-packages"
+    mkdir -p "$packages"
+fi
 dir="$stage/$name"
 mkdir -p "$dir/host"
 cp snapshot/desktop/src-tauri/target/x86_64-pc-windows-gnu/release/framematter.exe "$dir/FrameMatter.exe"
@@ -36,12 +50,15 @@ cp deps/vendor/webview2-com-sys-0.39.1/x64/WebView2Loader.dll "$dir/"
 file "$dir/WebView2Loader.dll" | grep 'x86-64'
 cp snapshot/engine/third_party/stb/LICENSE "$dir/licenses/stb-LICENSE.txt"
 cat > "$dir/README.txt" <<'TXT'
-FrameMatter Windows x64 · 0.1.1
+FrameMatter Windows Build 2 · 0.2.0 · x64
 完整解压到可写的本地目录，运行 FrameMatter.exe。请保留同目录的 fm_meter.dll、spektralab-host.exe 和 host 文件夹。
 需要 Microsoft Edge WebView2 运行时、支持 Vulkan 的显卡和驱动。
-已用 NVIDIA RTX 3070 测试合成 DNG 和色卡。片边字体和日期抗锯齿与 Mac 有差异。此版本未签名。
+片边字体和日期抗锯齿与 Mac 有差异。此版本未签名。
 首次使用请在照片副本上操作。老化与漏光纹理见 licenses 中的来源声明。
 TXT
+if test "$name" = FrameMatter-Windows-Lab26-x64; then
+    printf '%s\n' 'Lab26 · 隔离验证包，版本资源 0.2.0。仅用于独立样本。未经 Windows 真机验收。' >> "$dir/README.txt"
+fi
 cd "$dir"
 for exe in *.exe; do
     file "$exe" | grep 'PE32+.*x86-64'

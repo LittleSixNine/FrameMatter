@@ -1,3 +1,4 @@
+import {settingsStore as wheelPrefs} from '../state/settings';
 import {useActionMenu} from '../controls/controls';
 import {cropGeometry,printGeometry} from '@shared/effects';
 // Canvas.tsx — the picture: WebGL2 draw, fit / 100 % / zoom / pan, the crop
@@ -9,7 +10,7 @@ import {cropGeometry,printGeometry} from '@shared/effects';
 // *native* pixels per device pixel, so "100 %" is the frame's own pixels
 // whatever tier is on the canvas (§7.3: zoom selects no tier).
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type Geometry,
   type Point,
@@ -37,13 +38,12 @@ import {
   sessionStore,
   setComparePosition,
   setGeometry,
-  setOriginal,
   setView,
   useSession,
 } from '../state/session';
 import { HistogramOverlay, histogramOf, type Histogram } from './histogram';
 import { publishOutput } from './output';
-import { useI18n } from '../i18n';
+import { tz,useI18n } from '../i18n';
 
 const SURROUND = 0x5f / 255;
 
@@ -89,6 +89,42 @@ export function computeLayout(
   return { viewport, offset: { x: ox, y: oy }, outSize, out, zoom, fitZoom, display, native };
 }
 
+import {timing} from '@shared/interaction';
+function WorkIndicator(){
+ const active=useSession(s=>!!s.openingPath||s.developing||s.redecoding||s.printActivity==='running');
+ const exposure=useSession(s=>s.draftBusy||s.exposureRequest&&s.printActivity==='running');
+ const frame=useSession(s=>s.openingPath??s.selection);
+ const loading=useSession(s=>!!s.openingPath||s.developing&&!s.engineSession);
+ const enabled=useSettings(s=>s.hud&&(!exposure||s.exposureHUD));
+ const [elapsed,tick]=useState(0);
+ const lastDrag=useRef(-Infinity),adjusting=useRef(false);
+ const [mute,suppress]=useState(false);
+ useEffect(()=>{
+   const start=(e:PointerEvent)=>{if(e.target instanceof Element&&e.target.closest('.scrub,.value-field')){adjusting.current=true;suppress(true)}};
+   const end=()=>{if(adjusting.current){lastDrag.current=performance.now();adjusting.current=false}};
+   window.addEventListener('pointerdown',start,true);window.addEventListener('pointerup',end,true);
+   window.addEventListener('pointercancel',end,true);window.addEventListener('blur',end);
+   return ()=>{window.removeEventListener('pointerdown',start,true);window.removeEventListener('pointerup',end,true);window.removeEventListener('pointercancel',end,true);window.removeEventListener('blur',end)};
+ },[]);
+ useEffect(()=>{
+   tick(0);
+   if(!active||!enabled)return;
+   const start=performance.now();
+   suppress(adjusting.current||start-lastDrag.current<600);
+   let timer=setTimeout(update,500);
+   function update(){
+     const ms=Math.round(performance.now()-start);tick(ms);
+     timer=setTimeout(update,ms<500?500-ms:ms<3000?3000-ms:1000);
+   }
+   return ()=>clearTimeout(timer);
+ },[active,frame,enabled]);
+ const kind=timing(elapsed,mute?0:Infinity,!!exposure);
+ if(!enabled||!frame||!active&&!exposure||kind==='none')return null;
+ return <div className="work-label" role="status">
+  {exposure?tz('Exposure','曝光'):loading?tz('Loading photo','加载照片'):tz('Processing','正在处理')}
+  {kind==='detail'&&<> · {Math.floor(elapsed/1000)} s <progress/></>}
+ </div>
+}
 export function Canvas() {
   const actions=useActionMenu();
   const { tz } = useI18n();
@@ -101,8 +137,11 @@ export function Canvas() {
   const uploaded = useRef({ print: null as unknown, original: null as unknown });
 
   const exposureGain=useSession(s=>s.exposureGain);
-  const imageVersion = useSession((s) => s.imageVersion);
+  // New pixels still trigger a render of this component. A hidden
+  // comparison source should not redraw the print or read a histogram.
+  useSession((s) => s.imageVersion);
   const geometry = useSession((s) => s.tool==='crop'?cropGeometry(s.sidecar):printGeometry(s.sidecar));
+  const rangeOnly=useSession(s=>s.rangeOnly);
   const picker=useSession(s=>s.picker);
   const adjustments = useSession(s=>finalGrade(s.sidecar.params,s.sidecar.adjustments));
   const nativeSize = useSession((s) => s.nativeSize);
@@ -146,42 +185,51 @@ export function Canvas() {
     loadPaper(id).then(p=>{if(current)setSheet(p)}).catch(e=>{if(current)sessionStore.setState({lastError:String(e)})});
     return ()=>{current=false};
   },[id]);
-  const paper=sheet?.id===id&&!cropping?sheet:undefined;
+  const paper=sheet?.id===id&&!cropping&&(!showingOriginal||exportOpen)?sheet:undefined;
   const img=frameImages.print;
+  const before=comparing||showingOriginal?frameImages.original:null;
+  const proofOriginal=showingOriginal&&!exportOpen?before:null;
   const factor=img&&nativeSize?Math.max(nativeSize.width,nativeSize.height)/Math.max(img.width,img.height):1;
   const native = edge&&!cropping&&img?{width:Math.round(img.width*factor),height:Math.round(img.height*factor)}:nativeSize ?? (frameImages.print ? { width: frameImages.print.width, height: frameImages.print.height } : null);
-  const layout =
-    native && size.width > 0
+  const sourceWidth=native?.width,sourceHeight=native?.height;
+  const layout = useMemo(() =>
+    sourceWidth && sourceHeight && size.width > 0
       ? computeLayout(
           { width: Math.round(size.width * size.dpr), height: Math.round(size.height * size.dpr) },
-          native,
+          {width:sourceWidth,height:sourceHeight},
           geometry,
           cropping,
           view,
           cropping ? 24 * size.dpr : 0,paper?.id,
         )
-      : null;
+      : null, [sourceWidth,sourceHeight,size,geometry,cropping,view,paper?.id]);
   useEffect(() => {
     if (layout) {
       noteFitZoom(layout.fitZoom);
       noteCanvasPx(layout.viewport.width, layout.viewport.height);
     }
-  });
+  },[layout]);
 
   // The frame's textures, uploaded once per image. Both the draw and the
   // output (navigator, histogram) need them; the output must not depend on the
   // draw having run first, which it has not while the canvas is unmeasured --
   // a histogram computed from no image then never came back.
   const ensureUploaded = (r: GLRenderer) => {
+    if(!selection && !frameImages.print){
+      r.releaseFrames();
+      uploaded.current={print:null,original:null};
+      return;
+    }
     if (uploaded.current.print !== frameImages.print) {
       r.setImage(frameImages.print);
       uploaded.current.print = frameImages.print;
     }
-    if (uploaded.current.original !== frameImages.original) {
+    if ((!frameImages.original || comparing || showingOriginal) && uploaded.current.original !== frameImages.original) {
       r.setOriginal(frameImages.original);
       uploaded.current.original = frameImages.original;
     }
   };
+
 
   // Draw.
   useEffect(() => {
@@ -211,11 +259,12 @@ export function Canvas() {
       sourceSize: layout.native,
       adjustments,
       compare: showingOriginal ? 2 : comparing ? 1 : 0,
-      exposureGain,split: comparePosition,
+      rangeOnly,exposureGain,split: comparePosition,
       surround: SURROUND,
     };
     r.draw(state);
-  }, [exposureGain,imageVersion, layout?.zoom, layout?.offset.x, layout?.offset.y, size, geometry, adjustments, cropping, comparing, comparePosition, showingOriginal, layout,paper]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rangeOnly,exposureGain,img,before,selection,size,geometry,adjustments,cropping,comparing,comparePosition,showingOriginal,layout,paper]);
 
   // The output, small: navigator and histogram (the canvas's frame, trap 33).
   useEffect(() => {
@@ -225,6 +274,7 @@ export function Canvas() {
       setHistogram(null);
       return;
     }
+    let current=true;
     const t = setTimeout(() => {
       const out = pageSize(outputSize(geometry,native),paper?.id);
       // Small for the navigator and the histogram; larger while the export
@@ -240,34 +290,21 @@ export function Canvas() {
         editingCrop: null,
         sourceSize: native,
         adjustments,
-        compare: 0,
+        compare: showingOriginal&&!exportOpen ? 2 : 0,
         split: 0.5,
         surround: SURROUND,
       };
       ensureUploaded(r);
       const px = r.renderOutput(state, w, h);
       publishOutput(px ? { width: w, height: h, data: px } : null);
-      if (px) void histogramOf(px).then(setHistogram);
+      if (px) void histogramOf(px).then(h=>{if(current)setHistogram(h)});
       else setHistogram(null);
-      // `renderOutput` leaves the default framebuffer bound but the canvas
-      // must be redrawn with its own viewport.
-      if (layout)
-        r.draw({
-          viewport: layout.viewport,
-          offset: layout.offset,
-          outSize: layout.outSize,
-          display: layout.display,paper,
-          editingCrop: cropping ? geometry : null,
-          sourceSize: layout.native,
-          adjustments,
-          compare: showingOriginal ? 2 : comparing ? 1 : 0,
-          exposureGain,split: comparePosition,
-          surround: SURROUND,
-        });
+      // renderOutput draws only to its own FBO. The preserved canvas
+      // already contains the latest viewport, including any draft gesture.
     }, 60);
-    return () => clearTimeout(t);
+    return () => {current=false;clearTimeout(t)};
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageVersion, geometry, adjustments, native?.width, native?.height, exportOpen,paper]);
+  }, [img,proofOriginal, geometry, adjustments, native?.width, native?.height, exportOpen,paper,showingOriginal]);
 
   // ---- pointer
   const drag = useRef<
@@ -297,13 +334,14 @@ export function Canvas() {
   );
 
   const isEffects=useSettings(s=>s.inspector==='effects'&&!s.rightCollapsed);
+  const pairEditing=useSettings(s=>!s.rightCollapsed&&(s.inspector==='crop'||s.inspector==='effects'));
   const slotAt=useCallback((x:number,y:number)=>{
     const pair=sessionStore.getState().sidecar.params.pair;
-    if(!pair||!isEffects||batch||cropping||!wrap.current?.contains(document.elementFromPoint(x,y)))return;
+    if(!pair||!pairEditing||batch||cropping||!wrap.current?.contains(document.elementFromPoint(x,y)))return;
     const pos=toSource(x,y);
     if(!pos||pos.x<0||pos.x>1||pos.y<0||pos.y>1)return;
     return (pair.turned?pos.y:pos.x)<.5?'left' as const:'right' as const;
-  },[isEffects,batch,cropping,toSource]);
+  },[pairEditing,batch,cropping,toSource]);
   useEffect(()=>{
     function drop(event:Event){
       const {x,y,path}=(event as CustomEvent).detail;
@@ -316,7 +354,7 @@ export function Canvas() {
   const [turnCursor,setTurnCursor]=useState(false);
   const [alt,setAlt]=useState(false);
   const pickDelay=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
-  useEffect(()=>()=>clearTimeout(pickDelay.current),[selection,picker]);
+  useEffect(()=>()=>{clearTimeout(pickDelay.current);drag.current=null;pickStart.current=null},[selection,picker]);
   useEffect(()=>{
     if(!cropping){setTurnCursor(false);setAlt(false);return}
     const key=(e:KeyboardEvent)=>setAlt(e.altKey);
@@ -355,7 +393,7 @@ export function Canvas() {
       return;
     }
     const pair=sessionStore.getState().sidecar.params.pair;
-    if(isEffects&&pair&&tool==='select'&&e.button===0){
+    if(pairEditing&&pair&&tool==='select'&&e.button===0&&!batch){
       const pos=toSource(e.clientX,e.clientY);
       if(!pos||pos.x<0||pos.x>1||pos.y<0||pos.y>1)return;
       const key=(pair.turned?pos.y:pos.x)<.5?'left':'right';
@@ -477,31 +515,12 @@ export function Canvas() {
 
   const onWheel=(e:React.WheelEvent)=>{
     if(!layout||cropping||batch)return;
-    if(e.ctrlKey||e.altKey||e.metaKey){changeZoom(e,Math.exp(-e.deltaY*(e.ctrlKey?.01:.0015)));return}
+    if(e.ctrlKey||e.altKey||e.metaKey){changeZoom(e,Math.exp((wheelPrefs.getState().reverseWheel?1:-1)*e.deltaY*(e.ctrlKey?.01:.0015)));return}
     if(view.fit)return;
     const unit=e.deltaMode===1?16:e.deltaMode===2?layout.viewport.height:1;
     const dx=e.shiftKey&&!e.deltaX?e.deltaY:e.deltaX,dy=e.shiftKey&&!e.deltaX?0:e.deltaY;
     setView({cx:clamp(view.cx+dx*size.dpr*unit/layout.outSize.width,0,1),cy:clamp(view.cy+dy*size.dpr*unit/layout.outSize.height,0,1)});
   };
-  // Space held: the original (one draw).
-  useEffect(() => {
-    const down = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !e.repeat && !isTyping(e.target)) {
-        e.preventDefault();
-        setOriginal(true);
-      }
-    };
-    const up = (e: KeyboardEvent) => {
-      if (e.code === 'Space') setOriginal(false);
-    };
-    window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
-    return () => {
-      window.removeEventListener('keydown', down);
-      window.removeEventListener('keyup', up);
-    };
-  }, []);
-
   const cursor = cropping&&turnCursor&&!alt&&!picker
     ? 'url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2224%22 height=%2224%22%3E%3Cpath fill=%22none%22 stroke=%22black%22 stroke-width=%224%22 d=%22M19 14A8 8 0 1 1 18 7M18 1V8H11%22/%3E%3Cpath fill=%22none%22 stroke=%22white%22 stroke-width=%222%22 d=%22M19 14A8 8 0 1 1 18 7M18 1V8H11%22/%3E%3C/svg%3E") 12 12, crosshair'
     : picker||cropping ? 'crosshair' : tool === 'hand' ? 'grab' : 'default';
@@ -516,6 +535,7 @@ export function Canvas() {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onLostPointerCapture={onPointerUp}
       onPointerLeave={()=>{hover(null);setTurnCursor(false)}}
       onWheel={onWheel}
       onDoubleClick={e=>{clearTimeout(pickDelay.current);if(layout&&!batch&&!cropping&&selection){
@@ -542,6 +562,7 @@ export function Canvas() {
     >
       {actions.menu}
       <canvas ref={canvas} className="canvas-gl" />
+      <WorkIndicator key={selection}/>
       {glError && <div className="canvas-message">{tz('This display cannot draw the picture (WebGL2): ', '此显示无法绘制画面（WebGL2）：') + glError}</div>}
       {!selection && !glError && (hasFrames
         ? <div className="canvas-message">{tz('Select a photograph below.', '请在下方选择一张照片。')}</div>

@@ -11,20 +11,64 @@
 namespace winlab {
 namespace fs=std::filesystem;
 using namespace spkhost;
-std::string hash(const void* p,size_t n){
-    if(n>ULONG_MAX)return {};
+std::string hash(const void* p,size_t n,const void* tail,size_t tailBytes){
+    if(n>ULONG_MAX||tailBytes>ULONG_MAX)return {};
     BCRYPT_ALG_HANDLE alg=nullptr;
     if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0))return {};
     UCHAR digest[32];
     BCRYPT_HASH_HANDLE h=nullptr;
     auto failed=BCryptCreateHash(alg,&h,nullptr,0,nullptr,0,0)||
-        BCryptHashData(h,(PUCHAR)p,ULONG(n),0)||BCryptFinishHash(h,digest,32,0);
+        BCryptHashData(h,(PUCHAR)p,ULONG(n),0)||
+        (tailBytes && BCryptHashData(h,(PUCHAR)tail,ULONG(tailBytes),0))||BCryptFinishHash(h,digest,32,0);
     if(h)BCryptDestroyHash(h);
     BCryptCloseAlgorithmProvider(alg,0);
     if(failed)return {};
     std::string result;
     for(auto b:digest){result+="0123456789abcdef"[b>>4];result+="0123456789abcdef"[b&15];}
     return result;
+}
+// Read only a bounded prefix. The file index distinguishes replacements
+// carrying the same size and LastWriteTime (common after a backup restore).
+std::string fileStamp(const fs::path& path){
+    HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    std::vector<unsigned char> buf(65536);
+    DWORD n=0;
+    bool ok=GetFileInformationByHandle(f,&info)&&ReadFile(f,buf.data(),DWORD(buf.size()),&n,nullptr);
+    CloseHandle(f);
+    if(!ok||!n)return {};
+    std::string fingerprint=hash(buf.data(),n);
+    if(fingerprint.empty())return {};
+    for(auto v:{info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
+                info.ftCreationTime.dwHighDateTime,info.ftCreationTime.dwLowDateTime})
+        fingerprint+=":"+std::to_string(v);
+    return fingerprint;
+}
+// Pin the directory itself. A drive letter can refer to a different disk on restart.
+std::string directoryStamp(const fs::path& dir){
+    if(dir.empty()||!dir.is_absolute()||dir.root_name().native().size()!=2)return {};
+    auto root=dir.root_path().native();
+    const auto type=GetDriveTypeW(root.c_str());
+    if(type!=DRIVE_FIXED&&type!=DRIVE_REMOVABLE)return {};
+    HANDLE handle=CreateFileW(dir.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(handle==INVALID_HANDLE_VALUE)return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const auto ok=GetFileInformationByHandle(handle,&info);
+    CloseHandle(handle);
+    if(!ok||!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return {};
+    const DWORD key[]={info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
+                       info.ftCreationTime.dwHighDateTime,info.ftCreationTime.dwLowDateTime};
+    return hash(key,sizeof key);
+}
+bool localPhoto(const fs::path& path){
+    if(!path.is_absolute()||path.root_name().native().size()!=2||
+       GetDriveTypeW(path.root_path().c_str())!=DRIVE_FIXED)return false;
+    const DWORD attrs=GetFileAttributesW(path.c_str());
+    return attrs!=INVALID_FILE_ATTRIBUTES &&
+           !(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_REPARSE_POINT));
 }
 fs::path cacheRoot(){
     wchar_t dir[MAX_PATH];

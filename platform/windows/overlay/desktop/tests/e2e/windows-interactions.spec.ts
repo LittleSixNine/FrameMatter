@@ -29,19 +29,27 @@ test('half-frame search ignores case, Escape clears only the filter',async({page
 test('new and duplicate have distinct names and rename selects the name',async({page})=>{
   await page.keyboard.press('Control+e');
   const section=page.locator('[data-section=exp-recipes]');
-  const rows=section.locator('.recipe-list .stock-row');
-  await expect(rows.nth(1)).toBeVisible();
-  await rows.nth(1).click();
-  const name=section.locator('input').first();
-  const old=await name.inputValue();
+  const picker=section.getByTestId('recipe-picker');
+  const more=section.getByTestId('recipe-actions-menu');
+  await picker.click();
+  await page.getByTestId('recipe-1').click();
+  const old=await picker.innerText();
+  await more.click();
   await page.getByTestId('duplicate-recipe').click();
-  await expect(name).toHaveValue(old+' copy');
+  const field=section.locator('dialog input');
+  await expect(field).toHaveValue(old+' copy');
+  await field.press('Enter');
+  await expect(picker).toHaveText(old+' copy');
+  await more.click();
   await page.getByTestId('rename-recipe').click();
-  await expect(name).toBeFocused();
-  expect(await name.evaluate((el:HTMLInputElement)=>el.selectionEnd===el.value.length&&el.selectionStart===0)).toBe(true);
-  await section.locator('[title="Add a recipe"]').click();
-  await expect(name).toHaveValue('New recipe');
-  await expect(rows).toHaveCount(6);
+  await expect(field).toBeFocused();
+  expect(await field.evaluate((el:HTMLInputElement)=>el.selectionEnd===el.value.length&&el.selectionStart===0)).toBe(true);
+  await field.press('Escape');
+  await more.click();
+  await page.getByTestId('new-recipe').click();
+  await expect(picker).toHaveText('New recipe');
+  await picker.click();
+  await expect(page.locator('.export-menu [data-testid^=recipe-]')).toHaveCount(8);
 });
 
 test('the delayed spinner follows the latest frame and clears on completion',async({page})=>{
@@ -57,6 +65,7 @@ test('the delayed spinner follows the latest frame and clears on completion',asy
   await expect(status).toContainText('1800×1200');
   await expect(busy).toHaveCount(0);
   await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   const field=page.getByRole('textbox',{name:'Film Exposure value'});
   await field.fill('0.3');
   await field.press('Enter');
@@ -137,4 +146,47 @@ test('filmstrip uses compact icons and a single direction indicator',async({page
     await expect(strip.locator('[data-order]')).toHaveAttribute('data-order',value);
     await expect(strip).not.toContainText(/[↑↓]/);
   }
+});
+
+test('export checkboxes survive preview focus and empty disables run',async({page})=>{
+ await page.keyboard.press('Control+a');await page.keyboard.press('Control+e');
+ const inputs=page.getByTestId('export-include');
+ await expect(inputs).toHaveCount(8);
+ await inputs.nth(1).uncheck();
+ await page.locator('.export-cell').nth(1).click();
+ await expect(inputs.nth(1)).not.toBeChecked();
+ await expect(inputs).toHaveCount(8);
+ await page.getByRole('button',{name:'None',exact:true}).click();
+ await expect(page.getByTestId('export-run')).toBeDisabled();
+});
+test('settings searchable in both languages',async({page})=>{
+ await page.keyboard.press('Control+,');
+ const settings=page.getByTestId('settings');
+ await expect(settings.locator('.tabs button')).toHaveCount(13);
+ await settings.locator('#find-settings').fill('隐私');
+ await settings.getByRole('button',{name:'Export',exact:true}).click();
+ await expect(settings.getByText('GPS location')).toBeVisible();
+});
+test('settings jumps to bilingual results and clears before dismissing',async({page})=>{
+ await page.keyboard.press('Control+,');
+ const settings=page.getByTestId('settings');
+ const input=settings.locator('#find-settings');
+ for (const [query,target] of [['硬盘','Disk limit'],['颗粒','Crop re-maps the frame'],['备份','Automatic backups per project'],['GPS','GPS location'],['mcp','Enable CLI and MCP']] as const){
+   await page.keyboard.press('Control+f');
+   await expect(input).toBeFocused();
+   await input.fill(query);
+   await input.press('Enter');
+   await expect(input).toHaveValue('',{timeout:1800});
+   await expect(settings.getByText(target,{exact:true}).first()).toBeInViewport();
+ }
+ await input.fill('   ');
+ await expect(settings.locator('.tabs button')).toHaveCount(13);
+ await input.fill('no such page');
+ await input.press('Enter');
+ await expect(settings.getByText('No matching settings')).toBeVisible();
+ await input.press('Escape');
+ await expect(input).toHaveValue('');
+ await expect(settings).toBeVisible();
+ await input.press('Escape');
+ await expect(settings).toBeHidden();
 });

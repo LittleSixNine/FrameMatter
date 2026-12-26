@@ -1,6 +1,6 @@
+import {resolveKey} from '@shared/shortcuts';
 import { createPair,toggleInspector } from '../state/session';
-// keys.ts — the window's keyboard: Ctrl shortcuts (the menu's accelerators
-// also land here in the browser build) and Capture One's single-key ones.
+// Editor shortcuts share the same path in the WebView and the browser.
 //
 // AGENTS.md trap 32 / ARCHITECTURE §7.10: a single-key shortcut must never
 // fire while a text field has focus. The single keys are therefore not menu
@@ -51,6 +51,8 @@ export function shortcutTable(): Record<string, Action> {
   const geo = (fn: Parameters<typeof setGeometry>[0]) => () => setGeometry(fn);
   return {
     // Ctrl (Cmd on a Mac keyboard) — also menu accelerators in the app.
+    'ctrl+n':()=>{window.dispatchEvent(new Event('framematter-new'))},
+    'ctrl+shift+p':()=>{window.dispatchEvent(new Event('framematter-home'))},
     'ctrl+j':()=>void createPair(),
     'ctrl+shift+o':()=>void openFilesDialog(),
     'ctrl+o': () => { window.dispatchEvent(new Event('framematter-import')); },
@@ -107,25 +109,36 @@ export function chord(e: KeyLike): string {
   return (e.ctrlKey || e.metaKey ? 'ctrl+' : '') + (e.altKey ? 'alt+' : '') + (e.shiftKey && k.length > 1 ? 'shift+' : e.shiftKey && /[a-z]/.test(k) ? 'shift+' : '') + k;
 }
 
-export function installKeys(menuOwns: Set<string> = new Set()): () => void {
+export function installKeys(): () => void {
   const table = shortcutTable();
   const onKey = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing || isTypingKey(e)||(isEditable(e.target)&&(e.ctrlKey||e.metaKey))) return;
+    if(document.querySelector('dialog[open]'))return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || isTypingKey(e)||(isEditable(e.target)&&(e.ctrlKey||e.metaKey))) return;
     if (e.key==='Enter' && e.target instanceof HTMLElement && e.target.closest('input,textarea,select,button,[contenteditable]')) return;
-    // The native menu's accelerators: the menu runs them, not this handler.
     if(e.key==='Escape'&&(e.repeat||isEditable(e.target)))return;
-    if (menuOwns.has(chord(e))) return;
-    if(e.repeat&&['ctrl+j','ctrl+e','ctrl+o','ctrl+shift+o','ctrl+,'].includes(chord(e)))return;
+    if(e.getModifierState('AltGraph')||e.keyCode===229)return;
     // Pages over the editor take only their own keys (and Escape).
     const s = sessionStore.getState();
     const c = chord(e);
+    if(s.homeOpen&&!s.settingsOpen&&!s.aboutOpen){
+      const key=resolveKey(c,settingsStore.getState().keys);
+      if(key==='ctrl+o'||key==='ctrl+shift+o'||key==='ctrl+n'){
+        e.preventDefault();
+        if(!e.repeat)window.dispatchEvent(new Event('framematter-new'));
+        return;
+      }
+      if(!['ctrl+,','f11'].includes(key))return;
+    }
     if(s.batchExporting||((s.exportOpen||s.settingsOpen||s.aboutOpen)&&c!=='escape'))return;
+    if(c===' '&&(e.repeat||(e.target instanceof HTMLElement&&e.target.closest('button,select,input,[role=button],[role=switch]'))))return;
     if (c===' ' && !isEditable(e.target) && s.tool!=='crop' && s.selection) {
       e.preventDefault();
       setOriginal(true);
       return;
     }
-    const a = table[c];
+    const target=resolveKey(c,settingsStore.getState().keys);
+    if(e.repeat&&['ctrl+j','ctrl+e','ctrl+o','ctrl+shift+o','ctrl+,','ctrl+n','ctrl+shift+p','ctrl+alt+r'].includes(target))return;
+    const a=table[target];
     if (a) {
       e.preventDefault();
       a();

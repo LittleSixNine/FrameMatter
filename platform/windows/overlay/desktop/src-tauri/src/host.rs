@@ -43,7 +43,7 @@ const RESTART_WINDOW: Duration = Duration::from_secs(120);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(45);
 const STDERR_TAIL: usize = 80;
 
-/// A reply as the core hands it on: the full response header and the payload.
+/// A reply as the core hands it on: the internal header and the framed web reply.
 pub type Reply = Result<(Value, Vec<u8>), HostError>;
 
 #[derive(Debug, Clone)]
@@ -198,8 +198,8 @@ impl HostManager {
             let me = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
                 loop {
-                    match framing::read_frame(&mut stdout).await {
-                        Ok(Some((header, payload))) => me.dispatch(header, payload),
+                    match framing::read_web_reply(&mut stdout).await {
+                        Ok(Some((header, packet))) => me.dispatch(header, packet),
                         Ok(None) => break,
                         Err(e) => {
                             log::error!(target: "host", "protocol error reading the host: {e}");
@@ -221,7 +221,7 @@ impl HostManager {
         }
 
         // hello
-        match self.request_inner("hello", json!({}), Vec::new(), HELLO_TIMEOUT).await {
+        match self.request_inner("hello", json!({}), &[], HELLO_TIMEOUT).await {
             Ok((header, _)) if header["ok"] == json!(true) => {
                 let mut hello = header["result"].clone();
                 if launch.mock {
@@ -253,12 +253,12 @@ impl HostManager {
         self.set_state(json!({"phase": "failed", "reason": reason, "detail": detail}));
     }
 
-    fn dispatch(&self, header: Value, payload: Vec<u8>) {
+    fn dispatch(&self, header: Value, packet: Vec<u8>) {
         if let Some(id) = header.get("id").and_then(Value::as_u64) {
             let waiter = self.pending.lock().unwrap().remove(&(id as u32));
             match waiter {
                 Some(tx) => {
-                    let _ = tx.send(Ok((header, payload)));
+                    let _ = tx.send(Ok((header, packet)));
                 }
                 None => log::warn!(target: "host", "reply for unknown request {id}"),
             }
@@ -332,7 +332,7 @@ impl HostManager {
         self.shutting_down.store(true, Ordering::SeqCst);
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            self.request_inner("shutdown", json!({}), Vec::new(), Duration::from_secs(2)),
+            self.request_inner("shutdown", json!({}), &[], Duration::from_secs(2)),
         )
         .await;
         *self.conn.lock().await = None;
@@ -340,7 +340,7 @@ impl HostManager {
 
     /// A request from the webview: waits for the host to be ready first, so a
     /// call made during a restart lands on the new host instead of failing.
-    pub async fn request(&self, method: &str, params: Value, payload: Vec<u8>, timeout: Duration) -> Reply {
+    pub async fn request(&self, method: &str, params: Value, payload: &[u8], timeout: Duration) -> Reply {
         let mut rx = self.state_tx.subscribe();
         let ready = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
@@ -361,18 +361,23 @@ impl HostManager {
         self.request_inner(method, params, payload, timeout).await
     }
 
-    async fn request_inner(&self, method: &str, params: Value, payload: Vec<u8>, timeout: Duration) -> Reply {
+    async fn request_inner(&self, method: &str, params: Value, payload: &[u8], timeout: Duration) -> Reply {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        let frame = framing::encode(&json!({"id": id, "method": method, "params": params}), &payload);
+        let frame = framing::request_prefix(&json!({"id": id, "method": method, "params": params}), payload.len() as u32);
         {
             let mut guard = self.conn.lock().await;
             let Some(conn) = guard.as_mut() else {
                 self.pending.lock().unwrap().remove(&id);
                 return Err(HostError::new("not_running", "the engine host is not running"));
             };
-            if let Err(e) = conn.stdin.write_all(&frame).await {
+            // Hold the connection lock across both writes so another task
+            // can never interleave its header with a raw image.
+            if let Err(e) = async {
+                conn.stdin.write_all(&frame).await?;
+                conn.stdin.write_all(payload).await
+            }.await {
                 self.pending.lock().unwrap().remove(&id);
                 return Err(HostError::new("host_exited", format!("writing to the engine host failed: {e}")));
             }

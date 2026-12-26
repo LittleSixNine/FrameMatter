@@ -1,3 +1,4 @@
+import {labelFor} from '@shared/shortcuts';
 import {useActionMenu} from '../controls/controls';
 import { settingsStore, useSettings } from '../state/settings';
 import { openDialog, openFilesDialog } from './actions';
@@ -11,13 +12,15 @@ import { openDialog, openFilesDialog } from './actions';
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight } from '../controls/icons';
-import { moveFrame,click, orderedFrames, selectRelative, useSession } from '../state/session';
+import {FieldScope} from '../panels/FieldScope';
+
+import { removePicked,retrySync,syncSettings,moveFrame,click, orderedFrames, selectRelative, useSession } from '../state/session';
 import { thumbs } from '../state/thumbs';
 import { type Geometry, GEOMETRY_DEFAULT } from '@shared/geometry';
 import { thumbnailGeometryPlan } from '@shared/surfaces';
 import { t, tz } from '../i18n';
 
-import {platform} from '../platform';
+import {baseName,platform} from '../platform';
 import {createPair,forgetPair,sessionStore,select,resetOtherFrame,resetParams,resetAdjustments} from '../state/session';
 function StripIcon({path}: {path:string}) {
   return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor"
@@ -27,6 +30,7 @@ function StripIcon({path}: {path:string}) {
 }
 
 export function Filmstrip() {
+  const keys=useSettings(s=>s.keys);
   const actions=useActionMenu();
   const importButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -37,12 +41,20 @@ export function Filmstrip() {
   const all = useSession(s => s.frames);
   const processed = useSession(s => s.processed);
   const current = useSession(s => s.sidecar.state);
+  const height=useSettings(s=>s.stripHeight),gap=useSettings(s=>s.stripGap),tips=useSettings(s=>s.stripTips);
   const collapsed = useSettings(s => s.filmstripCollapsed);
   const filter = useSettings(s => s.stripFilter);
   const sort = useSettings(s => s.stripSort);
   const selection = useSession((s) => s.selection);
   const frames = orderedFrames({ frames: all, processed, selection }, current, filter, sort);
   const picked = useSession((s) => s.picked);
+  const scopeDefault=useSettings(s=>s.syncItems);
+  const [items,setItems]=useState(scopeDefault);
+  const [scope,showScope]=useState(false);
+  const id=useSession(s=>s.projectId);
+  const failure=useSession(s=>s.failedSync);
+  const tab=useSettings(s=>s.inspector);
+  useEffect(()=>{setItems(scopeDefault);showScope(false)},[id,scopeDefault]);
   const live = useSession((s) => s.sidecar.geometry);
   const saved = useSession((s) => s.savedGeometry);
   const batch = useSession((s) => s.batchExporting);
@@ -53,14 +65,33 @@ export function Filmstrip() {
   useEffect(() => {
     const el = strip.current?.querySelector('.thumb.open');
     el?.scrollIntoView({ block: 'nearest', inline: 'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth' });
-  }, [selection,collapsed,sort,filter]);
+  }, [selection,collapsed,sort,filter,height,gap]);
   return (
     <footer data-testid="filmstrip">
+      {failure&&<div className="look-dialog" style={{position:'fixed',top:'25%',left:'25%',right:'25%'}} role="alert">
+       {failure.errors.map(e=><div key={e}>{e}</div>)}
+       <button disabled={selection!==failure.source||batch} onClick={()=>void retrySync()}>{tz('Retry failed photos','只重试失败照片')}</button>
+       <button onClick={()=>sessionStore.setState({failedSync:undefined})}>{tz('Close','关闭')}</button>
+      </div>}
+      {actions.menu}
       <div className="strip-controls">
+        {selection&&picked.length>1&&<div className="strip-source">
+          <span title={baseName(selection)}>{baseName(selection)}</span>
+          <button disabled={batch} aria-label={tz('End multiple selection','结束多选')} title={tz('End multiple selection','结束多选')} onClick={()=>{showScope(false);sessionStore.setState({picked:[selection]})}}>×</button>
+        </div>}
+        {selection&&picked.includes(selection)&&picked.length>1&&tab!=='presets'&&<>
+         <button data-testid="strip-save-look" disabled={batch} onClick={()=>window.dispatchEvent(new Event('framematter-save-look'))}>{tz('Save preset','保存预设')}</button>
+         <button disabled={batch||!items.length} onClick={()=>void syncSettings(items)}>{tz('Sync to ','同步到 ')}{picked.length-1}</button>
+         <button disabled={batch} onClick={()=>showScope(!scope)}>{tz('Scope','范围')} · {items.length}</button>
+         {scope&&<div className="look-dialog" style={{position:'fixed',left:16,top:'15%',width:310,maxHeight:'60vh',zIndex:40}}>
+          <button onClick={()=>showScope(false)}>{tz('Done','完成')}</button><FieldScope value={items} change={setItems}/>
+         </div>}
+        </>}
+
         <button ref={importButton} aria-haspopup="menu" onClick={e => actions.show(e, [
           {label:tz('Open Photographs…','打开照片…'), run:() => void openFilesDialog()},
           {label:tz('Open Folder…','打开文件夹…'), run:() => void openDialog()},
-        ])} disabled={batch} data-testid="open-button" title={t('helpOpen')+' (Ctrl+O)'}><StripIcon path="M8 1.5v8m-3-3 3 3 3-3M2 9v3q0 1.5 1.5 1.5h9Q14 13.5 14 12V9"/>{tz('Import','导入')}</button>
+        ])} disabled={batch} data-testid="open-button" title={t('helpOpen')+' ('+labelFor('ctrl+o',keys)+')'}><StripIcon path="M8 1.5v8m-3-3 3 3 3-3M2 9v3q0 1.5 1.5 1.5h9Q14 13.5 14 12V9"/>{tz('Import','导入')}</button>
         <label>
           <StripIcon path="M1.5 4h13M4 8h8M6.5 12h3"/>
           <select value={filter} aria-label={tz('Filter','筛选')} onChange={e => settingsStore.getState().set('stripFilter',e.target.value as typeof filter)}>
@@ -85,13 +116,12 @@ export function Filmstrip() {
           <svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" fill="none"><path d={collapsed?'M3 9 7 5l4 4':'M3 5 7 9l4-4'}/></svg>
         </button>
       </div>
-      {!collapsed && <div className="filmstrip">
-      <button className="strip-chevron" onClick={() => selectRelative(-1)} disabled={batch} aria-label="Previous">
+      {!collapsed && <div className="filmstrip" style={{height:height+10}}>
+      <button className="strip-chevron" onClick={() => selectRelative(-1)} disabled={batch} aria-label={tz('Previous','上一张')}>
         <ChevronLeft />
       </button>
-      {actions.menu}
-      <div className="filmstrip-cells" ref={strip}>
-        {frames.length === 0 && <span className="caption">{all.length ? tz('No matching frames','没有符合条件的照片') : t('statusEmptyFilmstrip').replace('⌘O', 'Ctrl+O')}</span>}
+      <div className="filmstrip-cells" style={{gap}} ref={strip}>
+        {frames.length === 0 && <span className="caption">{all.length ? tz('No matching frames','没有符合条件的照片') : t('statusEmptyFilmstrip').replace('⌘O', labelFor('ctrl+o',keys))}</span>}
         {frames.map((f) => (
           <div
             onContextMenu={e=>{
@@ -101,6 +131,8 @@ export function Filmstrip() {
                 if(sessionStore.getState().selection===f.path)run();
               };
               actions.show(e,[
+                {label:tz('Use as source','设为同步来源'),run:()=>void select(f.path)},
+                ...(id?[{label:tz('Remove from project','从项目移除'),run:()=>void removePicked(f.path).catch(e=>sessionStore.setState({lastError:String(e),status:String(e)}))}]:[]),
                 {label:tz('Show in folder','在文件夹中显示'),run:()=>void platform().reveal(f.path)},
                 f.path.endsWith('.spektrapair')?
                   {label:tz('Remove pair from list','从列表移除半格'),run:()=>void activate(forgetPair)}:
@@ -135,15 +167,15 @@ export function Filmstrip() {
               }
             }}
             onClick={(e)=>{if(!moved.current)click(f.path,e.ctrlKey||e.metaKey,e.shiftKey)}}
-            title={f.name}
+            title={tips?f.name:undefined} aria-label={f.name} style={{height}}
             data-path={f.path}
           >
-            <Thumb path={f.path} geometry={f.path === selection ? live : (saved[f.path] ?? GEOMETRY_DEFAULT)} />
+            <Thumb height={height} path={f.path} geometry={f.path === selection ? live : (saved[f.path] ?? GEOMETRY_DEFAULT)} />
             <span className="thumb-name">{f.name}</span>
           </div>
         ))}
       </div>
-      <button className="strip-chevron" onClick={() => selectRelative(1)} disabled={batch} aria-label="Next">
+      <button className="strip-chevron" onClick={() => selectRelative(1)} disabled={batch} aria-label={tz('Next','下一张')}>
         <ChevronRight />
       </button>
     </div>}

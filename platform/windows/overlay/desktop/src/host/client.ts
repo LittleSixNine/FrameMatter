@@ -30,6 +30,7 @@ export interface RgbaImage {
 }
 
 export interface RenderReply extends RgbaImage {
+  printStamp?:string;
   tier: Tier;
   reprinted: boolean;
   ms: number;
@@ -107,8 +108,9 @@ export class Host {
     const r = await this.call<{ image: ImageInfo; orientation?: number }>('thumbnail', { path, long_edge: longEdge }, 60_000);
     return rgba8(r.result.image, r.payload);
   }
-  async open(path: string, params: WireParams, decode?: object | null): Promise<OpenResult> {
-    return (await this.call<OpenResult>('open', decode ? { path, params, decode } : { path, params }, 300_000)).result;
+  async open(path: string, params: WireParams, decode?: object | null,card?:'visible'|'idle'): Promise<OpenResult> {
+    const request={path,params,...(decode?{decode}:{}),...(card?{card:true,card_only:card==='idle'}:{})};
+    return (await this.call<OpenResult>('open', request, 300_000)).result;
   }
   /** Decode the session's file again with other decode settings; params are kept (R2). */
   async redecode(session: string, decode: object): Promise<OpenResult> {
@@ -123,15 +125,26 @@ export class Host {
   async solve(session: string, target = 'both'): Promise<Record<string, unknown>> {
     return (await this.call<Record<string, unknown>>('solve', { session, target }, 120_000)).result;
   }
-  async render(session: string, tier: Tier, opts: { pictureMask?: boolean; noFilm?: boolean; reprint?: boolean; progressId?: string } = {}): Promise<RenderReply> {
+  async render(session: string, tier: Tier, opts: { draftEV?:number; pictureMask?: boolean; noFilm?: boolean; reprint?: boolean; progressId?: string; retained?: RenderReply } = {}): Promise<RenderReply> {
     await this.loading;
     const t0 = performance.now();
-    const r = await this.call<{ image: ImageInfo; tier: Tier; reprinted: boolean }>(
+    const retained=tier==='full'?opts.retained:undefined;
+    const r = await this.call<{ image: ImageInfo; tier: Tier; reprinted: boolean; print_stamp?:string; same_print?:boolean }>(
       'render',
-      { session, tier, cache:!!this.displayLut,picture_mask:!!opts.pictureMask,no_film: opts.noFilm ?? false, reprint: opts.reprint ?? false, format: 'rgba8', display: this.displayLut?'prophoto':'srgb', progress_id: opts.progressId },
+      { session, tier, cache:opts.draftEV===undefined&&!!this.displayLut,draft_ev:opts.draftEV,picture_mask:!!opts.pictureMask,no_film: opts.noFilm ?? false, reprint: opts.reprint ?? false, format: 'rgba8', display: this.displayLut?'prophoto':'srgb', progress_id: opts.progressId,retain_print:tier==='full'&&!!this.displayLut,retained_stamp:retained?.printStamp },
       tier === 'full' ? 900_000 : 180_000,
     );
-    return { ...rgba8(r.result.image, r.payload),displayLut:this.displayLut, tier: r.result.tier ?? tier, reprinted: !!r.result.reprinted, ms: performance.now() - t0 };
+    const stamp=r.result.print_stamp;
+    if(r.result.same_print){
+      const info=r.result.image;
+      if(!stamp || !retained || stamp!==retained.printStamp || retained.tier!=='full' ||
+          info.format!=='rgba8'||retained.colorSpace!==info.color_space||
+          retained.width!==info.width || retained.height!==info.height ||
+          retained.data.byteLength!==info.width*info.height*4 || r.payload.length)
+        throw new HostCallError('render','bad_request','Retained print does not match');
+      return retained;
+    }
+    return { ...rgba8(r.result.image, r.payload),printStamp:stamp,displayLut:this.displayLut, tier: r.result.tier ?? tier, reprinted: !!r.result.reprinted, ms: performance.now() - t0 };
   }
   async original(session:string){
     const r=await this.call<{image:ImageInfo}>('render',{session,tier:'live',no_film:true,format:'rgba8',display:'srgb'},300000);
@@ -155,6 +168,7 @@ export class Host {
     quality?: number;
     color_space?: ExportSpace;
     long_edge?: number;
+    privacy?: number;
     overwrite?: boolean;
   }): Promise<{ path: string; width: number; height: number; bytes: number }> {
     return (await this.call<{ path: string; width: number; height: number; bytes: number }>('export_image', params, 1_800_000)).result;
@@ -162,8 +176,8 @@ export class Host {
   async exportCube(printStock: string, path: string, size?: number): Promise<{ path: string }> {
     return (await this.call<{ path: string }>('export_cube', { print_stock: printStock, path, size }, 600_000)).result;
   }
-  async exportDi(session: string, printStock: string, path: string,overwrite=false): Promise<{ path: string }> {
-    return (await this.call<{ path: string }>('export_di', { session, print_stock: printStock, path,overwrite,include_views:true }, 1_800_000)).result;
+  async exportDi(session: string, printStock: string, path: string,overwrite=false,privacy=7): Promise<{ path: string; width:number; height:number }> {
+    return (await this.call<{ path: string; width:number; height:number }>('export_di', { session, print_stock: printStock, path,overwrite,privacy,include_views:true }, 1_800_000)).result;
   }
 }
 

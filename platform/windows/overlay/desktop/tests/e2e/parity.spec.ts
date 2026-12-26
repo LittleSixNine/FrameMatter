@@ -4,6 +4,8 @@ test('canvas exposure, single crop and effect groups follow the Mac controls',as
   await page.goto('/?open=&allFeatures=1');
   await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full',{timeout:20000});
+  await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   const button=page.getByTestId('canvas-latitude');
   const panel=page.getByTestId('latitude-overlay');
   if(!await panel.isVisible())await button.click({timeout:3000});
@@ -39,12 +41,15 @@ test('export offers exactly three actions and remembers the selection',async({pa
   await page.locator('.thumb').first().click();
   await expect(page.getByTestId('tier-badge')).toHaveText('full',{timeout:20000});
   await page.keyboard.press('Control+e');
+  const advanced=page.locator('[data-section=exp-advanced] .section-toggle');
+  if(await advanced.getAttribute('aria-expanded')==='false') await advanced.click();
   const action=page.getByTestId('after-export');
   await expect(action).toHaveText('Do nothing');
   await action.click();
   const items=page.getByRole('menuitem');
   await expect(items).toHaveText([/Do nothing$/, /Open containing folder$/, /Open in default application$/]);
   await items.last().click();
+  await page.getByTestId('save-recipe').click();
   await page.keyboard.press('Escape');
   await page.keyboard.press('Control+e');
   await expect(action).toHaveText('Open in default application');

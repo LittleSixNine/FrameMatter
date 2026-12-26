@@ -87,7 +87,7 @@ static int process_id() {
 }
 
 bool write_file_atomic(const std::filesystem::path& path, const std::vector<uint8_t>& bytes,
-                       bool overwrite, std::string& error) {
+                       bool overwrite, std::string& error, const void* tail, size_t tailBytes) {
     namespace fs = std::filesystem;
     static std::atomic<unsigned> counter{0};
     std::error_code ec;
@@ -100,12 +100,25 @@ bool write_file_atomic(const std::filesystem::path& path, const std::vector<uint
         error = "destination folder does not exist: " + path_utf8(dir);
         return false;
     }
-    const fs::path partial = dir / utf8_path("." + path_utf8(path.filename()) + ".partial-" +
+    if(fs::exists(path,ec) && (!fs::is_regular_file(path,ec) || fs::hard_link_count(path,ec)!=1 || ec)){
+        error="Refusing to replace a linked or special file";return false;
+    }
+#ifdef _WIN32
+    for(auto p=path;!p.empty();p=p.parent_path()){
+        const auto attrs=GetFileAttributesW(p.c_str());
+        if(attrs!=INVALID_FILE_ATTRIBUTES && (attrs&FILE_ATTRIBUTE_REPARSE_POINT)){
+            error="Destination uses a reparse point";return false;
+        }
+        if(p==p.parent_path())break;
+    }
+#endif
+    const fs::path partial = dir / utf8_path(".fm-partial-" +
                                              std::to_string(process_id()) + "-" +
                                              std::to_string(counter++));
-    std::FILE* f = open_file(partial, "wb");
+    std::FILE* f = open_file(partial, "wbx");
     if (!f) { error = "cannot create " + path_utf8(partial); return false; }
-    const bool wrote = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    const bool wrote = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size()) &&
+                       (!tailBytes || std::fwrite(tail, 1, tailBytes, f) == tailBytes);
     const bool closed = std::fclose(f) == 0;
     if (!wrote || !closed) {
         fs::remove(partial, ec);
@@ -115,8 +128,9 @@ bool write_file_atomic(const std::filesystem::path& path, const std::vector<uint
 #ifdef _WIN32
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0);
     if (!MoveFileExW(partial.c_str(), path.c_str(), flags)) {
+        const DWORD failure=GetLastError();
         fs::remove(partial, ec);
-        error = "rename into place failed (" + std::to_string(GetLastError()) + "): " + path_utf8(path);
+        error = "rename into place failed (" + std::to_string(failure) + "): " + path_utf8(path);
         return false;
     }
 #else

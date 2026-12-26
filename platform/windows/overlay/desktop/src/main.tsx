@@ -1,14 +1,15 @@
 // main.tsx — boot: theme, language, interface scale, keys, menu, session.
 
+import {checkUpdate} from './state/updates';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import './styles/theme.css'; import './styles/inspector.css';
+import './styles/theme.css'; import './styles/inspector.css'; import './styles/build6.css'; import './styles/forms.css';
 import { setLanguage, tz } from './i18n';
 import { settingsStore } from './state/settings';
 import { boot } from './state/session';
 import { EditorWindow } from './windows/EditorWindow';
 import { installKeys } from './windows/keys';
-import { showMenu, installMenu } from './windows/menus';
+import { showMenu } from './windows/menus';
 import { inTauri } from './host/transport';
 import { useSettings } from './state/settings';
 
@@ -18,48 +19,21 @@ function applySettings() {
   document.documentElement.style.setProperty('--ui-scale', String(s.interfaceScale / 100));
 }
 import {invoke} from '@tauri-apps/api/core';
-import {loadSettings} from './state/settings';
-import {readLooks} from './shared/looks';
-
-const oldSettings='ui2.settings',oldLooks='framematter.windows.looks.v1';
+import {migrateStorage,oldSettings,oldLooks} from './state/migrateStorage';
+let migrationFailed=false;
 async function migrateProfile(){
-  const marker='framematter.migration.01';
-  if(localStorage.getItem(marker))return;
-  const previous=await invoke<{settings:string|null;looks:string|null}|null>('previous_profile');
-  if(previous?.settings && !localStorage.getItem(oldSettings)){
-    const prefs=JSON.parse(previous.settings);
-    if(!prefs||typeof prefs!=='object'||Array.isArray(prefs))throw Error('Invalid old preferences');
-    const accepted=loadSettings({getItem:()=>previous.settings});
-    // Do not reopen a previous folder automatically during the upgrade.
-    accepted.lastFolder=null;
-    localStorage.setItem(oldSettings,JSON.stringify(accepted));
-    settingsStore.setState(accepted);
-  }
-  if(previous?.looks){
-    const fresh=localStorage.getItem(oldLooks)??'[]';
-    const current=readLooks(fresh),old=readLooks(previous.looks);
-    const unique=old.filter(p=>!current.some(q=>p.id===q.id||
-      p.category.toLowerCase()===q.category.toLowerCase()&&p.name.toLowerCase()===q.name.toLowerCase()));
-    if(unique.length)localStorage.setItem(oldLooks,JSON.stringify([...JSON.parse(fresh),...JSON.parse(previous.looks).filter((x:{id:string})=>unique.some(u=>u.id===x.id))]));
-  }
-  localStorage.setItem(marker,'done');
+  const updated=await migrateStorage(localStorage,()=>invoke('previous_profile'));
+  if(updated)settingsStore.setState(updated);
 }
 
 function startEditor(){
 applySettings();
 
-let lastLanguage = settingsStore.getState().language;
-settingsStore.subscribe((s) => {
-  applySettings();
-  if (s.language !== lastLanguage) {
-    lastLanguage = s.language;
-    if (inTauri()) void installMenu().catch((e) => console.error('menu', e));
-  }
-});
+settingsStore.subscribe(applySettings);
 
 installKeys();
 if (inTauri()) window.addEventListener('keydown', e => {
-  if (e.isComposing || e.defaultPrevented) return;
+  if (e.isComposing || e.defaultPrevented || e.keyCode===229 || (e.target instanceof HTMLElement&&e.target.matches('[data-command]'))) return;
   const key = e.key.toLowerCase();
   if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'q') {
     e.preventDefault();
@@ -69,7 +43,7 @@ if (inTauri()) window.addEventListener('keydown', e => {
     if (!e.repeat) showMenu(key === 'f10' ? undefined : key);
   }
 }, true);
-if (inTauri()) void installMenu().catch((e) => console.error('menu', e));
+
 
 // The webview's own context menu (Reload / Inspect) is not the app's.
 if (import.meta.env.PROD) window.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -77,7 +51,7 @@ if (import.meta.env.PROD) window.addEventListener('contextmenu', (e) => e.preven
 function App() {
   // Re-render everything on a language change: strings are looked up at render.
   useSettings((s) => s.language);
-  return <EditorWindow />;
+  return <>{migrationFailed&&<button role="alert" className="btn" style={{position:'fixed',bottom:12,left:12,zIndex:2000}} onClick={()=>location.reload()}>{tz('Migration incomplete. Restart to retry.','迁移未完成，点击重启重试。')}</button>}<EditorWindow /></>;
 }
 
 createRoot(document.getElementById('root')!).render(
@@ -86,7 +60,7 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 );
 
-void boot();
+void boot().then(()=>{if(inTauri())void checkUpdate(true)});
 
 }
 if(inTauri()&&location.search==='?previous-profile'){
@@ -94,24 +68,33 @@ if(inTauri()&&location.search==='?previous-profile'){
 }else if(inTauri()){
   void invoke<{active:boolean}>('agent_settings').then(async state=>{
     if(state.active){const {runAgent}=await import('./agent');await runAgent();return}
-    await migrateProfile().catch(()=>console.warn('FrameMatter: retained old preferences. Will retry at next launch.')).finally(startEditor);
+    await migrateProfile().catch(()=>{migrationFailed=true}).finally(startEditor);
   }).catch(e=>console.error(e));
 }else startEditor();
 
 // For the layout harness and for debugging from the webview inspector.
-import { canLeaveFrame,sessionStore } from './state/session';
+import { checkpoint,sessionStore } from './state/session';
 if (inTauri() && location.search !== '?previous-profile') {
   let closing = false;
   void import('@tauri-apps/api/window').then(({getCurrentWindow}) => {
     const win = getCurrentWindow();
     return win.onCloseRequested(async event => {
       event.preventDefault();
-      if (closing || sessionStore.getState().batchExporting) return;
+      if (closing || sessionStore.getState().batchExporting || sessionStore.getState().discardPending) return;
       closing = true;
       try {
         const confirmed = await invoke<boolean>('confirm_close', { chinese: tz('en','zh') === 'zh' });
-        if (confirmed && !sessionStore.getState().batchExporting && await canLeaveFrame() &&
-            !sessionStore.getState().batchExporting) await win.destroy();
+        if(!confirmed)return;
+        while(!sessionStore.getState().batchExporting){
+          try{await checkpoint(settingsStore.getState().automaticCopies)}
+          catch(e){
+            const {ask}=await import('@tauri-apps/plugin-dialog');
+            if(await ask(String(e),{title:'FrameMatter',okLabel:tz('Retry','重试'),cancelLabel:tz('More','更多')}))continue;
+            if(!await ask(tz('Discard unsaved changes and quit?','放弃未保存的更改并退出？'),{kind:'warning'}))return;
+          }
+          if(!sessionStore.getState().batchExporting)await win.destroy();
+          return;
+        }
       } finally {
         closing = false;
       }

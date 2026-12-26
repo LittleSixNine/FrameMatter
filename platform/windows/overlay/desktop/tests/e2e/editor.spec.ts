@@ -39,6 +39,7 @@ test('trap 32: an arrow typed in a field does not change the frame', async ({ pa
   await openRoll(page);
   const first = await state(page, 's.selection');
   await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   const field = page.getByRole('textbox', { name: 'Film Exposure value' });
   await field.click();
   await page.keyboard.press('ArrowLeft');
@@ -72,7 +73,8 @@ test('the export page names the file and holds the frame while it runs', async (
   await openRoll(page);
   await page.getByTestId('export-button').click();
   await expect(page.getByTestId('export-page')).toBeVisible();
-  await expect(page.getByTestId('export-sample')).toContainText('DSC_0001_Portra_400');
+  await page.locator('[data-section=exp-naming] .section-toggle[aria-expanded=false]').click();
+  await expect(page.getByTestId('export-sample')).toContainText('DSC_0001_kodak_portra_400');
   await page.getByTestId('export-run').click();
   await expect.poll(() => state(page, 's.batchExporting')).toBe(false);
   await expect(page.getByTestId('export-page')).toContainText('DSC_0001');
@@ -107,6 +109,7 @@ test('monochrome pairing, history, comparison, sync and a two-frame export', asy
 test('applies a scene fit and resets it', async ({ page }) => {
   await openRoll(page);
   await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   await page.locator('[data-section="scenePlacement"] .disclosure').click();
   await page.getByTestId('scene-auto').click();
   await expect.poll(() => state(page, 's.sidecar.params.sceneLatitude.active')).toBe(true);
@@ -123,6 +126,7 @@ test('scoped photo preview, update, copy, filters, batch, undo, reload and delet
   await page.getByRole('button',{name:/New/}).click();
   await page.locator('[name=name]').fill('Warm');
   await page.locator('[name=category]').fill('Film');
+  await page.locator('details').filter({has:page.locator('input[value=exposure]')}).locator('summary').click();
   await page.locator('input[value=exposure]').check();
   await page.locator('[type=submit]').click();
   await expect(page.locator('.look-image img')).toBeVisible();
@@ -221,6 +225,7 @@ test('custom covers, alternate and restore defaults',async({page})=>{
 test('pre-film channel points, perspective undo and reopen',async({page})=>{
   await openRoll(page);
   await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   const open=async(id:string)=>page.locator('[data-section="'+id+'"] .disclosure').click();
   await open('perspective');
   await page.getByTestId('tilt-vertical').locator('input').fill('12');
@@ -323,6 +328,7 @@ test('the desktop handshake loads the ProPhoto display transform before first re
 test('drag latitude and bypass or restore a grade without losing slider values',async({page})=>{
   await openRoll(page);
   await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   const plot=page.getByTestId('latitude-plot');
   await expect(plot).toBeVisible();
   const box=(await plot.boundingBox())!;
@@ -363,8 +369,17 @@ test('new effects, paper assets and independent half frame',async({page})=>{
   for(const [edge,centre] of masks){expect(edge).toBeGreaterThan(250);expect(centre).toBeLessThan(10)}
   await page.getByTestId('pair').click();
   await expect(page.locator('.thumb')).toHaveCount(9);
-  await expect(page.getByTestId('slot')).toBeVisible();
+  const layers=page.getByTestId('slot').locator('.pair-layer');
+  await expect(layers).toHaveCount(3);
+  await page.getByTestId('pair-left').click();
+  await expect(page.getByTestId('pair-left')).toHaveAttribute('aria-pressed','true');
+  await page.getByTestId('tab-film').click();
+  await page.locator('.pair-scope').click();
+  await expect(page.getByTestId('pair-left')).toHaveAttribute('aria-pressed','true');
+  await layers.first().click();
+  await expect(layers.first()).toHaveAttribute('aria-pressed','true');
   await page.getByText('Stack',{exact:true}).click();
+  await expect(page.getByTestId('pair-left')).toContainText('Top frame');
   await expect.poll(()=>state(page,'s.sidecar.params.pair.turned')).toBe(true);
   await page.locator('.thumb').first().click();
   await expect.poll(()=>state(page,'s.sidecar.params.pair')).toBeNull();

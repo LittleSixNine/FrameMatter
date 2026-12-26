@@ -61,7 +61,8 @@ struct Rgba8 {
 // The frame the engine develops: linear ProPhoto, orientation applied.
 struct DecodeOptions {
     bool lens_correction=false;
-    std::string composition;
+    std::string composition, input;
+    bool direct=false;
     double vertical=0, horizontal=0;
     std::string raw_mode = "compatible16";   // or "headroom"
     // R2: a custom white balance at decode (RAW, compatible16 only).
@@ -71,7 +72,7 @@ struct DecodeOptions {
 // cannot be honoured for this file.
 constexpr const char* kUnsupportedPrefix = "unsupported: ";
 bool decode_linear_prophoto(const std::filesystem::path& path, const DecodeOptions& options,
-                            FloatImage& out, Probe& probe, std::string& error);
+                            FloatImage& out, Probe& probe, std::string& error, std::vector<uint8_t>* visible=nullptr);
 
 // A display thumbnail, sRGB 8-bit, orientation applied, long edge <= long_edge.
 // RAW: the embedded preview when there is one, else a half-size decode.

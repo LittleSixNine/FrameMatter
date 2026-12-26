@@ -95,6 +95,8 @@ test('overlapping batches append once in arrival order and keep the current edit
 test('toolbar centres, export glyph and readable gate dimensions', async ({page}) => {
   await page.goto('/?allFeatures=1&open=' + encodeURIComponent(a));
   await expect(page.getByTestId('tier-badge')).toHaveText('full');
+  await page.getByTestId('tab-preDev').click();
+  await page.getByTestId('simulate-capture').click();
   if(await page.getByTestId('latitude-overlay').isVisible())await page.keyboard.press('Escape');
   await expect(page.getByTestId('canvas-latitude')).toBeVisible();
   const delta = await page.locator('.view-controls').evaluate(el=>{

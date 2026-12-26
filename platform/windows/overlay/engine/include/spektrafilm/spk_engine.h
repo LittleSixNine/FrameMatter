@@ -264,6 +264,9 @@ spk_status spk_overscan_picture_mask(spk_session* session, uint8_t* out, uint32_
 
 /* Tiers are the three API-SPEC §6 names: "live", "preview", "full". */
 spk_status spk_reprint(spk_session* session, const char* tier, spk_result* out);
+/* Windows host: the live render returns Cineon codes only for a negative
+ * in DI mode. The view belongs to the caller, never to the film model. */
+int spk_session_outputs_cineon(spk_session* session);
 spk_status spk_render(spk_session* session, const char* tier, spk_result* out);
 
 /* --- the baked print+scan LUTs ----------------------------------------

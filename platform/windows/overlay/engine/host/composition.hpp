@@ -77,14 +77,14 @@ void frameHole(FloatImage& src,const Json& g,double gate=0,int orientation=0){
     }
     src=std::move(out);
 }
-double holeExposure(const FloatImage& frame,const Json& hole){
+double holeExposure(const FloatImage& frame,const Json& hole,const std::string& key){
     const double ev=limited(hole.at("ev"),0,-5,5);
     if(!hole.at("auto").as_bool())return ev;
     Json params=Json::object(),opened;
     params.set("auto_exposure",Json(true));
     params.set("auto_exposure_method",hole.at("meter"));
     double ms=0;
-    auto* meter=engine_open(frame,params.dump(),opened,ms);
+    auto* meter=engine_open(frame,key,false,params.dump(),opened,ms);
     char* reply=nullptr;
     auto status=spk_solve(meter,"exposure",&reply);
     spk_session_release(meter);
@@ -110,13 +110,14 @@ void compose(Decoded& d,const std::string& text){
             opt.composition.clear();
             opt.horizontal=opt.vertical=0;
             auto& frame=sources[i];
-            frame=decode_frame(utf8_path(require_string(hole,"path")),opt).frame;
+            auto decoded=decode_frame(utf8_path(require_string(hole,"path")),opt);
+            frame=std::move(decoded.frame);
             frameHole(frame,hole.at("geometry"));
             const Placement p(hole,false);
             double w=p.turns%2?frame.height:frame.width,h=p.turns%2?frame.width:frame.height;
             across=std::min(across,vertical?std::min(w,h*4/3):std::min(h,w*4/3));
             longest=std::max({longest,w,h});
-            gains[i]=std::exp2(holeExposure(frame,hole));
+            gains[i]=std::exp2(holeExposure(frame,hole,decoded.source_key.empty()?"":cache::key(decoded.source_key+hole.at("geometry").dump())));
         }
         if(!longest)throw HostError{"bad_request","Half-frame pair needs a photo"};
         unsigned a=std::max(8u,unsigned(std::min(across,longest*24/37)));

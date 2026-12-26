@@ -1,15 +1,16 @@
 Unicode true
 RequestExecutionLevel user
 ManifestDPIAware true
-Name "FrameMatter 0.1.1"
+Name "FrameMatter Windows Build 2"
 OutFile "${OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\FrameMatter\0.1.1"
+InstallDir "$LOCALAPPDATA\Programs\FrameMatter\0.2.0"
 Icon "${ICON}"
 SetCompressor zlib
-VIProductVersion "0.1.1.0"
+VIProductVersion "0.2.0.0"
 VIAddVersionKey "ProductName" "FrameMatter"
-VIAddVersionKey "FileDescription" "FrameMatter Windows x64 Setup"
-VIAddVersionKey "FileVersion" "0.1.1"
+VIAddVersionKey "ProductVersion" "0.2.0"
+VIAddVersionKey "FileDescription" "FrameMatter Windows Build 2 x64 Setup"
+VIAddVersionKey "FileVersion" "0.2.0"
 VIAddVersionKey "LegalCopyright" "FrameMatter and SpektraLab contributors"
 !include MUI2.nsh
 !include x64.nsh
@@ -89,7 +90,7 @@ Section "FrameMatter"
     Abort
   shortcuts:
   IfSilent finish
-  CreateShortcut "$SMPROGRAMS\FrameMatter 0.1.1.lnk" "$INSTDIR\FrameMatter.exe"
+  CreateShortcut "$SMPROGRAMS\FrameMatter Windows Build 2.lnk" "$INSTDIR\FrameMatter.exe"
   FileOpen $0 "$INSTDIR\start-menu.txt" w
   FileWrite $0 "$INSTDIR"
   FileClose $0
@@ -102,7 +103,7 @@ Section "Uninstall"
     FileRead $0 $1
     FileClose $0
     StrCmp $1 "$INSTDIR" 0 +2
-    Delete "$SMPROGRAMS\FrameMatter 0.1.1.lnk"
+    Delete "$SMPROGRAMS\FrameMatter Windows Build 2.lnk"
     Delete "$INSTDIR\start-menu.txt"
   files:
   !include "${MANIFEST}"

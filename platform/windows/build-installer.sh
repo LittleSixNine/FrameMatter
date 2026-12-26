@@ -9,8 +9,27 @@ if test -x "$tool/bin/makensis"; then
 fi
 work="$(mktemp -d "$PWD/setup.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
-unzip -q "$PWD/packages/FrameMatter-Windows-0.1.1-x64.zip" -d "$work"
-app="$work/FrameMatter-Windows-0.1.1-x64"
+packages="$PWD/packages"
+name=FrameMatter-Windows-0.2.0-x64
+installer="$here/installer.nsi"
+profile="$(python3 - <<'PY_PROFILE'
+import json
+from pathlib import Path
+app = json.loads(Path("snapshot/desktop/src-tauri/tauri.conf.json").read_text())
+if app["version"] != "0.2.0" or app["identifier"] not in {"app.framematter.windows", "app.framematter.windows.lab26"}:
+    raise SystemExit("Unexpected Windows application version or profile")
+print(app["identifier"])
+PY_PROFILE
+)"
+if test "$profile" = app.framematter.windows.lab26; then
+  name=FrameMatter-Windows-Lab26-x64
+  packages="$PWD/validation-packages"
+  sed -e 's/FrameMatter Windows Build 2/FrameMatter Lab26/g' -e 's/Programs\\FrameMatter\\0\.2\.0/Programs\\FrameMatterLab26\\Test/g' "$installer" > "$work/lab.nsi"
+  installer="$work/lab.nsi"
+  grep -Fq 'Programs\FrameMatterLab26\Test' "$installer"
+fi
+unzip -q "$packages/$name.zip" -d "$work"
+app="$work/$name"
 python3 - "$app" > "$work/files.nsh" <<'PY'
 from pathlib import Path
 import sys
@@ -20,9 +39,9 @@ for p in sorted(base.rglob('*'),reverse=True):
     assert '$' not in rel and '"' not in rel
     print(('RMDir' if p.is_dir() else 'Delete')+' "$INSTDIR\\'+rel+'"')
 PY
-out="$PWD/packages/FrameMatter-Windows-0.1.1-x64-Setup.exe"
-makensis -V2 -DAPPDIR="$app" -DOUTFILE="$out" -DMANIFEST="$work/files.nsh" -DICON="$PWD/snapshot/desktop/src-tauri/icons/icon.ico" "$here/installer.nsi"
+out="$packages/$name-Setup.exe"
+makensis -V2 -DAPPDIR="$app" -DOUTFILE="$out" -DMANIFEST="$work/files.nsh" -DICON="$PWD/snapshot/desktop/src-tauri/icons/icon.ico" "$installer"
 file "$out"
 shasum -a 256 "$out"
-cd packages
-shasum -a 256 *.exe *.zip > SHA256SUMS.txt
+cd "$packages"
+shasum -a 256 "$name-Setup.exe" "$name.zip" > SHA256SUMS.txt

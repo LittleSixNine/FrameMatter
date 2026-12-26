@@ -1,14 +1,17 @@
+import {labelFor} from '@shared/shortcuts';
+import {UpdateDot} from '../panels/Services';
+
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { inTauri } from '../host/transport';
-import { showMenu } from './menus';
+import { BrandMenu } from './BrandMenu';
 import {useEffect, useRef, useState} from 'react';
 import {LatitudeSection} from '../panels/RightRail';
 import {useSettings} from '../state/settings';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { BeforeAfter, ZoomIn, ZoomOut } from '../controls/icons';
 import { t, tz } from '../i18n';
-import { cancelCrop, currentFitZoom, setOriginal, setPages, setTool, toggleCompare, useSession, zoomStep, zoomTo, zoomToFit } from '../state/session';
+import { sessionStore,cancelCrop, retrySave, currentFitZoom, setOriginal, setPages, setTool, toggleCompare, useSession, zoomStep, zoomTo, zoomToFit } from '../state/session';
 import { baseName } from '../platform';
 
 export function TransferGlyph() {
@@ -84,36 +87,53 @@ export function CaptionButtons() {
 }
 
 export function TopBar() {
+  const keys=useSettings(s=>s.keys);
+  const project=useSession(s=>s.projectTitle);
+  const missing=useSession(s=>s.offline.length);
   const processing = useProcessingLabel();
   const exporting = useSession(s => s.exportOpen);
   const crop = useSession(s => s.tool === 'crop');
   const selection = useSession(s => s.selection);
   const status = useSession(s => s.status);
+  const warning=useSession(s=>s.presetWarning);
+  const failure = useSession(s => s.saveFailure??s.queueFailure);
+  const deciding = useSession(s=>s.discardPending);
+  const batch = useSession(s => s.batchExporting);
   const native = useSession(s => s.nativeSize);
   const proPhoto=useSession(s=>s.proPhoto);
   const info = selection ? [baseName(selection),native && native.width+'×'+native.height,proPhoto?'ProPhoto RGB → sRGB':'sRGB'].filter(Boolean).join('  ·  ') : '';
-  const message = processing ?? (status || info);
-  return <header data-tauri-drag-region="deep" className="topbar" data-testid="topbar">
+  const message = failure?.status ?? processing ?? (status || info);
+  return <header data-tauri-drag-region="deep" className="topbar editor-bar" data-testid="topbar">
     <div className="identity">
-      <button id="app-menu" data-testid="app-menu" aria-haspopup="menu" aria-label={tz('FrameMatter main menu (F10)','FrameMatter 主菜单 (F10)')}
-        onClick={() => {if(inTauri())showMenu()}}>
-        <img src={icon} width="23" height="23" alt="" draggable={false}/>
-        <img src="assets/BootTitle.png" alt="FrameMatter" width="130" height="24" draggable={false}/>
-        <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1L5 5 9 1" fill="none" stroke="currentColor" strokeWidth="1.4"/></svg>
-      </button>
-      <span className="bar-status" data-testid="status" role="status" title={message}>
-        {processing && <ProcessingSpinner/>}
-        <span>{message}</span>
-      </span>
+      <BrandMenu icon={icon}/>
+      {!exporting&&<>{inTauri()&&<button className="project-back" disabled={batch||deciding}
+        title={[tz('All projects','返回项目列表'),project].filter(Boolean).join(' · ')}
+        aria-label={tz('All projects','返回项目列表')} onClick={()=>window.dispatchEvent(new Event('framematter-home'))}>
+        <svg viewBox="0 0 24 24" aria-hidden><path d="M8 7l-5 5 5 5M3 12h18"/></svg>
+        <span>{tz('Projects','返回项目')}</span></button>}
+      {!!missing&&project&&<button className="project-options" disabled={batch||deciding} title={tz('Project management','项目管理')}
+        onClick={()=>window.dispatchEvent(new Event('framematter-manage'))}>{tz(missing+' missing',missing+' 张原片缺失')}</button>}<UpdateDot/></>}
+      {warning&&<button data-testid="preset-warning" className="btn" style={{maxWidth:'35vw',overflow:'hidden',textOverflow:'ellipsis'}} title={warning}
+        onClick={()=>sessionStore.setState({presetWarning:undefined})}>{warning} ×</button>}
+      {failure && <button className="btn" data-testid="retry-save" disabled={batch||deciding}
+        title={failure.status} onClick={()=>void retrySave()}>{tz('Retry save','重试保存')}</button>}
     </div>
+    {!crop&&<span className="bar-status" data-testid="status" role="status" title={message}>
+        {processing && <ProcessingSpinner/>}
+        {selection&&!failure&&!processing&&!status?<><span className="fm-filename">{baseName(selection)}</span>
+          {native&&<span className="fm-meta">·&ensp;{native.width} × {native.height}</span>}
+          <span className="fm-meta fm-space">·&ensp;{proPhoto?'ProPhoto RGB → sRGB':'sRGB'}</span></>:<span>{message}</span>}
+      </span>}
     {crop && <div className="crop-actions">
       <button className="btn" onClick={cancelCrop}>{tz('Cancel','取消')}</button>
       <button className="btn primary" onClick={() => setTool('select')}>{tz('Apply crop','确认裁剪')}</button>
     </div>}
-    <button className="transfer" title={t('helpExport')+' (Ctrl+E)'} disabled={!selection} onClick={() => setPages({exportOpen:true})} data-testid="export-button">
-      <TransferGlyph/>{tz('Export','导出')}
+    <div className="editor-actions">
+    <button aria-label={tz('Export','导出')} className="transfer" title={t('helpExport')+' ('+labelFor('ctrl+e',keys)+')'} disabled={!selection} onClick={() => setPages({exportOpen:true})} data-testid="export-button">
+      <TransferGlyph/><span>{tz('Export','导出')}</span>
     </button>
     {!exporting && <CaptionButtons/>}
+    </div>
   </header>;
 }
 
@@ -184,12 +204,13 @@ function ExposureControl(){
 }
 
 export function CanvasControls() {
+  const keys=useSettings(s=>s.keys);
   const view = useSession(s => s.view);
   const selection = useSession(s => s.selection);
   const comparing = useSession(s => s.comparing);
   const original = useSession(s => s.showingOriginal);
   const zoomLocked = useSession(s => s.tool === 'crop');
-  const canExpose=useSession(s=>!s.sidecar.params.pair&&!s.sidecar.params.noFilm&&!s.batchExporting&&!s.exportOpen&&!s.settingsOpen&&!s.aboutOpen);
+  const canExpose=useSession(s=>s.sidecar.params.simulateCapture&&!s.sidecar.params.pair&&!s.sidecar.params.noFilm&&!s.batchExporting&&!s.exportOpen&&!s.settingsOpen&&!s.aboutOpen);
   const fit = useSession(s => s.fitZoom);
   const pct = Math.round((view.fit ? fit : view.zoom)*100);
   if (!selection || zoomLocked) return null;
@@ -217,21 +238,21 @@ export function CanvasControls() {
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
-      <button className="icon-btn" disabled={zoomLocked || !selection} title={t('helpZoomOut') + ' (Ctrl+−)'} onClick={() => zoomStep(-1, currentFitZoom)}>
+      <button className="icon-btn" disabled={zoomLocked || !selection} title={t('helpZoomOut') + ' ('+labelFor('ctrl+-',keys)+')'} onClick={() => zoomStep(-1, currentFitZoom)}>
         <ZoomOut />
       </button>
-      <button className="icon-btn" disabled={zoomLocked || !selection} title={t('helpZoomIn') + ' (Ctrl++)'} onClick={() => zoomStep(1, currentFitZoom)}>
+      <button className="icon-btn" disabled={zoomLocked || !selection} title={t('helpZoomIn') + ' ('+labelFor('ctrl+=',keys)+')'} onClick={() => zoomStep(1, currentFitZoom)}>
         <ZoomIn />
       </button>
 
-      <button className={'icon-btn compare-button'+(comparing?' active':'')} onClick={toggleCompare} title={t('helpBeforeAfter')+' (Y)'}>
+      <button className={'icon-btn compare-button'+(comparing?' active':'')} onClick={toggleCompare} title={t('helpBeforeAfter')+' ('+labelFor('y',keys)+')'}>
         <BeforeAfter/>
       </button>
       {canExpose && <ExposureControl key={selection}/>}
     </div>
     <button className="hold-original" data-testid="hold-original" aria-pressed={original} title={tz('Hold for original (Space)', '按住查看原图（空格）')}
       onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);setOriginal(true)}}
-      onLostPointerCapture={()=>setOriginal(false)} onPointerUp={()=>setOriginal(false)} onBlur={()=>setOriginal(false)}
+      onPointerCancel={()=>setOriginal(false)} onLostPointerCapture={()=>setOriginal(false)} onPointerUp={()=>setOriginal(false)} onBlur={()=>setOriginal(false)}
       onKeyDown={e=>{if(e.key==='Enter'||e.key===' ')setOriginal(true)}} onKeyUp={()=>setOriginal(false)}>
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M2 12Q12-2 22 12Q12 26 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
       {t('actionOriginal')}

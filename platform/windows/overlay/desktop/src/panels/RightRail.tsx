@@ -5,7 +5,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Checkbox, NumberField, PillMenu, ScrubSlider, Section, ToggleRow, signed } from '../controls/controls';
 import { t, tz } from '../i18n';
-import { currentGrade,sessionStore, startPick,previewLatitude,finishLatitude,hostRedecodes, setAdjustments, setDecode, setFilmFrame, setFilmSide, setParams, setSideLengthMM, useSession } from '../state/session';
+import {inputLimits} from '@shared/input';
+import { balanceInput,currentGrade,sessionStore, startPick,previewLatitude,finishLatitude,hostRedecodes, setAdjustments, setDecode, setFilmFrame, setFilmSide, setParams, setSideLengthMM, useSession } from '../state/session';
 import { settingsStore, useSettings } from '../state/settings';
 import {
   type AEMethod,
@@ -57,7 +58,7 @@ function meteringOptions(ae: AEMethod) {
   return options;
 }
 
-export function LatitudeSection({floating=false}:{floating?:boolean}={}) {
+export function LatitudeSection({floating=false,embedded=false}:{floating?:boolean;embedded?:boolean}={}) {
   const sid = useSession((s) => s.engineSession);
   const badge = useSession((s) => s.badge);
   const film = useSession((s) => s.sidecar.params.filmStock);
@@ -90,8 +91,8 @@ export function LatitudeSection({floating=false}:{floating?:boolean}={}) {
       clearTimeout(t0);
     };
   }, [sid, badge, film, paper]);
-  if(floating) return <div className="section-body" data-measurement={why?'failed':reply?'ready':'waiting'}>
-    {why ? <span className="caption">{why}</span> : <LatitudePlot key={sid} reply={reply?.reply ?? null} measuredEV={reply?.ev ?? 0}/>}
+  if(floating||embedded) return <div className="section-body" data-measurement={why?'failed':reply?'ready':'waiting'}>
+    {why ? <span className="caption">{why}</span> : <LatitudePlot slider={!embedded} key={sid} reply={reply?.reply ?? null} measuredEV={reply?.ev ?? 0}/>}
   </div>;
   const name = (id: string) => catalog.stock(id)?.name.replace(/^(Kodak|Fujifilm) (Professional )?/, '') ?? id;
   return (
@@ -101,7 +102,7 @@ export function LatitudeSection({floating=false}:{floating?:boolean}={}) {
   );
 }
 
-function LatitudePlot({ reply, measuredEV }: { reply: LatitudeReply | null; measuredEV: number }) {
+function LatitudePlot({ reply, measuredEV, slider=true }: { slider?:boolean;reply: LatitudeReply | null; measuredEV: number }) {
   const drag = useRef<{start:number; ev:number; sid:string; pointer:number} | null>(null);
   const [draft, setDraft] = useState<number | null>(null);
   const ev = useSession(s => s.sidecar.params.exposureCompensationEV);
@@ -209,7 +210,7 @@ function LatitudePlot({ reply, measuredEV }: { reply: LatitudeReply | null; meas
           <title>{tz('Drag between the dashed lines to adjust film exposure','拖动虚线之间的区域调整胶片曝光')}</title>
         </rect>}
       </svg>
-      {enabled && <ScrubSlider label={t('cameraFilmExposure')} testId="latitude-exposure"
+      {enabled && slider && <ScrubSlider label={t('cameraFilmExposure')} fine testId="latitude-exposure"
         value={value} range={[-4,4]} snap={.1} format={signed(1)}
         sublabel={meteringOptions(ae).find(item => item.value === meter)?.label}
         onChange={v => setParams(p=>({...p,exposureCompensationEV:Math.round(v*10)/10}))}/>}
@@ -222,9 +223,24 @@ function LatitudePlot({ reply, measuredEV }: { reply: LatitudeReply | null; meas
 
 // -------------------------------------------------------------------- Camera
 
+function InputControls(){
+ const params=useSession(s=>s.sidecar.params);
+ const key=params.simulateCapture?'inputBalance':'manualInput';
+ const input=useSession(s=>s.sidecar.decode[key]);
+ const labels={exposure:tz('Exposure (EV)','曝光 (EV)'),brightness:tz('Brightness','亮度'),contrast:tz('Contrast','对比度'),highlights:tz('Highlights','高光'),shadows:tz('Shadows','阴影'),warmth:tz('Warmth','冷暖'),tint:tz('Tint','色调'),saturation:tz('Saturation','饱和度')};
+ if(params.pair)return null;
+ return <>
+  <div className="row"><button className="btn" onClick={()=>void balanceInput()}>{tz('Auto WB','自动白平衡')}</button>
+  <button className="btn" disabled={params.filmEdge.active} onClick={()=>startPick('input')}>{tz('Sample neutral','吸管')}</button></div>
+  {(['exposure','contrast','brightness','highlights','shadows','warmth','tint','saturation'] as const).filter(k=>!params.simulateCapture||k==='warmth'||k==='tint').map(k=>
+  <ScrubSlider key={k} testId={'input-'+k} label={labels[k]} value={input?.[k]??0} range={[-inputLimits[k],inputLimits[k]]}
+    gradient={k==='warmth'?'linear-gradient(90deg,#549cdc,#f7be64)':k==='tint'?'linear-gradient(90deg,#67be67,#ef6aa3)':undefined}
+    fine={k==='exposure'} snap={k==='exposure'?.1:1} format={signed(k==='exposure'?2:0)} onChange={v=>setDecode(d=>({...d,[key]:{...d[key],[k]:v}}))}/>)}
+ </>;
+}
 export function CameraSection() {
   const p = useSession((s) => s.sidecar.params);
-  const vignette = useSession((s) => currentGrade(s).vignette.amount);
+  const raw=useSession(s=>s.frameKind==='raw');
   const ae = aeMethodOf(p);
   const supported = useSession(s => s.frameKind==='raw' && !!s.metadata?.lens_supported && !s.sidecar.params.pair);
   const correction = useSession(s=>s.sidecar.decode.lensCorrection);
@@ -235,10 +251,10 @@ export function CameraSection() {
   return (
     <Section
       id="camera"
-      title={t('sectionCamera')}
-      onReset={() => setParams((q) => ({ ...q, exposureCompensationEV: 0 }))}
-      resetHelp={t('helpResetFilmExposure')}
-      menu={[
+      title={p.simulateCapture?tz('Input & Latitude','输入与宽容度'):tz('Manual input','手动调整输入')}
+      onReset={p.simulateCapture ? () => setParams((q) => ({ ...q, exposureCompensationEV: 0 })) : ()=>setDecode(d=>({...d,manualInput:{}}))}
+      resetHelp={p.simulateCapture?t('helpResetFilmExposure'):tz('Reset manual input','重置手动调整输入')}
+      menu={p.simulateCapture ? [
         { label: t('helpResetFilmExposure'), onSelect: () => setParams((q) => ({ ...q, exposureCompensationEV: 0 })) },
         // The presets keep their English names, as on the Mac.
         {label:t('helpPickNeutral'),disabled:!!wb.reason||p.filmEdge.active,onSelect:()=>startPick('neutral')},
@@ -248,8 +264,10 @@ export function CameraSection() {
           disabled: !!wb.reason,
           onSelect: () => setDecode((d) => withPreset(d, wb.asShot, m)),
         })),
-      ]}
+      ] : undefined}
     >
+      {p.simulateCapture&&<>
+      <LatitudeSection embedded/>
       <PillMenu label={t('cameraMetering')} value={ae} options={options} fill onChange={(v) => setParams((q) => applyAEMethod(q, v))} testId="metering" />
       <ScrubSlider
         label={t('cameraFilmExposure')}
@@ -264,8 +282,11 @@ export function CameraSection() {
         snap={1 / 3}
         format={signed(1)}
         onChange={(v) => setParams((q) => ({ ...q, exposureCompensationEV: v }))}
-        testId="film-exposure"
+        fine testId="film-exposure"
       />
+      </>}
+      <InputControls/>
+      {p.simulateCapture&&raw&&<>
       {!wb.reason&&<div className="row" data-testid="raw-decoder">
         <span className="row-label">{tz('RAW decoder','RAW 解码')}</span>
         <span className="caption">{tz('LibRaw · Linear 16-bit','LibRaw · 16 位线性')}</span>
@@ -298,7 +319,7 @@ export function CameraSection() {
         gradient="linear-gradient(90deg,#00A93A,#8AA45E,#E4007F)"
         testId="wb-tint"
       />
-      <ScrubSlider label={t('cameraVignetting')} value={vignette} range={[-100, 100]} snap={5} format={signed(0)} onChange={(v) => setAdjustments((a) => ({ ...a, vignette: { ...a.vignette, amount: v } }))} />
+      </>}
       <ToggleRow label={t('cameraLensCorrection')} testId="lens-correction" on={supported && correction} onChange={lensCorrection=>setDecode(d=>({...d,lensCorrection}))} disabled={!supported} reason={lensReason} />
     </Section>
   );
@@ -489,23 +510,24 @@ export function ScenePlacementSection() {
 export function WhiteBalanceSection() {
   const a = useSession((s) => currentGrade(s));
   return (
-    <Section id="wb2" title={t('sectionWhiteBalance')} trailing={t('statusRightRailWBScope')} onReset={() => setAdjustments((q) => ({ ...q, temperature: 0, tint: 0 }))} resetHelp={t('helpReset')}>
+    <Section id="wb2" title={t('sectionWhiteBalance')} trailing={t('statusRightRailWBScope')} onReset={() => setAdjustments((q) => ({ ...q, temperature: 0, tint: 0,shadowTemp:0,shadowTint:0,highlightTemp:0,highlightTint:0 }))} resetHelp={t('helpReset')}>
       <ScrubSlider label={tz('Temp.','色温偏移')} value={a.temperature} range={[-100, 100]} snap={5} format={signed(0)} gradient="linear-gradient(90deg,#5d7de8,#bbb,#e8c04e)" onChange={(v) => setAdjustments((q) => ({ ...q, temperature: v }))} />
       <ScrubSlider label={tz('Tint','色调偏移')} value={a.tint} range={[-100, 100]} snap={5} format={signed(0)} gradient="linear-gradient(90deg,#62c462,#bbb,#d05bd0)" onChange={(v) => setAdjustments((q) => ({ ...q, tint: v }))} />
+      {(['shadowTemp','shadowTint','highlightTemp','highlightTint'] as const).map((k,i)=><ScrubSlider key={k} label={tz(['Shadow warmth','Shadow tint','Highlight warmth','Highlight tint'][i]!,['阴影冷暖','阴影色调','高光冷暖','高光色调'][i]!)} range={[-100,100]} value={a[k]} onChange={v=>setAdjustments(q=>({...q,[k]:v}))}/>)}
     </Section>
   );
 }
 
 export function ExposureSection() {
   const a = useSession((s) => currentGrade(s));
-  const row = (label: string, key: 'exposure' | 'contrast' | 'brightness' | 'saturation' | 'vibrance' | 'highlights' | 'shadows' | 'blackPoint' | 'whitePoint', range: [number, number], digits: number, snap: number) => (
+  const row = (label: string, key: 'exposure' | 'contrast' | 'brightness' | 'saturation' | 'vibrance' | 'clarity' | 'texture' | 'highlights' | 'shadows' | 'blackPoint' | 'whitePoint', range: [number, number], digits: number, snap: number) => (
     <ScrubSlider key={key} label={label} value={a[key]} range={range} snap={snap} format={signed(digits)} onChange={(v) => setAdjustments((q) => ({ ...q, [key]: v }))} testId={'adj-' + key} />
   );
   return (
     <Section
       id="exposure2"
       title={t('sectionExposure')}
-      onReset={() => setAdjustments((q) => ({ ...q, exposure: 0, contrast: 0, brightness: 0, saturation: 0, vibrance:0, highlights: 0, shadows: 0, blackPoint: 0, whitePoint: 0 }))}
+      onReset={() => setAdjustments((q) => ({ ...q, exposure: 0, contrast: 0, brightness: 0, saturation: 0, vibrance:0,clarity:0,texture:0, highlights: 0, shadows: 0, blackPoint: 0, whitePoint: 0, vignette:{...q.vignette,amount:0} }))}
       resetHelp={t('helpReset')}
     >
       {row(t('clipExposure'), 'exposure', [-3, 3], 2, 0.25)}
@@ -513,10 +535,13 @@ export function ExposureSection() {
       {row(t('exposureBrightness'), 'brightness', [-50, 50], 0, 5)}
       {row(t('exposureSaturation'), 'saturation', [-100, 100], 0, 5)}
       {row(tz('Vibrance','自然饱和度'),'vibrance',[-100,100],0,5)}
+      {row(tz('Clarity','清晰度'),'clarity',[-100,100],0,1)}
+      {row(tz('Texture','纹理'),'texture',[-100,100],0,1)}
       {row(t('exposureHighlights'), 'highlights', [-100, 100], 0, 5)}
       {row(t('exposureShadows'), 'shadows', [-100, 100], 0, 5)}
       {row(t('exposureBlackPoint'), 'blackPoint', [0, 50], 0, 1)}
       {row(t('exposureWhitePoint'), 'whitePoint', [0, 50], 0, 1)}
+      <ScrubSlider label={t('cameraVignetting')} value={a.vignette.amount} range={[-100, 100]} snap={5} format={signed(0)} onChange={(v) => setAdjustments((a) => ({ ...a, vignette: { ...a.vignette, amount: v } }))} />
     </Section>
   );
 }
@@ -539,9 +564,9 @@ export function CurveSection({scene=false}:{scene?:boolean}) {
     <Section id={scene?'sceneCurve':'curve'} title={scene?tz('Scene curve','场景曲线'):t('sectionCurve')}
       onReset={()=>reset(false)} resetHelp={t('helpReset')}
       menu={[{label:t('helpResetChannels'),onSelect:()=>reset(true)},...scene?[]:[{label:tz('Pick RGB point','从图像选取 RGB 曲线点'),onSelect:()=>{setCh('rgb');startPick('curve')}}]]}>
-      <div className="row" style={{ gap: 4 }}>
+      <div className="channel-options">
         {CURVE_CHANNELS.map((c) => (
-          <button key={c} className={'btn' + (c === ch ? ' primary' : '')} style={{ height: 18, padding: '0 8px', fontSize: 'var(--fs-small)' }} onClick={() => setCh(c)}>
+          <button key={c} className={'btn' + (c === ch ? ' primary' : '')} aria-pressed={c === ch} onClick={() => setCh(c)}>
             {CHANNEL_LABEL[c]()}
           </button>
         ))}
@@ -560,6 +585,7 @@ const ZONES: { key: 'master' | 'shadows' | 'midtones' | 'highlights'; label: () 
 ];
 
 export function ColorBalanceSection() {
+  const strength=useSession(s=>currentGrade(s).wheelStrength);
   const cb = useSession((s) => currentGrade(s).colorBalance);
   const [zone, setZone] = useState<(typeof ZONES)[number]['key']>('master');
   const z = cb[zone];
@@ -568,16 +594,17 @@ export function ColorBalanceSection() {
     <Section
       id="colorbalance"
       title={t('sectionColorBalance')}
-      onReset={() => setAdjustments((q) => ({ ...q, colorBalance: { master: zero, shadows: zero, midtones: zero, highlights: zero } }))}
+      onReset={() => setAdjustments((q) => ({ ...q, wheelStrength:100,colorBalance: { master: zero, shadows: zero, midtones: zero, highlights: zero } }))}
       resetHelp={t('helpReset')}
     >
-      <div className="row" style={{ gap: 4 }}>
+      <div className="channel-options">
         {ZONES.map((zz) => (
-          <button key={zz.key} className={'btn' + (zz.key === zone ? ' primary' : '')} style={{ height: 18, padding: '0 8px', fontSize: 'var(--fs-small)' }} onClick={() => setZone(zz.key)}>
+          <button key={zz.key} className={'btn' + (zz.key === zone ? ' primary' : '')} aria-pressed={zz.key === zone} onClick={() => setZone(zz.key)}>
             {zz.label()}
           </button>
         ))}
       </div>
+      <ScrubSlider label={tz('Wheel strength','色轮强度')} value={strength} range={[0,100]} zero={100} onChange={wheelStrength=>setAdjustments(q=>({...q,wheelStrength}))}/>
       <HueWheel zone={z} onChange={setZ} />
       <ScrubSlider label={tz('Hue', '色相')} value={z.hue} range={[0, 360]} snap={15} format={(v) => v.toFixed(0) + '°'} gradient="linear-gradient(90deg,#e8524e,#e8c04e,#62c462,#4ec0e8,#5d7de8,#d05bd0,#e8524e)" onChange={(v) => setZ({ hue: v })} />
       <ScrubSlider label={t('exposureSaturation')} value={z.saturation} range={[0, 1]} snap={0.05} onChange={(v) => setZ({ saturation: v })} />
@@ -661,8 +688,18 @@ const colours=['#fa5755','#ff9932','#fdd344','#3ec963','#34d0d9','#458bff','#ae6
 const names=['红','橙','黄','绿','青','蓝','紫','洋红'];
 export function HSLSection(){
   const [band,select]=useState<typeof bands[number]>('red');
+  const point=useSession(s=>currentGrade(s).pointColor);
+  const pair=useSession(s=>!!s.sidecar.params.pair);
+  const mask=useSession(s=>s.rangeOnly);
+  useEffect(()=>()=>{sessionStore.setState({rangeOnly:false})},[]);
   const hsl=useSession(s=>currentGrade(s).hsl);
-  return <Section id="hsl" title="HSL" resetHelp={t('helpReset')} onReset={()=>setAdjustments(a=>({...a,hsl:ADJUSTMENTS_DEFAULT.hsl}))}>
+  return <Section id="hsl" title="HSL" resetHelp={t('helpReset')} onReset={()=>setAdjustments(a=>({...a,pointColor:null,hsl:ADJUSTMENTS_DEFAULT.hsl}))}>
+    {!pair&&<><div className="row"><button className="btn" onClick={()=>startPick('point')}>{tz('Pick colour','选取颜色')}</button>
+    {point&&<><button className="btn" aria-pressed={!!mask} onClick={()=>sessionStore.setState({rangeOnly:!mask})}>{tz('Range','显示范围')}</button>
+    <button className="btn" onClick={()=>{setAdjustments(a=>({...a,pointColor:null}));sessionStore.setState({rangeOnly:false})}}>×</button></>}</div>
+    {point&&(['dh','ds','dl','hue','saturation','lightness'] as const).map((k,i)=><ScrubSlider key={k}
+      label={tz(['Hue width','Sat. width','Lightness width','Hue offset','Sat. offset','Lightness offset'][i]!,['色相范围','饱和度范围','明度范围','色相偏移','饱和度偏移','明度偏移'][i]!)}
+      value={point[k]} range={i===0?[5,180]:i<3?[5,100]:i===3?[-30,30]:[-100,100]} onChange={v=>setAdjustments(a=>({...a,pointColor:{...point,[k]:v}}))}/>)}</>}
     <div className="band-row">{bands.map((key,i)=><button key={key} aria-label={tz(key,names[i]!)} title={tz(key,names[i]!)}
       data-testid={'hsl-'+key} aria-pressed={band===key} onClick={()=>select(key)}><span style={{background:colours[i]}}/></button>)}</div>
     {(['hue','saturation','lightness'] as const).map((field,i)=><ScrubSlider key={field}

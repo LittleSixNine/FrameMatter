@@ -90,6 +90,8 @@ export function isRawPath(path: string): boolean {
 }
 
 export interface WireDecode {
+  direct?:boolean;
+  input?:DecodeSettings['manualInput'];
   lens_correction?: boolean;
   perspective?:{vertical:number;horizontal:number};
   composition?:unknown;

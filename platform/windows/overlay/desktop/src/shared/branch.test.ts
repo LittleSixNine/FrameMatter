@@ -23,10 +23,10 @@ it('05.03 no RAW changes on JPEG or when empty',()=>{
   expect(paste([])).toEqual(original);
 });
 const release=(v:string)=>({tag_name:v,assets:[{name:'x.zip'}]});
-it('25.05 ignore Mac, drafts, previews, no binaries, equal and older',()=>{
+it('25.05 ignore Mac, drafts, previews, equal and older',()=>{
   expect(newerWindows([release('v80'),release('windows-v0.2'),release('windows-v0.1'),
     {...release('windows-v0.3'),draft:true},{...release('windows-v0.3'),prerelease:true},
-    {...release('windows-v4.0'),assets:[]}],'0.2.0')).toBeUndefined();
+    {...release('windows-v4.0'),assets:[]}],'0.2.0')).toBe('4.0');
 });
 it('25.05 numeric highest eligible version',()=>{
   expect(newerWindows(['windows-v0.9','windows-v0.10.2','windows-v0.10'].map(release),'0.2')).toBe('0.10.2');

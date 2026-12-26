@@ -50,7 +50,16 @@ export type CurveChannel = 'rgb' | 'luma' | 'red' | 'green' | 'blue';
 export const CURVE_CHANNELS: CurveChannel[] = ['rgb', 'luma', 'red', 'green', 'blue'];
 export type CurveSet = Record<CurveChannel, Curve>;
 
+export type PointColor={h:number;s:number;l:number;dh:number;ds:number;dl:number;hue:number;saturation:number;lightness:number};
+export function pointColor(raw:unknown):PointColor|null{
+ const a=obj(raw);
+ if(![a.h,a.s,a.l].every(Number.isFinite))return null;
+ return {h:sat(num(a.h,0)),s:sat(num(a.s,0)),l:sat(num(a.l,0)),dh:clamp(num(a.dh,40),5,180),ds:clamp(num(a.ds,50),5,100),dl:clamp(num(a.dl,30),5,100),
+  hue:clamp(num(a.hue,0),-30,30),saturation:clamp(num(a.saturation,0),-100,100),lightness:clamp(num(a.lightness,0),-100,100)};
+}
 export interface Adjustments {
+  pointColor:PointColor|null;
+  shadowTemp:number; shadowTint:number; highlightTemp:number; highlightTint:number; clarity:number; texture:number; wheelStrength:number;
   hsl:HSL; channelMixer:Mixer; vibrance:number;
   enabled: boolean;
   temperature: number;
@@ -83,6 +92,8 @@ export const CURVES_IDENTITY: CurveSet = {
   blue: CURVE_IDENTITY,
 };
 export const ADJUSTMENTS_DEFAULT: Adjustments = {
+  pointColor:null,
+  shadowTemp:0,shadowTint:0,highlightTemp:0,highlightTint:0,clarity:0,texture:0,wheelStrength:100,
   hsl:readHSL(null),channelMixer:readMixer(null),vibrance:0,
   enabled: true,
   temperature: 0,
@@ -107,7 +118,8 @@ export const zoneNeutral = (z: ColorZone) => z.saturation === 0 && z.luminance =
 
 export function isNeutral(a: Adjustments): boolean {
   return (
-    a.temperature === 0 &&
+    !a.shadowTemp && !a.shadowTint && !a.highlightTemp && !a.highlightTint && !a.clarity && !a.texture &&
+    !a.pointColor && a.temperature === 0 &&
     a.tint === 0 &&
     a.exposure === 0 &&
     a.contrast === 0 &&
@@ -219,6 +231,8 @@ export const PROPHOTO_MID_GREY = 0.3857;
 export const SRGB_MID_GREY = 0.4614;
 
 export interface Layer2Uniforms {
+  point:PointColor|null;
+  split:[number,number,number,number];
   vibrance:number; bands:number[]; matrix:number[]; hasBands:boolean; hasMix:boolean;
   wbGain: [number, number, number];
   exposureGain: number;
@@ -229,6 +243,7 @@ export interface Layer2Uniforms {
   shadows: number;
   blackPoint: number;
   whitePoint: number;
+  hasBalance: boolean;
   cbMaster: [number, number, number];
   cbShadows: [number, number, number];
   cbMidtones: [number, number, number];
@@ -255,9 +270,13 @@ export function layer2Uniforms(a: Adjustments, midGrey = SRGB_MID_GREY): Layer2U
   const t = a.temperature / 100;
   const g = a.tint / 100;
   const cb = a.colorBalance;
+  const strength=a.wheelStrength/100;
+  const zone=(z:ColorZone)=>zoneOffset({...z,saturation:z.saturation*strength});
   return {
+    point:a.pointColor,
+    split:[a.shadowTemp,a.shadowTint,a.highlightTemp,a.highlightTint],
     vibrance:a.vibrance/100,
-    hasBands:bands.some(k=>Object.values(a.hsl[k]).some(Boolean)),
+    hasBands:!!a.pointColor||bands.some(k=>Object.values(a.hsl[k]).some(Boolean)),
     hasMix:rgb.some(k=>Object.values(a.channelMixer[k]).some(Boolean)),
     bands:bands.flatMap(key=>{const b=a.hsl[key];return [b.hue/360,b.saturation/100,b.lightness/100]}),
     matrix:rgb.flatMap(row=>rgb.map(col=>(row===col?1:0)+a.channelMixer[row][col]/100)),
@@ -270,11 +289,12 @@ export function layer2Uniforms(a: Adjustments, midGrey = SRGB_MID_GREY): Layer2U
     shadows: a.shadows / 100,
     blackPoint: a.blackPoint / 100,
     whitePoint: a.whitePoint / 100,
-    cbMaster: zoneOffset(cb.master),
-    cbShadows: zoneOffset(cb.shadows),
-    cbMidtones: zoneOffset(cb.midtones),
-    cbHighlights: zoneOffset(cb.highlights),
-    cbLum: [cb.master.luminance * 0.25, cb.shadows.luminance * 0.25, cb.midtones.luminance * 0.25, cb.highlights.luminance * 0.25],
+    hasBalance: ![cb.master,cb.shadows,cb.midtones,cb.highlights].every(zoneNeutral),
+    cbMaster: zone(cb.master),
+    cbShadows: zone(cb.shadows),
+    cbMidtones: zone(cb.midtones),
+    cbHighlights: zone(cb.highlights),
+    cbLum: [cb.master.luminance * 0.25*strength, cb.shadows.luminance * 0.25*strength, cb.midtones.luminance * 0.25*strength, cb.highlights.luminance * 0.25*strength],
     vignetteAmount: a.vignette.amount / 100,
     vignetteMidpoint: a.vignette.midpoint / 100,
     midGrey,
@@ -295,6 +315,14 @@ export function tonePosition(l: number, midGrey: number): number {
 /** `layer2Tone` — steps 1–6. In/out: one pixel, encoded 0…1. */
 export function layer2Tone(c: [number, number, number], u: Layer2Uniforms): [number, number, number] {
   let [r, g, b] = c;
+  const [st,sg,ht,hg]=u.split;
+  if(st||sg||ht||hg){
+    const y=luma(r,g,b),p=tonePosition(y,u.midGrey),lo=1-smoothstep(0,.5,p),hi=smoothstep(.5,1,p);
+    const t=st*lo+ht*hi,gain=sg*lo+hg*hi;
+    r*=1+.0018*t;g*=1-.0012*gain;b*=1-.0018*t;
+    const after=luma(r,g,b);
+    if(y>1e-6&&after>1e-6){r*=y/after;g*=y/after;b*=y/after}
+  }
   r *= u.wbGain[0];
   g *= u.wbGain[1];
   b *= u.wbGain[2];
@@ -315,7 +343,7 @@ export function layer2Tone(c: [number, number, number], u: Layer2Uniforms): [num
     g = Math.pow(Math.max(g, 0), e);
     b = Math.pow(Math.max(b, 0), e);
   }
-  let l = tonePosition(luma(r, g, b), u.midGrey);
+  let l = (u.shadows || u.highlights) ? tonePosition(luma(r, g, b), u.midGrey) : 0;
   if (u.shadows !== 0) {
     let w = 1 - l;
     w = w * w;
@@ -344,6 +372,7 @@ export function layer2Tone(c: [number, number, number], u: Layer2Uniforms): [num
   r = l + (r - l) * u.saturation;
   g = l + (g - l) * u.saturation;
   b = l + (b - l) * u.saturation;
+  if(!u.hasBalance)return [r,g,b];
   const ls = sat(tonePosition(l, u.midGrey));
   const wS = (1 - ls) * (1 - ls);
   const wH = ls * ls;
@@ -456,7 +485,15 @@ export function decodeAdjustments(raw: unknown): Adjustments {
   const v = obj(o.vignette);
   return {
     enabled: typeof o.enabled === 'boolean' ? o.enabled : true,
+    pointColor:pointColor(o.pointColor),
     hsl:readHSL(o.hsl),channelMixer:readMixer(o.channelMixer),vibrance:clamp(num(o.vibrance,0),-100,100),
+    shadowTemp:clamp(num(o.shadowTemp,d.shadowTemp),-100,100),
+    shadowTint:clamp(num(o.shadowTint,d.shadowTint),-100,100),
+    highlightTemp:clamp(num(o.highlightTemp,d.highlightTemp),-100,100),
+    highlightTint:clamp(num(o.highlightTint,d.highlightTint),-100,100),
+    clarity:clamp(num(o.clarity,d.clarity),-100,100),
+    texture:clamp(num(o.texture,d.texture),-100,100),
+    wheelStrength:clamp(num(o.wheelStrength,d.wheelStrength),0,100),
     temperature: num(o.temperature, d.temperature),
     tint: num(o.tint, d.tint),
     exposure: num(o.exposure, d.exposure),
@@ -503,10 +540,17 @@ function colour(input:[number,number,number],u:Layer2Uniforms):[number,number,nu
       while(i<7&&h*360>=anchors[i+1]!)i++;
       const t=smoothstep(anchors[i]!,anchors[i+1]!,h*360);
       const band=(k:number)=>u.bands[i*3+k]!*(1-t)+u.bands[((i+1)%8)*3+k]!*t;
-      const a=band(0),v=band(1),q=band(2);
+      let a=band(0),v=band(1),q=band(2);
+      const p=u.point;
+      if(p){
+        const distance=Math.abs(h-p.h);
+        const w=(1-smoothstep(0,p.dh/360,Math.min(distance,1-distance)))*(1-smoothstep(0,p.ds/100,Math.abs(s-p.s)))*
+          (1-smoothstep(0,p.dl/100,Math.abs(l-p.l)))*smoothstep(.005,.05,d);
+        a+=w*p.hue/360;v=clamp(v+w*p.saturation/100,-1,1);q=clamp(q+w*p.lightness/100,-1,1);
+      }
       if(a||v||q){
         h=(h+a+1)%1;
-        s+=v*(v>=0?1-s:s);l+=q*(q>=0?1-l:l);
+        s+=v*s*(v>0?1-s:1);l=sat(l+.45*q*d*smoothstep(0,.06,d));
         const chroma=(1-Math.abs(2*l-1))*s;
         const wheel=(offset:number)=>l+(sat(Math.abs(((h+offset)%1)*6-3)-1)-.5)*chroma;
         r=wheel(0)+(r-x);g=wheel(2/3)+(g-y);b=wheel(1/3)+(b-z);
@@ -516,4 +560,13 @@ function colour(input:[number,number,number],u:Layer2Uniforms):[number,number,nu
   if(!u.hasMix)return [r,g,b];
   const m=u.matrix;
   return [m[0]!*r+m[1]!*g+m[2]!*b,m[3]!*r+m[4]!*g+m[5]!*b,m[6]!*r+m[7]!*g+m[8]!*b];
+}
+
+export function samplePoint(rgb:[number,number,number],a:Adjustments,mid:number){
+ const u=layer2Uniforms(a,mid);
+ const [r,g,b]=colour(layer2Tone(rgb,u),{...u,hasBands:false,hasMix:false}).map(sat) as [number,number,number];
+ const hi=Math.max(r,g,b),lo=Math.min(r,g,b),d=hi-lo,l=(hi+lo)/2;
+ if(d<=1e-5)return null;
+ const h=((hi===r?(g-b)/d:hi===g?(b-r)/d+2:(r-g)/d+4)/6+1)%1;
+ return pointColor({...a.pointColor,h,s:d/Math.max(1e-5,1-Math.abs(2*l-1)),l});
 }

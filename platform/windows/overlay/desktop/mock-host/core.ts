@@ -222,7 +222,7 @@ export class MockHost {
   private checkDecode(path: string, decode: unknown) {
     if (!decode || typeof decode !== 'object') return;
     const d = decode as Record<string, unknown>;
-    for (const k of Object.keys(d)) if (k !== 'composition' && k !== 'raw_mode' && k !== 'perspective' && k !== 'white_balance' && !(k === 'lens_correction' && d[k] === false)) throw new HostError('unsupported', `decode.${k} is not supported`);
+    for (const k of Object.keys(d)) if (k !== 'direct' && k !== 'input' && k !== 'composition' && k !== 'raw_mode' && k !== 'perspective' && k !== 'white_balance' && !(k === 'lens_correction' && d[k] === false)) throw new HostError('unsupported', `decode.${k} is not supported`);
     if (d.white_balance && this.kind(path) !== 'raw') throw new HostError('unsupported', 'white balance at decode needs a RAW file');
   }
 
@@ -399,8 +399,11 @@ export class MockHost {
           },
         };
       }
+      case 'export_di': {
+        const {width,height}=this.session(p);
+        return { result: { path:String(p.path),width,height,mock:true } };
+      }
       case 'export_cube':
-      case 'export_di':
         return { result: { path: String(p.path), mock: true } };
       default:
         throw new HostError('bad_request', `unknown method ${method}`);

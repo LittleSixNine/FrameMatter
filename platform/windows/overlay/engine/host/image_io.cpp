@@ -9,6 +9,7 @@
 #include <ctime>
 #include <memory>
 #include <thread>
+#include <stdexcept>
 
 #include <libraw/libraw.h>
 
@@ -353,6 +354,8 @@ void to_linear_prophoto(const RgbSpace& space, std::vector<float>& rgb) {
 // raster decode: samples as floats (integer codes, or real floats)
 
 struct Raster {
+    // Only the white balance sampler requests visibility. The print pipeline remains RGB.
+    std::vector<uint8_t>* visible = nullptr;
     uint32_t width = 0, height = 0;
     std::vector<float> rgb;   // 3 channels
     uint32_t codes = 0;       // 256 / 65536 for integer sources, 0 for float
@@ -504,6 +507,9 @@ static bool decode_tiff(const std::vector<uint8_t>& file, Raster& out, bool head
     const uint32_t planes = planar == 2 ? spp : 1;
     if (offsets.size() < size_t(across) * down * planes) { error = "TIFF has too few strips/tiles"; return false; }
 
+    const uint32_t colors = photometric==2 ? 3 : 1;
+    const bool alpha=out.visible && spp>colors && t.number(ifd,338,v) && (v==1 || v==2);
+    if(alpha)out.visible->resize(size_t(w)*h);
     const uint32_t channels_out = 3;
     out.rgb.assign(size_t(w) * h * channels_out, 0.0f);
     out.codes = bps == 8 ? 256 : bps == 16 ? 65536 : 0;
@@ -564,6 +570,8 @@ static bool decode_tiff(const std::vector<uint8_t>& file, Raster& out, bool head
                             if (bps == 16) { uint16_t u; std::memcpy(&u, row + at, 2); return u; }
                             float f; std::memcpy(&f, row + at, 4); return f;
                         };
+                        if(alpha && (planar!=2 || plane==colors))
+                            (*out.visible)[size_t(y)*w+x] = sample(planar==2?0:colors)>0;
                         if (planar == 2) {
                             if (photometric == 2) { if (plane < 3) dst[plane] = sample(0); }
                             else if (plane == 0) dst[0] = dst[1] = dst[2] = sample(0);
@@ -651,15 +659,27 @@ static bool decode_stb(const std::vector<uint8_t>& f, FileKind kind, Raster& out
     if (header_only) return true;
     const bool deep = stbi_is_16_bit_from_memory(f.data(), int(f.size()));
     out.rgb.resize(size_t(w) * h * 3);
+    const int channels=out.visible && kind==FileKind::Png ? 4 : 3;
+    const auto unpack=[&](const auto* data){
+        if(channels==3){
+            std::copy_n(data,out.rgb.size(),out.rgb.begin());
+            return;
+        }
+        out.visible->resize(size_t(w)*h);
+        for(size_t i=0;i<out.visible->size();i++){
+            std::copy_n(data+4*i,3,out.rgb.data()+3*i);
+            (*out.visible)[i]=data[4*i+3]!=0;
+        }
+    };
     if (deep) {
-        std::unique_ptr<stbi_us, void (*)(void*)> px(stbi_load_16_from_memory(f.data(), int(f.size()), &w, &h, &comp, 3), stbi_image_free);
+        std::unique_ptr<stbi_us, void (*)(void*)> px(stbi_load_16_from_memory(f.data(), int(f.size()), &w, &h, &comp, channels), stbi_image_free);
         if (!px) { error = std::string("decode failed: ") + stbi_failure_reason(); return false; }
-        for (size_t i = 0; i < out.rgb.size(); ++i) out.rgb[i] = px.get()[i];
+        unpack(px.get());
         out.codes = 65536;
     } else {
-        std::unique_ptr<stbi_uc, void (*)(void*)> px(stbi_load_from_memory(f.data(), int(f.size()), &w, &h, &comp, 3), stbi_image_free);
+        std::unique_ptr<stbi_uc, void (*)(void*)> px(stbi_load_from_memory(f.data(), int(f.size()), &w, &h, &comp, channels), stbi_image_free);
         if (!px) { error = std::string("decode failed: ") + stbi_failure_reason(); return false; }
-        for (size_t i = 0; i < out.rgb.size(); ++i) out.rgb[i] = px.get()[i];
+        unpack(px.get());
         out.codes = 256;
     }
     return true;
@@ -778,7 +798,7 @@ bool probe_file(const fs::path& path, Probe& out, std::string& error) {
 }
 
 bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, FloatImage& out,
-                            Probe& probe, std::string& error) {
+                            Probe& probe, std::string& error, std::vector<uint8_t>* visible) {
     if (!probe_file(path, probe, error)) return false;
     const bool custom_wb = options.temperature_k.has_value();
     if (custom_wb && probe.kind != FileKind::Raw) {
@@ -810,11 +830,16 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
         return true;
     }
     Raster r;
+    r.visible=visible;
     if (!read_raster(path, probe.kind, r, false, error)) return false;
     std::string note;
     const RgbSpace space = raster_space(r, &note);
     encoded_to_linear_prophoto(space, r.rgb, r.codes);
     uint32_t w = r.width, h = r.height;
+    if(visible&&!visible->empty()){
+        uint32_t mw=w,mh=h;
+        apply_orientation(*visible,mw,mh,1,r.meta.orientation);
+    }
     apply_orientation(r.rgb, w, h, 3, r.meta.orientation);
     out.width = w;
     out.height = h;
@@ -822,26 +847,32 @@ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, 
     return true;
 }
 
-static void to_rgba8_srgb(const RgbSpace& space, const std::vector<float>& rgb, uint32_t codes, std::vector<uint8_t>& rgba) {
+static void to_rgba8_srgb(const RgbSpace& space, const std::vector<float>& rgb, uint32_t width, uint32_t codes, std::vector<uint8_t>& rgba) {
     // source encoded -> linear -> XYZ D50 -> linear sRGB (D50-adapted) -> sRGB.
     const RgbSpace srgb = srgb_space();
     const std::array<double, 9> m = mul3(invert3(srgb.to_xyz_d50), space.to_xyz_d50);
     const size_t pixels = rgb.size() / 3;
     rgba.resize(pixels * 4);
-    for (size_t p = 0; p < pixels; ++p) {
-        double l[3];
-        for (int c = 0; c < 3; ++c) {
-            const double v = codes ? rgb[p * 3 + c] / double(codes - 1) : rgb[p * 3 + c];
-            l[c] = space.trc[c].decode(v);
+    // The filmstrip and the hidden original share the render command
+    // queue with RAW opens. Keep the TRC and double-precision matrix
+    // unchanged; distribute non-overlapping output rows only.
+    if (!width || pixels%width) throw std::invalid_argument("invalid thumbnail dimensions");
+    parallel_rows(uint32_t(pixels/width),[&](uint32_t y0,uint32_t y1) {
+        for (size_t p = size_t(y0)*width; p < size_t(y1)*width; ++p) {
+            double l[3];
+            for (int c = 0; c < 3; ++c) {
+                const double v = codes ? rgb[p * 3 + c] / double(codes - 1) : rgb[p * 3 + c];
+                l[c] = space.trc[c].decode(v);
+            }
+            for (int r = 0; r < 3; ++r) {
+                double s = m[r * 3] * l[0] + m[r * 3 + 1] * l[1] + m[r * 3 + 2] * l[2];
+                s = std::clamp(s, 0.0, 1.0);
+                s = s <= 0.0031308 ? 12.92 * s : 1.055 * std::pow(s, 1 / 2.4) - 0.055;
+                rgba[p * 4 + r] = uint8_t(std::lround(s * 255));
+            }
+            rgba[p * 4 + 3] = 255;
         }
-        for (int r = 0; r < 3; ++r) {
-            double s = m[r * 3] * l[0] + m[r * 3 + 1] * l[1] + m[r * 3 + 2] * l[2];
-            s = std::clamp(s, 0.0, 1.0);
-            s = s <= 0.0031308 ? 12.92 * s : 1.055 * std::pow(s, 1 / 2.4) - 0.055;
-            rgba[p * 4 + r] = uint8_t(std::lround(s * 255));
-        }
-        rgba[p * 4 + 3] = 255;
-    }
+    });
 }
 
 static void fit_long_edge(uint32_t w, uint32_t h, uint32_t long_edge, uint32_t& dw, uint32_t& dh) {
@@ -942,7 +973,7 @@ bool thumbnail(const fs::path& path, uint32_t long_edge, Rgba8& out, std::string
     uint32_t w = r.width, h = r.height;
     shrink_rgb(r.rgb, w, h, long_edge);
     std::vector<uint8_t> rgba;
-    to_rgba8_srgb(space, r.rgb, r.codes, rgba);
+    to_rgba8_srgb(space, r.rgb, w, r.codes, rgba);
     apply_orientation(rgba, w, h, 4, r.meta.orientation);
     out.width = w; out.height = h; out.rgba = std::move(rgba);
     source = "decode";

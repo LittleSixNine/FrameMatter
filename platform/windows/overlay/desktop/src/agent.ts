@@ -33,8 +33,8 @@ const list=tools.map(([,name,description,args])=>{
     return [k,k==='patch'?{type:'object'}:k==='preview'?{type:'boolean'}:k==='long_edge'?{type:'integer',minimum:64,maximum:4096}:['highlight','shadow'].includes(k)?{type:'number',minimum:0,maximum:6}:{type:'string'}];
    }))}};
 });
-const settings=()=>invoke<{enabled:boolean;exe:string}>('agent_settings');
-const check=async()=>{if(!(await settings()).enabled)throw Error('Access disabled. Use FrameMatter > Settings > Agents.')};
+import {authorize,type Rights} from './shared/access';
+const settings=()=>invoke<Rights&{exe:string}>('agent_settings');
 const state=S.sessionStore.getState;
 const delay=()=>new Promise<void>(r=>setTimeout(r,80));
 let started=false;
@@ -54,6 +54,7 @@ function merge(base:unknown,patch:unknown,depth=0):unknown{
  return out;
 }
 async function execute(name:string,a:Options){
+ const check=async()=>authorize(await settings(),name,!!a.preview);
  await check();
  if(!tools.some(t=>t[1]===name))throw Error('Unknown tool');
  await ready(()=>!!state().hello&&state().catalog.stocks.length>0);
@@ -64,6 +65,19 @@ async function execute(name:string,a:Options){
  const path=a.path;
  if(typeof path!=='string'||!/^[A-Za-z]:[\\/]/.test(path)||!(await p.expandPaths([path])).some(f=>f.path.toLowerCase()===path.toLowerCase().replaceAll('/','\\')))throw Error('Use an absolute local photograph path');
  if(name==='describe_image')return host().probe(path);
+ const wantsPreview=name==='preview_image'||!!a.preview;
+ let previewDirectory:string|undefined;
+ if(wantsPreview){
+   const edge=a.long_edge??1024;
+   if(!Number.isInteger(edge)||edge<64||edge>4096)throw Error('Invalid preview size');
+   if(a.output&&!/\.jpg$/i.test(a.output))throw Error('Preview output must be .jpg');
+   previewDirectory=a.output?dirName(a.output):joinPath((await p.appPaths()).appData,'Previews');
+   if(!/^[A-Za-z]:[\\/]/.test(previewDirectory)||previewDirectory.split(/[\\/]/).includes('..'))throw Error('Use an absolute output directory');
+   await check();
+   // Only the application's own preview folder is created automatically.
+   if(!a.output)await p.ensureDir(previewDirectory);
+   else if(!await p.pathExists(previewDirectory))throw Error('Output folder is offline / 导出文件夹不可用');
+ }
  const raw=await p.sidecarLoad(path);
  const current=raw?decodeSidecar(raw):newSidecar();
  if(name==='get_edit')return encodeSidecar(current);
@@ -85,7 +99,7 @@ async function execute(name:string,a:Options){
    S.setParams(v=>({...v,sceneLatitude:{...v.sceneLatitude,highlightPullBack:a.highlight!,shadowPullBack:a.shadow!}}));
    await ready(()=>S.sourceReady());
  }
- if(!await S.flushSave())throw Error('Save failed');
+ if(name==='place_scene'||name==='process_image'){await check();await p.sidecarSave(path,encodeSidecar(state().sidecar))}
  const s=state();
  if(name!=='export_image'&&name!=='preview_image'&&!a.preview)return encodeSidecar(s.sidecar);
  const preview=name!=='export_image';
@@ -93,9 +107,7 @@ async function execute(name:string,a:Options){
  let recipe=preview?DEFAULT_RECIPES.find(r=>r.format==='jpeg'):a.recipe?recipes.find(r=>r.name===a.recipe):recipes[0];
  if(!recipe)throw Error('Recipe unavailable');
  const edge=a.long_edge??1024;
- if(!Number.isInteger(edge)||edge<64||edge>4096)throw Error('Invalid preview size');
- if(a.output&&!/\.jpg$/i.test(a.output))throw Error('Preview output must be .jpg');
- const directory=preview?(a.output?dirName(a.output):joinPath((await p.appPaths()).appData,'Previews')):a.to;
+ const directory=preview?previewDirectory:a.to;
  if(directory&&!/^[A-Za-z]:[\\/]/.test(directory))throw Error('Use an absolute output directory');
  if(directory)recipe={...recipe,folder:{kind:'fixed',path:directory},subfolder:''};
  if(preview)recipe={...recipe,longEdge:edge,colorSpace:'sRGB',quality:90,naming:{...recipe.naming,order:['originalName'],tokens:['originalName']}};
@@ -110,7 +122,7 @@ async function rpc(request:Request){
  const envelope={jsonrpc:'2.0',id};
  try{
    let result:unknown;
-   if(method==='initialize')result={protocolVersion:params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'FrameMatter',version:'0.1.1'}};
+   if(method==='initialize')result={protocolVersion:params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'FrameMatter',version:'0.2.0'}};
    else if(method==='ping')result={};
    else if(method==='tools/list')result={tools:list};
    else if(method==='tools/call'){

@@ -3260,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "framematter"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "log",
  "serde",
@@ -3274,6 +3274,8 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
  "tokio",
+ "webview2-com",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

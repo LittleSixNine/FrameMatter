@@ -1,4 +1,4 @@
-/* Single title strip with a native Windows popup menu. */
+/* Single editor title strip. */
 .editor {display:flex;flex-direction:column;height:100%;min-height:0}
 .workspace {display:flex;flex:1;min-height:0;min-width:0}
 .centre {flex:1;position:relative;overflow:hidden}
@@ -84,9 +84,12 @@
 .filmstrip {height:120px;border:0}
 .filmstrip-cells {padding:0 4px;scrollbar-width:none;gap:9px}
 .thumb {border-radius:2px}
+.thumb .placeholder {max-height:100%}
+.strip-controls {overflow-x:auto;scrollbar-width:thin;white-space:nowrap;min-width:0}
+.strip-controls > * {flex-shrink:0}
 .thumb .thumb-name {display:none}
 @media(max-height:730px) {
-  .filmstrip {height:90px}
+  .filmstrip {max-height:90px}
   .thumb,.thumb canvas {max-height:80px}
   .thumb canvas {object-fit:contain;width:auto!important}
 }
@@ -102,12 +105,12 @@
 .presets {position:relative}
 .look-active {justify-content:space-between;font-size:var(--fs-small)}
 .look-active span {overflow-wrap:anywhere;flex:1}
-.look-grid {flex:1;align-content:start;gap:10px 7px}
+.look-grid {flex:1;min-height:0;grid-auto-rows:max-content;align-content:start;gap:10px 7px}
 .look-grid>div {padding:0;overflow:hidden;border:1px solid transparent}
 .look-grid .chosen {border-color:var(--accent)}
-.look-grid .apply-look {width:100%;padding:0 0 7px;text-align:left}
-.look-image {display:grid;place-items:center;background:#191a1b;min-height:70px;margin-bottom:6px}
-.look-grid .look-image img {height:auto;display:block;width:100%}
+.look-grid .apply-look {flex-shrink:0;width:100%;padding:0 0 7px;text-align:left}
+.look-image {display:grid;grid-template-columns:minmax(0,1fr);place-items:center;aspect-ratio:3/2;background:#191a1b;min-height:70px;margin-bottom:6px}
+.look-grid .look-image img {height:100%;min-height:0;object-fit:contain;display:block;width:100%}
 .look-grid .look-badge {position:absolute;top:5px;left:5px;width:28px;height:28px;filter:drop-shadow(0 1px 3px #111)}
 .look-grid .apply-look span {display:block;margin:0 26px 0 6px}
 .look-grid .star,.look-more {background:#18181ac7;padding:2px;border-radius:5px;min-width:20px}
@@ -185,6 +188,10 @@
 .view-controls .icon-btn {height: 24px}
 .view-controls .compare-button svg {width: 20px; height: 14px}
 .transfer svg, .view-controls svg {display:block; flex:none}
+.menu[role="menu"] {
+  max-height: min(70vh, var(--radix-dropdown-menu-content-available-height, 70vh));
+  overscroll-behavior: contain;
+}
 .menu[data-picker="film-gate"] .menu-item {
   display:flex;
   align-items:center;
@@ -303,3 +310,48 @@
 @media (prefers-contrast: more), (forced-colors: active) {
   .canvas-message.empty-canvas { color: var(--text); background-image: none }
 }
+
+.field-scope summary{padding:5px;cursor:pointer}
+.field-scope label{margin:4px 0 4px 26px}
+.field-scope input{vertical-align:middle;margin-right:7px}
+.rail-scroll,.look-dialog,.presets{scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:#777 transparent}
+@media(prefers-reduced-motion:reduce){.rail-scroll *,.presets *{transition:none!important;animation:none!important}}
+
+.dialog[data-testid=settings]{width:min(920px,96vw);height:min(720px,94vh);max-height:94vh;background:#212121}
+.dialog[data-testid=settings]>h2{position:absolute;clip-path:inset(100%);width:1px;height:1px;padding:0}
+.preferences-layout{display:grid;grid-template-columns:202px minmax(0,1fr);flex:1;min-height:0}
+.preferences-sidebar,.preferences-content{display:flex;flex-direction:column;min-height:0;min-width:0}
+.preferences-sidebar{padding:20px 12px 8px;background:#1b1b1b;border-right:1px solid var(--rule-region)}
+#find-settings{background:#303030;color:inherit;padding:9px 10px;border:1px solid transparent;border-radius:8px;min-width:0;margin-bottom:12px}
+#find-settings:focus{border-color:var(--accent);outline:none}
+.preferences-sidebar .tabs{flex-direction:column;gap:4px;overflow:auto;padding:2px;scrollbar-width:thin}
+.preferences-sidebar .tabs button{display:flex;align-items:center;gap:10px;padding:10px;flex:none;color:#ddd;border-radius:8px;text-align:left}
+.preferences-sidebar button[data-page=memory],.preferences-sidebar button[data-page=about]{margin-top:9px}
+.preferences-sidebar .tabs button:hover{background:#ffffff0d}
+.preferences-sidebar .tabs button.on{color:white;background:#ffffff1c;font-weight:600}
+.preferences-sidebar small{display:block;color:#aaa;font-size:12px;margin-top:4px}
+.preferences-sidebar svg{flex:none;width:18px;height:18px;stroke:#bbb;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.65}
+.preferences-sidebar .on svg{stroke:var(--accent)}
+.preferences-title{font-size:22px;margin:22px 28px 8px;font-weight:600}
+.preferences-content .dialog-body{padding:12px 28px 24px;overflow:auto;scrollbar-gutter:stable;scrollbar-width:thin;overflow-wrap:anywhere;scroll-padding-top:14px;flex:1}
+.preferences-content .settings-group{padding:14px 16px;margin:0 0 20px;background:#2b2b2b;border:1px solid #ffffff0c;border-radius:10px}
+.preferences-content .settings-group h3{margin:0 0 10px;font-size:var(--fs-body)}
+.preferences-content .row{min-height:36px;flex-wrap:wrap}
+.preferences-content .row-label{width:auto;min-width:120px;flex:1}
+.preferences-content .caption{white-space:normal;line-height:1.6}
+.preferences-content .page-reset{display:block;margin:20px 0 0 auto}
+.preference-target{outline:1.5px solid var(--accent);outline-offset:3px;border-radius:8px}
+.export-controls .caption{overflow-wrap:anywhere}
+.export-proof{grid-row:1;grid-column:1;align-items:flex-start}
+.export-body.no-strip:not(.grid-mode) .export-strip{display:none}
+.export-body:not(.grid-mode) .export-strip{grid-row:2;grid-column:1;flex-direction:row;overflow:auto;align-items:center;gap:18px;padding:14px 20px;border-top:1px solid var(--rule-region)}
+.export-body:not(.grid-mode) .export-cell{flex:none;justify-content:center;max-width:204px;height:100%}
+.export-body:not(.grid-mode) .export-cell canvas{max-height:calc(100% - 24px);object-fit:contain}
+.export-body.grid-mode .export-strip{grid-column:1;grid-row:1;align-items:center}
+.export-cell{min-width:0;cursor:pointer}
+.export-cell span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.export-page input[type=checkbox]{accent-color:var(--accent);vertical-align:middle;margin-right:5px}
+.export-page .topbar input[type=range]{max-width:110px}
+
+.work-label{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;background:#171719c9;color:#eee;border:1px solid #ffffff25;border-radius:18px;padding:8px 15px;font-size:var(--fs-body);z-index:4}
+.work-label progress{width:46px;height:5px;accent-color:var(--accent)}

@@ -8,7 +8,7 @@ import {cropGeometry,printGeometry} from '@shared/effects';
 
 import { useEffect, useRef } from 'react';
 import { SegmentedSwitch,ScrubSlider, Section, ToggleRow, PillMenu, Checkbox, signed } from '../controls/controls';
-import { FlipH, FlipV, RotateLeft, RotateRight } from '../controls/icons';
+import { Crop, Disclosure, FlipH, FlipV, RotateLeft, RotateRight } from '../controls/icons';
 import { t, tz } from '../i18n';
 import {
   aspectOf,createPair,setTool,solveNow,
@@ -184,7 +184,7 @@ export function FilmSection() {
   ]);
   return (
     <Section
-      id="film"
+      id="film" resetEnabled={film!=='kodak_portra_400'||bypass} cover={bypass?undefined:catalog.coverURL(film,prefs)??undefined}
       trailing={bypass?tz("Off","未应用"):catalog.stock(film)?.name}
       onReset={reset} resetHelp={tz('Reset film to Portra 400','将胶片重置为 Portra 400')}
       title={t('sectionFilm')}
@@ -217,53 +217,87 @@ export function FilmEdgeSection() {
   const across=fe.orientation?fe.orientation>0:!size||size.width>=size.height;
   const cine=/^(8|16|35|65)_/.test(fe.format);
   const names:Record<string,string>={'8_super':'Super 8','16_super':'Super 16','35_4perf':'35 mm · 4 perf','65_5perf':'65 mm · 5 perf','65_15perf':'65 mm · 15 perf','135_half':tz('135 half','135 半格'),'135_full_67':tz('135 full width','135 全宽'),'135_xpan':'XPan'};
+  const rotateLabel=across?tz('Switch to portrait','改为竖向'):tz('Switch to landscape','改为横向');
+  const edgeValue=(v:number)=>v.toFixed(Number.isInteger(v*10)?1:2);
+  const depth=<ScrubSlider snap={0.1} label={tz('Gate depth','片门深度')} value={fe.gateDepth} range={[1,4]} zero={1} format={edgeValue} onChange={gateDepth=>set({gateDepth})}/>;
   return (
-    <Section onReset={()=>set({...FILM_EDGE_DEFAULT,frameNumber:fe.frameNumber,cameraSeed:fe.cameraSeed,frameSeed:fe.frameSeed,seeded:fe.seeded,pair:fe.pair,format:fe.pair?'135_half':'135'})} id="filmEdge" title={t('sectionFilmEdge')} unsupported={reason}
+    <Section onReset={()=>set({...FILM_EDGE_DEFAULT,frameNumber:fe.frameNumber,cameraSeed:fe.cameraSeed,frameSeed:fe.frameSeed,seeded:fe.seeded,pair:fe.pair,format:fe.pair?'135_half':'135'})} id="filmEdge" foldedNote={fe.active?[names[fe.format]??fe.format,fe.view==='strip'?t('edgeViewStrip'):t('edgeViewFiled')].join(' · '):undefined} title={t('sectionFilmEdge')} unsupported={reason}
       trailing={<Checkbox label={t('sectionFilmEdge')} on={fe.active} onChange={active=>setParams(q=>({...q,filmEdge:{...q.filmEdge,active}}))}/>}>
-      <PillMenu
-        label={t('edgeFormat')}
-        value={fe.pair?'135_half':fe.format} disabled={fe.pair}
-        testId="film-gate"
-        options={[...FILM_EDGE_FORMATS].sort((a,b)=>Number(!a.startsWith('135'))-Number(!b.startsWith('135'))).map(value=>({value,
-          group:value.startsWith('135')?'135':value.startsWith('120')?'120':tz('Motion picture','电影胶片'),
-          badge:gates[value]?.join(' × ')+' mm',disabled:!madeIn(value,formats),label:names[value]??value.replace('_',' ').replace('x','×')}))}
-        onChange={format=>set({format,active:true})}
-      />
       {!fe.pair&&<>
-        {fe.format==='135_half'&&<button className="btn" onClick={()=>void createPair()}>{tz('Enter half-frame pair','进入半格拼接')}</button>}
-        <div className="row gate-actions">
-          <button className="btn" disabled={!fe.active} onClick={()=>setTool(sessionStore.getState().tool==='crop'?'select':'crop',true)}>{tz('Frame in gate','片门取景')}</button>
-          <button className="btn" disabled={!fe.active} onClick={()=>set({orientation:across?-1:1})}>{across?tz('Switch to portrait','改为竖向'):tz('Switch to landscape','改为横向')}</button>
+        <div className="row edge-format">
+          <span className="row-label">{t('edgeFormat')}</span>
+          <PillMenu value={fe.format} display={fe.format==='135_full_67'?tz('Full width','全宽'):undefined} testId="film-gate"
+            options={[...FILM_EDGE_FORMATS].sort((a,b)=>Number(!a.startsWith('135'))-Number(!b.startsWith('135'))).map(value=>({
+              value,group:value.startsWith('135')?'135':value.startsWith('120')?'120':tz('Motion picture','电影胶片'),
+              badge:gates[value]?.join(' × ')+' mm',disabled:!madeIn(value,formats),label:names[value]??value.replace('_',' ').replace('x','×')
+            }))} onChange={format=>set({format,active:true})}/>
+          <small>{longMM} × {shortMM}</small>
         </div>
-        <ScrubSlider snap={1} label={t('cropStraighten')} disabled={!fe.active} value={geo.angle} range={[-45,45]} onChange={angle=>setGeometry(g=>({...g,angle}))}/>
-        {size&&fe.active&&<div className="caption">
-          {across?longMM:shortMM} × {across?shortMM:longMM} mm · {aperture?'F'+aperture:tz('Aperture unavailable','无光圈信息')}
-          <br/>{tz('Image','画面')} {size.width} × {size.height} px · {(size.width*size.height/1e6).toFixed(1)} MP
+        {fe.format==='135_half'&&<button className="btn" onClick={()=>void createPair()}>{tz('Enter half-frame pair','进入半格拼接')}</button>}
+      </>}
+      <div className="row">
+        <span className="row-label">{t('edgeView')}</span>
+        <SegmentedSwitch value={fe.view} options={[{value:'strip',label:t('edgeViewStrip')},{value:'filed',label:t('edgeViewFiled')}]}
+          onChange={view=>set({view})}/>
+      </div>
+      {!fe.pair&&<>
+        <div className="row gate-actions">
+          <span className="row-label">{tz('Framing','取景')}</span>
+          <button className="btn edge-action" disabled={!fe.active} onClick={()=>setTool(sessionStore.getState().tool==='crop'?'select':'crop',true)}>
+            <Crop size={14}/>{tz('Frame in gate','在片门中')}
+          </button>
+          <button className="icon-btn gate-orientation" disabled={!fe.active} title={rotateLabel} aria-label={rotateLabel} onClick={()=>set({orientation:across?-1:1})}>
+            <svg width="17" height="17" viewBox="0 0 18 18" stroke="currentColor" fill="none" strokeWidth="1.2" aria-hidden>
+              <rect x={across?2:4} y={across?4:2} width={across?14:10} height={across?10:14} rx="1.3"/>
+            </svg>
+          </button>
+        </div>
+        <ScrubSlider snap={1} label={t('cropStraighten')} disabled={!fe.active} value={geo.angle} range={[-45,45]}
+          format={v=>(v>=0?'+':'')+v.toFixed(1)+'°'} onChange={angle=>setGeometry(g=>({...g,angle}))}/>
+        {size&&fe.active&&<div className="caption edge-note">
+          {size.width.toLocaleString('en-US')} × {size.height.toLocaleString('en-US')} px · {(size.width*size.height/1e6).toFixed(1)} MP
+          <br/>{tz('The film edge takes no picture pixels.','片边不占用画面像素')}
         </div>}
       </>}
-      {!cine&&<>
-        <PillMenu label={tz('Gate','片门')} value={fe.gate} options={['auto','square','rounded','eared','shouldered','kicked'].map((value,i)=>({value,label:tz(value,['实测','方形','圆角','耳形','肩形','偏角'][i]!)}))} onChange={gate=>set({gate})}/>
-        <ScrubSlider snap={0.1} label={tz('Gate depth','片门深度')} value={fe.gateDepth} range={[1,4]} zero={1} onChange={gateDepth=>set({gateDepth})}/>
-        <button className="btn" onClick={()=>set(advanceGate(fe))}>{tz('New gate','更换片门')}</button>
+      <div className="edge-subhead">{tz('Gate and scan','片门与扫描')}</div>
+      <div className="edge-inset">
         {fe.format.startsWith('120')&&<ToggleRow label={tz('Slit 65 mm','65 mm 分切齿孔')} on={fe.slitFilmPerforations} onChange={slitFilmPerforations=>set({slitFilmPerforations})}/>}
-        {fe.format.startsWith('135')&&<ScrubSlider snap={1} label={tz('Advance','过片偏移')} value={fe.rollOffset} range={[-4,3]} onChange={n=>set({rollOffset:Math.round(n)})}/>}
-        <ToggleRow label={tz('Lettering halation','文字独立光晕')} on={fe.independentLetteringHalation} onChange={independentLetteringHalation=>set({independentLetteringHalation})}/>
-        <ScrubSlider snap={1} label={tz('Frame number','格号')} value={fe.frameNumber} range={[0,99]} onChange={n=>set({frameNumber:Math.round(n)})}/>
-        <label className="row"><span className="row-label">{tz('Edge print','片边文字')}</span><input className="unit-field" placeholder={label} value={fe.edgeText} maxLength={32} onChange={e=>set({edgeText:e.target.value})}/></label>
-      </>}
-      <PillMenu label={tz('Holes','齿孔')} value={fe.holes} options={[{value:'black',label:tz('Black','黑')},{value:'white',label:tz('White','白')}]} onChange={holes=>set({holes})}/>
-      <button className="btn" onClick={()=>set(advanceGate(fe,true))}>{tz('Advance frame','换一格')}</button>
-      <PillMenu
-        label={t('edgeView')}
-        value={fe.view}
-        options={[
-          { value: 'strip', label: t('edgeViewStrip') },
-          { value: 'filed', label: t('edgeViewFiled') },
-        ]}
-        onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, view: v } }))}
-      />
-      <ScrubSlider snap={0.25} label={t('edgeFog')} value={fe.fog} range={[0, 4]} zero={1} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, fog: v } }))} />
-      <ScrubSlider snap={0.25} label={t('edgeLeaks')} value={fe.leaks} range={[0, 4]} onChange={(v) => setParams((p) => ({ ...p, filmEdge: { ...p.filmEdge, leaks: v } }))} />
+        <div className="row">
+          <span className="row-label">{tz('Hole backing','齿孔背景')}</span>
+          <SegmentedSwitch value={fe.holes} options={[{value:'white',label:tz('White','白色')},{value:'black',label:tz('Black','黑色')}]} onChange={holes=>set({holes})}/>
+        </div>
+        {!cine&&fe.format!=='135_full_67'&&depth}
+        <div className="row">
+          <span className="row-label">{tz('Advance','过片')}</span>
+          <button className="btn edge-action" onClick={()=>set(advanceGate(fe,true))}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+              <rect x="1.5" y="1.5" width="13" height="13" rx="2" stroke="currentColor" strokeWidth="1.2" fill="none"/>
+              {[5,11].map(x=><circle key={x} cx={x} cy={x} r="1"/>)}<circle cx="8" cy="8" r="1"/>
+            </svg>{tz('Advance frame','换一格')}
+          </button>
+        </div>
+        {!cine&&<ScrubSlider snap={1} label={tz('Frame number','片号')} value={fe.frameNumber} range={[0,99]} format={v=>v.toFixed(0)} onChange={n=>set({frameNumber:Math.round(n)})}/>}
+      </div>
+      {!cine&&<ToggleRow label={tz('Lettering halation','独立片边字光晕')} on={fe.independentLetteringHalation} onChange={independentLetteringHalation=>set({independentLetteringHalation})}/>}
+      <div className="edge-subhead">{tz('Light leaks and fog','漏光与灰雾')}</div>
+      <div className="edge-inset">
+        <ScrubSlider snap={0.25} label={t('edgeFog')} value={fe.fog} range={[0,4]} zero={1} format={edgeValue} onChange={fog=>set({fog})}/>
+        <ScrubSlider snap={0.25} label={t('edgeLeaks')} value={fe.leaks} range={[0,4]} format={edgeValue} onChange={leaks=>set({leaks})}/>
+      </div>
+      {(!!aperture||label)&&<div className="caption edge-note">
+        {!!aperture&&<div>{tz('Lens','镜头')} f/{aperture}{tz(' from EXIF sets gate softness.','，来自 EXIF，决定片门边缘的柔和程度。')}</div>}
+        {label&&<div>{tz('Edge code','边码')} {label}{fe.edgeText?tz(' · custom','，自定义。'):tz(' from the film stock.','，来自所选胶片。')}</div>}
+      </div>}
+      {!cine&&<details className="edge-more">
+        <summary><span className="disclosure"><Disclosure/></span>{tz('More gate settings','更多片门设置')}</summary>
+        <div className="edge-inset">
+          <PillMenu label={tz('Gate','片门')} value={fe.gate} options={['auto','square','rounded','eared','shouldered','kicked'].map((value,i)=>({value,label:tz(value,['实测','方形','圆角','耳形','肩形','偏角'][i]!)}))} onChange={gate=>set({gate})}/>
+          {fe.format==='135_full_67'&&depth}
+          <button className="btn" onClick={()=>set(advanceGate(fe))}>{tz('New gate','更换片门')}</button>
+          {fe.format.startsWith('135')&&<ScrubSlider snap={1} label={tz('Advance offset','过片偏移')} value={fe.rollOffset} range={[-4,3]} format={v=>v.toFixed(0)} onChange={n=>set({rollOffset:Math.round(n)})}/>}
+          <label className="row"><span className="row-label">{tz('Edge print','片边文字')}</span><input className="unit-field" placeholder={label} value={fe.edgeText} maxLength={32} onChange={e=>set({edgeText:e.target.value})}/></label>
+        </div>
+      </details>}
     </Section>
   );
 }
@@ -281,16 +315,20 @@ export function DateBackSection() {
   const marginOnly=support==='margin'||d.face==='data'||d.order==='dateTimeSeconds';
   const reason=unsupportedReason('date_imprint',gate.dateImprint);
   const set=(patch:Partial<typeof d>)=>setParams(p=>({...p,dateBack:{...p.dateBack,...patch}}));
-  if(support==='none')return <Section id="dateBack" title={t('sectionDateBack')}>
-    <div className="caption">{tz('Date imprint is unavailable on panoramic and cinema gates','全景和电影画幅不支持日期打印')}</div>
-  </Section>;
   const now=new Date();
   const capture=meta?.datetime_original?.replace(/^(\d{4}):(\d{2}):(\d{2}) /,'$1-$2-$3T');
   const stamp=capture??new Date(+now-now.getTimezoneOffset()*60000).toISOString().slice(0,19);
   const data=exposureLine(meta);
+  const dateSummary=d.face==='data'?d.dataText:d.customText??(d.stamp?dateText(d.stamp,d.order):d.text);
+  const summary=d.active?[d.face==='dots'?t('dateFaceDots'):d.face==='data'?t('dateFaceData'):'LCD',dateSummary].filter(Boolean).join(' · '):undefined;
+  // A date saved for another camera is retained when the current gate cannot print it.
+  const unavailable=support==='none';
+  const switchDate=(active:boolean)=>set({active,text:capture?dateText(capture,d.order):d.text,dataText:d.dataText||data});
   return (
     <Section id="dateBack" title={t('sectionDateBack')} unsupported={reason} onReset={()=>set(DATE_BACK_DEFAULT)}
-      trailing={<Checkbox on={d.active} onChange={active=>set({active,text:capture?dateText(capture,d.order):d.text,dataText:d.dataText||data})}/>}>
+      foldedNote={summary}
+      trailing={<Checkbox label={t('sectionDateBack')} on={d.active} disabled={unavailable&&!d.active} onChange={switchDate}/>}>
+      {unavailable?<div className="caption">{tz('Date imprint is unavailable on panoramic and cinema gates','全景和电影画幅不支持日期打印')}</div>:<>
       <div className="row"><span className="row-label">{t('dateFace')}</span>
         <SegmentedSwitch value={d.face==='dots'||d.face==='data'?d.face:'lcd'}
           options={[{value:'lcd',label:'LCD'},{value:'dots',label:t('dateFaceDots')},{value:'data',label:t('dateFaceData')}]}
@@ -335,6 +373,7 @@ export function DateBackSection() {
       </div>}
       <ScrubSlider snap={0.01} label={t('dateSize')} value={d.size} range={[0.2, 1]} zero={d.face==='dots'?.6:.4} onChange={(v) => set({ size: v })} />
       <ScrubSlider snap={1} label={t('dateBrightness')} sublabel={t('dateStops')} value={d.brightnessEV} range={[-2, 8]} zero={3.5} onChange={(v) => set({ brightnessEV: v })} />
+      </>}
     </Section>
   );
 }
@@ -367,6 +406,12 @@ export function PrintSection() {
   const canSolve=useSession(s=>!!s.engineSession&&!s.batchExporting);
   const selectPaper=(id:string)=>setParams(q=>catalog.selectPaper(q,id));
   const mono = !!catalog.stock(p.filmStock)?.monochrome;
+  const paperNotes:Record<string,string>={
+    fujifilm_crystal_archive_typeii:'富士 · 晶彩相纸',ilford_multigrade_iv_rc:'伊尔福 · 多级反差黑白相纸',
+    kodak_ektacolor_edge:'柯达 · 日常彩色相纸',kodak_endura_premier:'柯达 · 专业全能相纸',
+    kodak_portra_endura:'柯达 · 柔和人像相纸',kodak_supra_endura:'柯达 · 均衡专业相纸',
+    kodak_ultra_endura:'柯达 · 高反差商业相纸',kodak_2383:'柯达 · 电影正片 2383',kodak_2393:'柯达 · 电影正片 2393',
+  };
   const positiveReason = t('reasonPositiveFilmDisablesPaper');
   const diReason = unsupportedReason('digital_intermediate', gate.digitalIntermediate);
   const rows = [
@@ -374,7 +419,7 @@ export function PrintSection() {
       g.papers.length
         ? [
             { id: '__g' + g.title, name: g.title === 'Still' ? t('printGroupStill') : t('printGroupCine'), header: true },
-            ...g.papers.map((s) => ({ id: s.id, name: s.name, cine: s.use === 'cine', disabled: positive || !!s.monochrome!==mono, reason: positive?positiveReason:mono?tz('Black-and-white film requires black-and-white paper','黑白胶片需使用黑白相纸印相'):tz('Select black-and-white film first','选择黑白胶片后可使用') })),
+            ...g.papers.map((s) => ({ id: s.id, name: s.name, subtitle:tz('',paperNotes[s.id]??''), cine: s.use === 'cine', disabled: positive || !!s.monochrome!==mono, reason: positive?positiveReason:mono?tz('Black-and-white film requires black-and-white paper','黑白胶片需使用黑白相纸印相'):tz('Select black-and-white film first','选择黑白胶片后可使用') })),
           ]
         : [],
     ),
@@ -492,7 +537,7 @@ export function EnlargerSection() {
   const change=(f:(q:ReturnType<typeof trimOf>)=>ReturnType<typeof trimOf>)=>setParams(q=>trimEdit(q,key,f));
   return (
     <Section
-      id="enlarger"
+      id="enlarger" resetEnabled={!!(p.printBrightnessStops||p.yFilterShift||p.mFilterShift||p.preflashExposure)}
       title={t('sectionEnlarger')}
       onReset={() => change((q) => ({ ...q, printBrightnessStops: 0, yFilterShift: 0, mFilterShift: 0, preflashExposure: 0 }))}
       resetHelp={t('helpResetEnlarger')}

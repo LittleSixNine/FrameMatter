@@ -7,7 +7,7 @@
 //! the photograph. The JSON is the macOS `Sidecar` shape; the webview owns its
 //! contents and this module owns where it goes. A sidecar carries `source`
 //! (path, size, inode, volume) so a moved file is recognised; the old
-//! `<image>.spektra.json` beside the photo is migrated (moved) on first read.
+//! `<image>.spektra.json` beside the photo is copied on first read.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+#[path="projects.rs"]
+pub mod projects;
 
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     // RAW (LibRaw)
@@ -57,6 +60,29 @@ fn entry(p: &Path) -> Option<Entry> {
 
 /// The photographs directly in `dir`, by name (case-insensitive, natural
 /// enough for camera numbering). Hidden files are skipped.
+pub fn list_tree(dir:&Path,recursive:bool)->Result<Vec<Entry>,String>{
+    let mut rows=list_images(dir)?;
+    if recursive{
+        let mut pending=vec![dir.to_owned()];
+        while let Some(parent)=pending.pop(){
+            for e in fs::read_dir(&parent).map_err(|e|e.to_string())?{
+                let e=e.map_err(|e|e.to_string())?;
+                if !e.file_type().map_err(|e|e.to_string())?.is_dir()||e.file_name().to_string_lossy().starts_with('.') {continue}
+                #[cfg(windows)] {
+                    use std::os::windows::fs::MetadataExt;
+                    if e.metadata().map_err(|e|e.to_string())?.file_attributes() & (2|0x400)!=0{continue}
+                }
+                let folder=e.path();
+                if folder.extension().and_then(|e|e.to_str()).is_some_and(|ext|
+                    matches!(ext.to_ascii_lowercase().as_str(),"app"|"photoslibrary"|"photolibrary"|"bundle"|"framework"|"package")){continue}
+                rows.extend(list_images(&folder)?);
+                pending.push(folder);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 pub fn list_images(dir: &Path) -> Result<Vec<Entry>, String> {
     let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out: Vec<Entry> = rd
@@ -121,11 +147,22 @@ pub fn standardized(p: &Path) -> PathBuf {
     out
 }
 
-pub fn sidecar_key(image: &Path) -> String {
+pub fn sidecar_key(image: &Path) -> String { key_with_limit(image,192) }
+
+fn existing_key(dir:&Path,image:&Path)->PathBuf{
+    let short=dir.join(sidecar_key(image));
+    if short.exists(){return short}
+    let legacy=dir.join(key_with_limit(image,usize::MAX));
+    if legacy!=short && legacy.is_file(){return legacy}
+    short
+}
+
+fn key_with_limit(image:&Path,limit:usize)->String{
     let path = standardized(image);
     let digest = Sha256::digest(path.to_string_lossy().as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let name = image.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut name = image.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    while name.len()>limit {name.pop();}
     format!("{name}-{}.spektra.json", &hex[..16])
 }
 
@@ -194,14 +231,14 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (tmp, mut file) = loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = target.with_extension(format!("partial-{}-{id}", std::process::id()));
+        let path = target.with_file_name(format!(".fm-partial-{}-{id}", std::process::id()));
         match fs::File::create_new(&path) {
             Ok(file) => break (path, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         }
     };
-    let result = file.write_all(bytes);
+    let result = file.write_all(bytes).and_then(|_|file.sync_all());
     drop(file);
     result.and_then(|_| fs::rename(&tmp, target)).map_err(|e| {
         let _ = fs::remove_file(tmp);
@@ -221,8 +258,25 @@ pub struct SidecarStore {
 }
 
 impl SidecarStore {
+    pub fn checked(&self,image:&Path)->Result<Option<Value>,String>{
+        self.lookup(image,false)
+    }
+    pub fn lookup(&self,image:&Path,migrate:bool)->Result<Option<Value>,String>{
+        let p=self.path_for(image);
+        if p.try_exists().map_err(|e|e.to_string())? && read_json(&p).is_none(){
+            return Err(format!("Unreadable settings preserved: {}",p.display()));
+        }
+        let candidate=self.lookup_inner(image);
+        // A failed migration must not silently fall through to an older record.
+        if migrate {
+            if let Some(edit)=candidate.as_ref() {
+                if !p.try_exists().map_err(|e|e.to_string())? {self.save(image,edit)?;}
+            }
+        }
+        Ok(candidate)
+    }
     pub fn path_for(&self, image: &Path) -> PathBuf {
-        let primary = self.dir.join(sidecar_key(image));
+        let primary = existing_key(&self.dir,image);
         // A replacement must not overwrite or inherit the previous occupant's settings.
         if primary.is_file() && read_json(&primary).is_some_and(|v| replaced(&v, image)) {
             let id = identity(image);
@@ -234,7 +288,11 @@ impl SidecarStore {
 
     /// The frame's sidecar, or `None` for a frame never edited. Recognises a
     /// moved file by its fingerprint and migrates a neighbour sidecar.
+    #[cfg(test)]
     pub fn load(&self, image: &Path) -> Option<Value> {
+        self.lookup(image,true).unwrap()
+    }
+    fn lookup_inner(&self, image: &Path) -> Option<Value> {
         let own = self.path_for(image);
         if let Some(v) = read_json(&own) {
             if !replaced(&v, image) {
@@ -260,9 +318,6 @@ impl SidecarStore {
                     let remembered = src.get("path").and_then(Value::as_str).unwrap_or("");
                     if !remembered.is_empty() && !Path::new(remembered).exists() && source_matches(&src, &wanted) {
                         v["source"] = wanted.clone();
-                        if self.save(image, &v).is_ok() && p != own {
-                            let _ = fs::remove_file(&p);
-                        }
                         return Some(v);
                     }
                 }
@@ -295,7 +350,6 @@ impl SidecarStore {
                     if matches != 1 { continue; }
                 }
                 v["source"] = wanted.clone();
-                let _ = self.save(image, &v);
                 return Some(v);
             }
         }
@@ -309,7 +363,7 @@ impl SidecarStore {
         if profile.file_name()? != "app.framematter.windows" {
             return None;
         }
-        let old = profile.parent()?.join(from).join("Sidecars").join(sidecar_key(image));
+        let old = existing_key(&profile.parent()?.join(from).join("Sidecars"),image);
         let mut v = read_json(&old)?;
         if replaced(&v, image) { return None; }
         let src = v.get("source")?;
@@ -323,7 +377,6 @@ impl SidecarStore {
             return None;
         }
         v["source"] = wanted.clone();
-        self.save(image, &v).ok()?;
         Some(v)
     }
 
@@ -379,6 +432,31 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_import_never_reports_success_or_overwrites_newer_edits() {
+        let root=std::env::temp_dir().join(format!("fm-stage-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir=root.join("app.framematter.windows/Sidecars");
+        let store=SidecarStore{dir:dir.clone()};
+        let image=root.join("a.tif");
+        fs::write(&image,b"source").unwrap();
+        let old=root.join("app.framematter.windows.validation02/Sidecars").join(sidecar_key(&image));
+        let edit=json!({"source":identity(&image),"params":{"x":11}});
+        write_atomic(&old,edit.to_string().as_bytes()).unwrap();
+        write_atomic(&image.with_file_name("a.tif.spektra.json"),br#"{"params":{"x":0}}"#).unwrap();
+        write_atomic(&dir,b"occupied").unwrap();
+        assert!(store.lookup(&image,true).is_err());
+        assert_eq!(fs::read(&dir).unwrap(),b"occupied");
+        fs::rename(&dir,root.join("retained")).unwrap();
+        assert_eq!(store.checked(&image).unwrap().unwrap()["params"]["x"],11);
+        assert!(!dir.exists());
+        assert_eq!(store.lookup(&image,true).unwrap().unwrap()["params"]["x"],11);
+        store.save(&image,&json!({"params":{"x":12}})).unwrap();
+        for _ in 0..2 {assert_eq!(store.lookup(&image,true).unwrap().unwrap()["params"]["x"],12);}
+        assert_eq!(read_json(&old).unwrap(),edit);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn concurrent_writers_never_share_a_partial_file() {
         let root = std::env::temp_dir().join(format!("fm-concurrent-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -424,19 +502,38 @@ mod tests {
 
     #[test]
     fn key_is_name_and_sixteen_hex() {
-        let k = sidecar_key(Path::new("/photos/a/../b/DSC_0001.NEF"));
+        let root = if cfg!(windows) { "C:/photos" } else { "/photos" };
+        let k = sidecar_key(&Path::new(root).join("a/../b/DSC_0001.NEF"));
         assert!(k.starts_with("DSC_0001.NEF-"));
         assert!(k.ends_with(".spektra.json"));
         let hex = &k["DSC_0001.NEF-".len()..k.len() - ".spektra.json".len()];
         assert_eq!(hex.len(), 16);
         // `..` resolved: the same key as the standardized path.
-        assert_eq!(k, sidecar_key(Path::new("/photos/b/DSC_0001.NEF")));
+        assert_eq!(k, sidecar_key(&Path::new(root).join("b/DSC_0001.NEF")));
         // sha256("/photos/b/DSC_0001.NEF")[:16], computed independently.
-        let d = Sha256::digest(b"/photos/b/DSC_0001.NEF");
+        let expected = if cfg!(windows) { r"C:\photos\b\DSC_0001.NEF" } else { "/photos/b/DSC_0001.NEF" };
+        let d = Sha256::digest(expected.as_bytes());
         let want: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, want);
     }
 
+    #[test]
+    fn read_only_legacy_lookup_never_copies_a_sidecar() {
+        let root=std::env::temp_dir().join(format!("fm-readonly-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let image=root.join("source.tif");
+        fs::write(&image,b"sample").unwrap();
+        let legacy=root.join("source.tif.spektra.json");
+        let data=br#"{"params":{"simulateCapture":true}}"#;
+        fs::write(&legacy,data).unwrap();
+        let store=SidecarStore{dir:root.join("Sidecars")};
+        let edit=store.checked(&image).unwrap().unwrap();
+        let copied=store.dir.exists();
+        assert_eq!(fs::read(&legacy).unwrap(),data);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(edit["params"]["simulateCapture"],true);
+        assert!(!copied);
+    }
     #[test]
     fn save_load_and_neighbour_migration() {
         let root = std::env::temp_dir().join(format!("spk-sidecar-test-{}", std::process::id()));

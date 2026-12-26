@@ -4,6 +4,7 @@
 export interface StockRow {
   id: string;
   name: string;
+  subtitle?:string;
   header?: boolean;
   cine?: boolean;
   cover?: string | null;
@@ -40,7 +41,7 @@ export function StockList({ rows, selected, onSelect, testId, list }: { list?:bo
             onClick={() => !r.disabled && onSelect(r.id)}
             data-stock={r.id}
           >
-            <span className="name">{r.name}</span>
+            <span className="name">{r.name}{r.subtitle&&<small>{r.subtitle}</small>}</span>
 
             {r.cine && <span className="cine-pill">CINE</span>}
           </button>

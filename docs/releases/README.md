@@ -1,5 +1,6 @@
 # 发布说明索引
 
+- [Windows Build 2](windows-build-2.md)
 - [Mac Build 6](build-6.md)
 - [Mac Build 5](build-5.md)
 - [Windows 0.1.1](windows-v0.1.1.md)
