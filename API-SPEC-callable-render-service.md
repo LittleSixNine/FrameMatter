@@ -1877,6 +1877,29 @@ preserve shader luma and run before the existing global tone pass.
 The HSL uniform block now has a float4 for those two pairs and a 208-byte stride.
 Masks retain their original layout. The clipping indicator is view-only.
 
+#### Single-photo perspective
+
+The Crop inspector, sidecars and CLI/MCP use the same `decode.perspective`
+fields for RAW and ordinary photos. Apply the correction to the upright
+source at its original dimensions, before film, date, edge or crop. Linear
+input and display use the same mapping. Half-frame pairs ignore the
+correction and keep the settings on each source.
+
+| Path under `decode.perspective` | Range | Default |
+|---|---|---|
+| `vertical`, `horizontal` | −30…30 degrees | 0 |
+| `aspect` | −100…100, ratio multiplier 2^(aspect/100) | 0 |
+| `scale` | 50…150% | 100 |
+| `offsetX`, `offsetY` | −50…50% of frame width or height, positive right or down | 0 |
+| `constrain` | Boolean | true |
+
+With `constrain` enabled, the photo expands to cover the frame after
+projection, aspect change and translation. Scale adds magnification to this
+fit with a minimum of 100%. With it disabled, uncovered pixels are black.
+Older edits with only the two angles keep their previous fit. A neutral
+mapping skips resampling and preserves the historical decode and print
+cache keys. Perspective copies independently of RAW-only controls.
+
 ### 22.2 Host-only metadata acknowledgement
 
 A downstream crop can update dormant edge/date metadata while leaving the

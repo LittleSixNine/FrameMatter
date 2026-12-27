@@ -6,16 +6,27 @@
 import CoreImage
 import simd
 
-/// RAW-only source correction, after decode and before any film/crop. No scene or border pixels downstream are warped.
+/// Single-photo correction in upright source pixels, before the crop, film and borders.
+/// The historical type name is also used by older projects' perspective controls.
 struct RawPerspective: Codable, Equatable, Hashable, Sendable {
     var vertical: Double = 0
     var horizontal: Double = 0
+    var aspect: Double = 0
+    var scale: Double = 100
+    var offsetX: Double = 0
+    var offsetY: Double = 0
+    var constrain = true
     static let maxAngle: Double = 30
-    var isNeutral: Bool { vertical == 0 && horizontal == 0 }
+    var isNeutral: Bool {
+        vertical == 0 && horizontal == 0 && aspect == 0 && offsetX == 0 && offsetY == 0
+            && (scale == 100 || (constrain && scale < 100))
+    }
 
     func map(in size: CGSize) -> Keystone {
-        Keystone.make(vertical: vertical.isFinite ? vertical : 0,
-                      horizontal: horizontal.isFinite ? horizontal : 0, size: size)
+        Keystone.make(vertical: vertical.isFinite ? vertical : 0, horizontal: horizontal.isFinite ? horizontal : 0,
+                      size: size, aspect: aspect.isFinite ? aspect : 0, scale: scale.isFinite ? scale : 100,
+                      offsetX: offsetX.isFinite ? offsetX : 0, offsetY: offsetY.isFinite ? offsetY : 0,
+                      constrain: constrain)
     }
 
     func applying(to image: CIImage) throws -> CIImage {
@@ -31,11 +42,30 @@ struct RawPerspective: Codable, Equatable, Hashable, Sendable {
         filter.setValue(up(map.corrected(CGPoint(x:size.width,y:size.height))),forKey:"inputBottomRight")
         filter.setValue(up(map.corrected(CGPoint(x:0,y:size.height))),forKey:"inputBottomLeft")
         guard let made = filter.outputImage else { throw Failure.unavailable }
-        return made.clampedToExtent().cropped(to:CGRect(origin:.zero,size:size))
+        let frame = CGRect(origin: .zero, size: size)
+        // An unconstrained projection can leave part of the output empty. Do
+        // not smear its last row or column into the gap.
+        return constrain ? made.clampedToExtent().cropped(to: frame)
+                         : made.composited(over: CIImage(color: .black).cropped(to: frame)).cropped(to: frame)
     }
     enum Failure: LocalizedError {
         case unavailable
-        var errorDescription: String? { "RAW perspective correction could not be constructed." }
+        var errorDescription: String? { "Perspective correction could not be constructed." }
+    }
+}
+
+extension RawPerspective {
+    // Earlier sidecars and presets only store vertical and horizontal.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vertical = try c.decodeIfPresent(Double.self, forKey: .vertical) ?? vertical
+        horizontal = try c.decodeIfPresent(Double.self, forKey: .horizontal) ?? horizontal
+        aspect = try c.decodeIfPresent(Double.self, forKey: .aspect) ?? aspect
+        scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? scale
+        offsetX = try c.decodeIfPresent(Double.self, forKey: .offsetX) ?? offsetX
+        offsetY = try c.decodeIfPresent(Double.self, forKey: .offsetY) ?? offsetY
+        constrain = try c.decodeIfPresent(Bool.self, forKey: .constrain) ?? constrain
     }
 }
 
@@ -61,8 +91,13 @@ struct Keystone: Equatable, Sendable {
 
     /// The keystone of a frame `size` pixels large, `vertical` and
     /// `horizontal` degrees of the camera's turn.
-    static func make(vertical: Double, horizontal: Double, size: CGSize) -> Keystone {
-        guard vertical != 0 || horizontal != 0 else { return .identity }
+    static func make(vertical: Double, horizontal: Double, size: CGSize, aspect: Double = 0,
+                     scale: Double = 100, offsetX: Double = 0, offsetY: Double = 0,
+                     constrain: Bool = true) -> Keystone {
+        let zoom = scale.clamped(to: (constrain ? 100 : 50)...150) / 100
+        guard vertical != 0 || horizontal != 0 || aspect != 0 || zoom != 1 || offsetX != 0 || offsetY != 0 else {
+            return .identity
+        }
         let w = max(Double(size.width), 1), h = max(Double(size.height), 1)
         let f = max(w, h), cx = w / 2, cy = h / 2
         let k = simd_double3x3(rows: [SIMD3(f, 0, cx), SIMD3(0, f, cy), SIMD3(0, 0, 1)])
@@ -74,12 +109,20 @@ struct Keystone: Equatable, Sendable {
         // The centre back to the centre.
         let c = apply(turned, CGPoint(x: cx, y: cy))
         let back = simd_double3x3(rows: [SIMD3(1, 0, cx - Double(c.x)), SIMD3(0, 1, cy - Double(c.y)), SIMD3(0, 0, 1)])
-        let projected = back * turned
+        // Change aspect around the centre at constant area. ±100 doubles
+        // or halves the ratio. Positive shifts move the image right/down.
+        let sx = exp2(aspect.clamped(to: -100...100) / 200)
+        let stretch = simd_double3x3(rows: [SIMD3(sx, 0, cx * (1 - sx)),
+                                            SIMD3(0, 1 / sx, cy * (1 - 1 / sx)), SIMD3(0, 0, 1)])
+        let projected = stretch * (back * turned)
+        let dx = w * offsetX.clamped(to: -50...50) / 100
+        let dy = h * offsetY.clamped(to: -50...50) / 100
         let toSource = projected.inverse
-        // The largest frame about the centre with picture under all four corners.
+        // Fit all four output corners *after* shifting. The translated
+        // centre stays in the output, so extra magnification preserves fit.
         func inside(_ s: Double) -> Bool {
             for (x, y) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
-                let v = toSource * SIMD3(cx + s * (x - cx), cy + s * (y - cy), 1)
+                let v = toSource * SIMD3(cx + s * (x - cx - dx), cy + s * (y - cy - dy), 1)
                 guard v.z > 1e-9 else { return false }
                 let px = v.x / v.z, py = v.y / v.z
                 if px < -1e-6 || py < -1e-6 || px > w + 1e-6 || py > h + 1e-6 { return false }
@@ -87,7 +130,7 @@ struct Keystone: Equatable, Sendable {
             return true
         }
         var fill = 1.0
-        if !inside(1) {
+        if constrain && !inside(1) {
             var lo = 0.0, hi = 1.0
             for _ in 0..<48 {
                 let mid = (lo + hi) / 2
@@ -95,8 +138,10 @@ struct Keystone: Equatable, Sendable {
             }
             fill = max(lo, 1e-3)
         }
-        let unscale = simd_double3x3(rows: [SIMD3(1 / fill, 0, cx - cx / fill), SIMD3(0, 1 / fill, cy - cy / fill), SIMD3(0, 0, 1)])
-        let forward = unscale * projected
+        let m = zoom / fill
+        let reposition = simd_double3x3(rows: [SIMD3(m, 0, cx + dx - m * cx),
+                                               SIMD3(0, m, cy + dy - m * cy), SIMD3(0, 0, 1)])
+        let forward = reposition * projected
         return Keystone(forward: forward, inverse: forward.inverse, fill: fill)
     }
 }

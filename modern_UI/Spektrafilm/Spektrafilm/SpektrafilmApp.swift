@@ -214,9 +214,9 @@ struct EditorCommands: Commands {
             // The canvas responder already routes the same keys to
             // `stepFrame`, so this remains usable when the viewer has focus.
             Button(L("Previous", zh: "上一张")) { session.selectRelative(-1) }
-                .keyboardShortcut(.leftArrow, modifiers: [])
+                .keyboardShortcut(.leftArrow, modifiers: []).disabled(session.tool == .crop)
             Button(L("Next", zh: "下一张")) { session.selectRelative(1) }
-                .keyboardShortcut(.rightArrow, modifiers: [])
+                .keyboardShortcut(.rightArrow, modifiers: []).disabled(session.tool == .crop)
             Divider()
             // Two neighbouring half frames on one piece of film: the picked
             // frames fill its holes (design-proposals/half-frame-pair-2026-10-02).

@@ -91,6 +91,12 @@ final class SurfaceAgreementTests: XCTestCase {
         XCTAssertEqual(bins.count, 1024, "the histogram did not publish")
         XCTAssertEqual(bins[512 + 255], 0, "the histogram counts blue the crop removed")
         XCTAssertGreaterThan(bins[255], 0.5)
+        renderer.editingCrop = true
+        renderer.cropInput = card
+        renderer.cropProjection.columns.2.x = 0.5
+        _ = try XCTUnwrap(renderer.renderOffscreen(size: out, backingScale: 1))
+        XCTAssertGreaterThan(bins[512 + 255], 0.5)
+        XCTAssertEqual(bins[255], 0, "the draft projection moved the crop off the red half")
     }
 
     /// The histogram follows the picture on screen: pressing Original (or
@@ -238,6 +244,55 @@ final class SurfaceAgreementTests: XCTestCase {
         }
         let canvas = session.renderer.logicalSize(forSource: try XCTUnwrap(session.renderer.sourceSize))
         XCTAssertLessThan(canvas.width,canvas.height)
+        // The live print can arrive again while the user is composing. It is
+        // wider than the negative and must never be used as the photo size.
+        let render = session.renderer
+        let film = try XCTUnwrap(render.live)
+        let saved = session.sidecar.geometry
+        render.viewport.resize(viewport: CGSize(width: 908, height: 764))
+        session.showInspector(.crop)
+        session.geometry = saved.straightened(to: 26.6, in: session.sourceImageSize)
+        session.geometry.flipH.toggle()
+        render.setLive(film, logical: canvas)
+        let source = CGSize(width: 600, height: 400)
+        XCTAssertEqual(render.sourceSize, source)
+        XCTAssertEqual(render.viewport.image, CGSize(width: 400, height: 600))
+        let fit = render.viewport
+        let anchor = CGPoint(x: 420, y: 343)
+        render.toggleCropDetail(at: anchor)
+        XCTAssertGreaterThan(render.viewport.scale, fit.scale)
+        let after = render.viewport.imagePoint(atView: anchor)
+        XCTAssertEqual(after.x, fit.imagePoint(atView: anchor).x, accuracy: 0.001)
+        XCTAssertEqual(after.y, fit.imagePoint(atView: anchor).y, accuracy: 0.001)
+        render.toggleCropDetail(at: anchor)
+        XCTAssertEqual(render.viewport.scale, fit.scale)
+        XCTAssertTrue(session.thumbnailGeometry(for: url).isIdentity)
+        XCTAssertEqual(session.sidecar.geometry, saved)
+        try await waitUntil("mask of the printed gate",timeout:3) { session.cropVisit?.gate != nil }
+        session.previewCrop(true, edge: true)
+        XCTAssertNotNil(render.cropGate)
+        func cropOnScreen() -> CGRect {
+            let r = session.geometry.editCropRect(pivot: render.cropPivot, in: source)
+            let size = render.viewport.image
+            let scale = render.viewport.scale
+            return CGRect(origin: render.viewport.viewPoint(atImage: CGPoint(x: r.minX * size.width, y: r.minY * size.height)),
+                          size: CGSize(width: r.width * size.width * scale, height: r.height * size.height * scale))
+        }
+        let fixed = cropOnScreen()
+        session.scaleCrop(by: 1.25)
+        let centre = session.geometry.centre
+        session.nudgeCrop(dx: 1, dy: -10)
+        XCTAssertNotEqual(session.geometry.centre, centre)
+        let nudged = cropOnScreen()
+        XCTAssertEqual(nudged.minX, fixed.minX, accuracy: 0.01)
+        XCTAssertEqual(nudged.minY, fixed.minY, accuracy: 0.01)
+        XCTAssertEqual(nudged.width, fixed.width, accuracy: 0.01)
+        XCTAssertEqual(nudged.height, fixed.height, accuracy: 0.01)
+        XCTAssertNotNil(render.renderOffscreen(size: render.viewport.viewport, backingScale: 1))
+        session.cancelCrop()
+        XCTAssertEqual(session.geometry, saved)
+        XCTAssertNil(render.cropGate)
+        XCTAssertEqual(render.logicalSize(forSource: try XCTUnwrap(render.sourceSize)), canvas)
         var recipe = ExportRecipe()
         recipe.format = .jpeg; recipe.folder = .fixed(path:dir.path)
         recipe.subfolder = ""; recipe.outputSize = .longEdge(512)

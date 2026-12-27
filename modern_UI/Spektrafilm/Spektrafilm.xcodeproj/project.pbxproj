@@ -168,6 +168,8 @@
 		757296FA0954F05C85A8DF36 /* Adjustments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Adjustments.swift"; sourceTree = "<group>"; };
 		C230121A2AA2818111B69D9A /* AgingTextures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AgingTextures.swift"; sourceTree = "<group>"; };
 		84E1A9EFD37DC4FCA386919E /* CachePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CachePolicy.swift"; sourceTree = "<group>"; };
+		89DD530E25289B2B79752243 /* CropAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CropAnalysis.swift"; sourceTree = "<group>"; };
+		C03332C100B42101CE0461BD /* CropWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CropWorkspace.swift"; sourceTree = "<group>"; };
 		2C3EFD7B5DE8EA57D406BDBB /* CurveMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CurveMath.swift"; sourceTree = "<group>"; };
 		1FBA54A8DDF9F7C6003FE5D2 /* DecodeResidency.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DecodeResidency.swift"; sourceTree = "<group>"; };
 		8D09A6A4DAA786A635404B54 /* FeatureFlags.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FeatureFlags.swift"; sourceTree = "<group>"; };
@@ -203,6 +205,8 @@
 				757296FA0954F05C85A8DF36 /* Adjustments.swift */,
 				C230121A2AA2818111B69D9A /* AgingTextures.swift */,
 				84E1A9EFD37DC4FCA386919E /* CachePolicy.swift */,
+				89DD530E25289B2B79752243 /* CropAnalysis.swift */,
+				C03332C100B42101CE0461BD /* CropWorkspace.swift */,
 				2C3EFD7B5DE8EA57D406BDBB /* CurveMath.swift */,
 				1FBA54A8DDF9F7C6003FE5D2 /* DecodeResidency.swift */,
 				8D09A6A4DAA786A635404B54 /* FeatureFlags.swift */,
@@ -413,6 +417,7 @@
 		5D0BCE2DDC98DEFB449D8048 /* ColorBalanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ColorBalanceTests.swift"; sourceTree = "<group>"; };
 		D901731411E2FDCCD5650EF5 /* ColourManagementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ColourManagementTests.swift"; sourceTree = "<group>"; };
 		7C5235482CE2A07F700049BA /* CompareAndFlagsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CompareAndFlagsTests.swift"; sourceTree = "<group>"; };
+		BA2CEDBE2D35AF071DF69BAA /* CropAnalysisTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CropAnalysisTests.swift"; sourceTree = "<group>"; };
 		5B3B72831326AE0EEC7F0982 /* CurveMathTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CurveMathTests.swift"; sourceTree = "<group>"; };
 		15D26EFD4ED37AAF0942F199 /* DateBackControlsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DateBackControlsTests.swift"; sourceTree = "<group>"; };
 		0663F0817D5D9B348B464BE0 /* DecodeResidencyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DecodeResidencyTests.swift"; sourceTree = "<group>"; };
@@ -499,6 +504,7 @@
 				5D0BCE2DDC98DEFB449D8048 /* ColorBalanceTests.swift */,
 				D901731411E2FDCCD5650EF5 /* ColourManagementTests.swift */,
 				7C5235482CE2A07F700049BA /* CompareAndFlagsTests.swift */,
+				BA2CEDBE2D35AF071DF69BAA /* CropAnalysisTests.swift */,
 				5B3B72831326AE0EEC7F0982 /* CurveMathTests.swift */,
 				15D26EFD4ED37AAF0942F199 /* DateBackControlsTests.swift */,
 				0663F0817D5D9B348B464BE0 /* DecodeResidencyTests.swift */,
@@ -775,6 +781,8 @@
 		BEA2D1F2705731339EA674B1 /* Adjustments.swift */ = {isa = PBXBuildFile; fileRef = 757296FA0954F05C85A8DF36; };
 		1432FF35B670F0E552F0DFCC /* AgingTextures.swift */ = {isa = PBXBuildFile; fileRef = C230121A2AA2818111B69D9A; };
 		EE83664DB0A731881AA7AC0B /* CachePolicy.swift */ = {isa = PBXBuildFile; fileRef = 84E1A9EFD37DC4FCA386919E; };
+		701A72DDA3ADBB2E3F9D2172 /* CropAnalysis.swift */ = {isa = PBXBuildFile; fileRef = 89DD530E25289B2B79752243; };
+		78324BCFD6BA0F00A78CF637 /* CropWorkspace.swift */ = {isa = PBXBuildFile; fileRef = C03332C100B42101CE0461BD; };
 		E886BD4074E7E3786311553F /* CurveMath.swift */ = {isa = PBXBuildFile; fileRef = 2C3EFD7B5DE8EA57D406BDBB; };
 		4DBB0A11BA317C74BFCD4D8E /* DecodeResidency.swift */ = {isa = PBXBuildFile; fileRef = 1FBA54A8DDF9F7C6003FE5D2; };
 		3F5E047EB998D3EA8BF03709 /* FeatureFlags.swift */ = {isa = PBXBuildFile; fileRef = 8D09A6A4DAA786A635404B54; };
@@ -937,6 +945,8 @@
 				BEA2D1F2705731339EA674B1 /* Adjustments.swift */,
 				1432FF35B670F0E552F0DFCC /* AgingTextures.swift */,
 				EE83664DB0A731881AA7AC0B /* CachePolicy.swift */,
+				701A72DDA3ADBB2E3F9D2172 /* CropAnalysis.swift */,
+				78324BCFD6BA0F00A78CF637 /* CropWorkspace.swift */,
 				E886BD4074E7E3786311553F /* CurveMath.swift */,
 				4DBB0A11BA317C74BFCD4D8E /* DecodeResidency.swift */,
 				3F5E047EB998D3EA8BF03709 /* FeatureFlags.swift */,
@@ -1070,6 +1080,7 @@
 		D0EC5471A9EE06B8B044D2AD /* ColorBalanceTests.swift */ = {isa = PBXBuildFile; fileRef = 5D0BCE2DDC98DEFB449D8048; };
 		3DC9079A0290F084C5691871 /* ColourManagementTests.swift */ = {isa = PBXBuildFile; fileRef = D901731411E2FDCCD5650EF5; };
 		73A60C1865A71727B47401F0 /* CompareAndFlagsTests.swift */ = {isa = PBXBuildFile; fileRef = 7C5235482CE2A07F700049BA; };
+		01C9D573FC714E9BB471BCEA /* CropAnalysisTests.swift */ = {isa = PBXBuildFile; fileRef = BA2CEDBE2D35AF071DF69BAA; };
 		40503E09BEE176A2CAC4385A /* CurveMathTests.swift */ = {isa = PBXBuildFile; fileRef = 5B3B72831326AE0EEC7F0982; };
 		0419012D42E326BFA1E2B677 /* DateBackControlsTests.swift */ = {isa = PBXBuildFile; fileRef = 15D26EFD4ED37AAF0942F199; };
 		0E4C6BA7DF26BC9A328584E7 /* DecodeResidencyTests.swift */ = {isa = PBXBuildFile; fileRef = 0663F0817D5D9B348B464BE0; };
@@ -1200,6 +1211,8 @@
 		DCA8A4CFBBF2CE80CD44E521 /* Adjustments.swift */ = {isa = PBXBuildFile; fileRef = 757296FA0954F05C85A8DF36; };
 		31D8B4676A80956010C3B008 /* AgingTextures.swift */ = {isa = PBXBuildFile; fileRef = C230121A2AA2818111B69D9A; };
 		8B3873684B00443EECCEC693 /* CachePolicy.swift */ = {isa = PBXBuildFile; fileRef = 84E1A9EFD37DC4FCA386919E; };
+		FB424245A0B0B196C464A17A /* CropAnalysis.swift */ = {isa = PBXBuildFile; fileRef = 89DD530E25289B2B79752243; };
+		BB4FF4152D457C819A489397 /* CropWorkspace.swift */ = {isa = PBXBuildFile; fileRef = C03332C100B42101CE0461BD; };
 		945B7C96E6D95C47077CA637 /* CurveMath.swift */ = {isa = PBXBuildFile; fileRef = 2C3EFD7B5DE8EA57D406BDBB; };
 		842D1F1ADDED2E0D85465F76 /* DecodeResidency.swift */ = {isa = PBXBuildFile; fileRef = 1FBA54A8DDF9F7C6003FE5D2; };
 		7E935B1DAB7134D9F7B1B2BC /* FeatureFlags.swift */ = {isa = PBXBuildFile; fileRef = 8D09A6A4DAA786A635404B54; };
@@ -1314,6 +1327,7 @@
 				D0EC5471A9EE06B8B044D2AD /* ColorBalanceTests.swift */,
 				3DC9079A0290F084C5691871 /* ColourManagementTests.swift */,
 				73A60C1865A71727B47401F0 /* CompareAndFlagsTests.swift */,
+				01C9D573FC714E9BB471BCEA /* CropAnalysisTests.swift */,
 				40503E09BEE176A2CAC4385A /* CurveMathTests.swift */,
 				0419012D42E326BFA1E2B677 /* DateBackControlsTests.swift */,
 				0E4C6BA7DF26BC9A328584E7 /* DecodeResidencyTests.swift */,
@@ -1444,6 +1458,8 @@
 				DCA8A4CFBBF2CE80CD44E521 /* Adjustments.swift */,
 				31D8B4676A80956010C3B008 /* AgingTextures.swift */,
 				8B3873684B00443EECCEC693 /* CachePolicy.swift */,
+				FB424245A0B0B196C464A17A /* CropAnalysis.swift */,
+				BB4FF4152D457C819A489397 /* CropWorkspace.swift */,
 				945B7C96E6D95C47077CA637 /* CurveMath.swift */,
 				842D1F1ADDED2E0D85465F76 /* DecodeResidency.swift */,
 				7E935B1DAB7134D9F7B1B2BC /* FeatureFlags.swift */,
@@ -1605,7 +1621,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1654,7 +1670,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1728,7 +1744,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1774,7 +1790,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;

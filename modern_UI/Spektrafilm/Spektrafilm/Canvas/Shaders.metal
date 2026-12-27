@@ -51,7 +51,8 @@ struct GeometryUniform {           // must match Geometry.Uniform in Geometry.sw
     uint quarterTurns;
     uint flips;                   // bit 0 horizontal, bit 1 vertical
     uint active;
-    uint pad;
+    uint project;
+    float3x3 cropProjection;
 };
 
 struct CanvasUniforms {           // must match Renderer.swift
@@ -70,14 +71,18 @@ struct CanvasUniforms {           // must match Renderer.swift
     float exposurePreviewGain;
     uint exposurePreviewMasked;
     float4 paperPhotoRect;
+    float4 editBox;
+    float4 filmGate;
+    float cropShade;
+    uint previewCrop;
+    uint turnGate;
 };
 
 //  Output uv → source uv. A transliteration of
 //  `Geometry.sourcePoint(forOutput:imageSize:)`; `GeometryTests` pins the
 //  pairs both must produce, because a divergence here is a picture that is
 //  subtly the wrong part of the frame and nothing says so.
-static inline float2 geometryMap(float2 uv, constant GeometryUniform &g) {
-    if (g.active == 0) return uv;
+static inline float2 undoOrientation(float2 uv, constant GeometryUniform &g) {
     float2 u = uv;
     if (g.flips & 1u) u.x = 1.0 - u.x;
     if (g.flips & 2u) u.y = 1.0 - u.y;
@@ -87,6 +92,12 @@ static inline float2 geometryMap(float2 uv, constant GeometryUniform &g) {
         case 3: u = float2(1.0 - u.y, u.x); break;
         default: break;
     }
+    return u;
+}
+
+static inline float2 geometryMap(float2 uv, constant GeometryUniform &g) {
+    if (g.active == 0) return uv;
+    float2 u = undoOrientation(uv, g);
     // Crop-local, in units where one unit of x and one of y are the same
     // number of source pixels — otherwise the rotation shears on a
     // non-square frame.
@@ -104,6 +115,7 @@ static inline float2 geometryMap(float2 uv, constant GeometryUniform &g) {
 //  `geometryMap` — that one is crop → output and the exported file goes
 //  through it unchanged; this one is the editing view only.
 static inline float2 editToSource(float2 e, constant CanvasUniforms &u) {
+    e = undoOrientation(e, u.geometry);
     float dx = e.x - u.pivot.x;
     float dy = (e.y - u.pivot.y) * u.geometry.pixelRatio.y;   // width-fractions
     float rx = dx * u.geometry.cosSin.x - dy * u.geometry.cosSin.y;
@@ -554,7 +566,18 @@ kernel void geometryResample(texture2d<float, access::sample> src [[texture(0)]]
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
     constexpr sampler lin(filter::linear, address::clamp_to_edge, mip_filter::none);
     float2 ouv = (float2(gid) + 0.5) / float2(dst.get_width(), dst.get_height());
-    dst.write(float4(src.sample(lin, geometryMap(ouv, g)).rgb, 1), gid);
+    float2 uv = geometryMap(ouv, g);
+    // Only the crop histogram needs a draft projection here. An exported
+    // photo is already corrected in the decode.
+    if (g.project) {
+        float3 mapped = g.cropProjection * float3(uv, 1.0);
+        uv = mapped.xy / mapped.z;
+        if (mapped.z <= 0 || any(uv < 0.0) || any(uv > 1.0)) {
+            dst.write(float4(0, 0, 0, 1), gid);
+            return;
+        }
+    }
+    dst.write(float4(src.sample(lin, uv).rgb, 1), gid);
 }
 
 //  A half-frame pair's print, cut together from three prints of one negative:
@@ -599,6 +622,7 @@ fragment float4 canvasFragment(QuadOut in [[stage_in]],
                                texture2d<float> before [[texture(1)]],
                                texture2d<float> pictureMask [[texture(2)]],
                                texture2d<float> paper [[texture(3)]],
+                               texture2d<float> film [[texture(4)]],
                                constant CanvasUniforms &u [[buffer(0)]])
 {
     // Below 100 % the image is minified: linear. At or above 100 % every
@@ -621,10 +645,28 @@ fragment float4 canvasFragment(QuadOut in [[stage_in]],
     // whose corners stick out of the W×H box, and clipping to that box would
     // cut them off. Output mode is the branch below, unchanged.
     float2 suv;
+    float3 carrier = ground;
+    float pictureWeight = 1.0;
+    bool dim = false;
     if (u.editingCrop != 0) {
+        if (u.previewCrop != 0) {
+            float2 q = (ouv - u.editBox.xy) / max(u.editBox.zw, float2(1e-8));
+            if (u.filmGate.z > 0) {
+                float2 f = u.filmGate.xy + q * u.filmGate.zw;
+                if (any(f < 0.0) || any(f > 1.0)) return float4(ground, 1);
+                if (u.turnGate != 0) f = float2(f.y, 1 - f.x);
+                carrier = film.sample(lin, f).rgb;
+                pictureWeight = pictureMask.sample(lin, f).r;
+                if (pictureWeight < 0.001) return float4(carrier, 1);
+            } else if (any(q < 0.0) || any(q > 1.0)) return float4(ground, 1);
+        }
         suv = editToSource(ouv, u);
-        if (suv.x < 0.0 || suv.y < 0.0 || suv.x > 1.0 || suv.y > 1.0) {
-            return float4(ground, 1);
+        dim = u.previewCrop == 0 && !insideCrop(suv, u.geometry);
+        if (any(suv < 0.0) || any(suv > 1.0)) return float4(carrier, 1);
+        float3 mapped = u.geometry.cropProjection * float3(suv, 1.0);
+        suv = mapped.xy / mapped.z;
+        if (mapped.z <= 0 || any(suv < 0.0) || any(suv > 1.0)) {
+            return float4(carrier * (1.0 - pictureWeight), 1);
         }
     } else {
         if (ouv.x < 0.0 || ouv.y < 0.0 || ouv.x > 1.0 || ouv.y > 1.0) {
@@ -669,9 +711,8 @@ fragment float4 canvasFragment(QuadOut in [[stage_in]],
         if (peak >= 1.0f) c = float3(1.0f, 0.16f, 0.10f);
         else if (peak <= 0.0f) c = float3(0.12f, 0.35f, 1.0f);
     }
-    if (u.editingCrop != 0 && u.geometry.active != 0 && !insideCrop(suv, u.geometry)) {
-        c = mix(c, ground, 0.6);
-    }
+    if (dim) c = mix(c, ground, u.cropShade);
+    if (pictureWeight < 1.0) c = mix(carrier, c, pictureWeight);
     if (u.paperPhotoRect.z > 0.0f) {
         float4 ink = paper.sample(lin, ouv);
         c = ink.rgb + c * (1.0f - ink.a);

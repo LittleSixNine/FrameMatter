@@ -345,16 +345,21 @@ enum AgentSchema {
             .init("geometry.flipH", .bool, "Flip horizontally."),
             .init("geometry.flipV", .bool, "Flip vertically."),
             .init("geometry.aspect", .choice(CropAspect.allCases.map(\.rawValue)), "The crop's aspect lock."),
-            .init("geometry.lockedRatio", .number(0.1...10), "The gate's ratio the crop is held to while Film Edge is on.",
-                  readOnly: "Set by Film Edge's format."),
+            .init("geometry.lockedRatio", .number(0.1...10), "The custom crop ratio or film gate ratio, before quarter turns.",
+                  readOnly: "Set in Crop or by the Film Edge format."),
             .init("geometry.intendedSize", .size, "The size a crop was last set to by hand.",
                   readOnly: "Kept by crop edits, as a drag keeps it."),
         ]
 
-        // --- decode: the RAW development before the film ---
+        // --- decode: the source image before the film ---
         f += [
-            .init("decode.perspective.vertical", .number(-30...30), "RAW-only perspective before film: vertical, degrees."),
-            .init("decode.perspective.horizontal", .number(-30...30), "RAW-only perspective before film: horizontal, degrees."),
+            .init("decode.perspective.vertical", .number(-30...30), "Single-photo vertical perspective in degrees before film."),
+            .init("decode.perspective.horizontal", .number(-30...30), "Single-photo horizontal perspective in degrees before film."),
+            .init("decode.perspective.aspect", .number(-100...100), "Change width-to-height ratio. +100 doubles it, -100 halves it."),
+            .init("decode.perspective.scale", .number(50...150), "Magnification in percent. Constrained framing uses at least 100%."),
+            .init("decode.perspective.offsetX", .number(-50...50), "Horizontal image shift in percent of width, positive right."),
+            .init("decode.perspective.offsetY", .number(-50...50), "Vertical image shift in percent of height, positive down."),
+            .init("decode.perspective.constrain", .bool, "Magnify automatically to avoid empty edges after perspective and shift."),
             .init("decode.rawInterpretation", .choice(DecodeSettings.RAWInterpretation.allCases.map(\.rawValue)),
                   "Versioned RAW shadow interpretation; independent of metering. Legacy preserves the original decoder behavior."),
             .init("decode.whiteBalance", .choice(DecodeSettings.WhiteBalance.allCases.map(\.rawValue)),
@@ -558,7 +563,7 @@ extension Session {
             throw AgentError.refused("\(want.params.filmStock) is a slide film; scanFilm must stay true.")
         }
         if has("decode.perspective"), !canCorrectPerspective, !want.decode.perspective.isNeutral {
-            throw AgentError.refused("Perspective correction requires a single decoded RAW frame.")
+            throw AgentError.refused("Perspective correction requires a single loaded photograph.")
         }
         if has("decode.lensCorrection"), want.decode.lensCorrection, !lensCorrectionEnabled {
             throw AgentError.refused(lensCorrectionReason)

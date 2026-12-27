@@ -277,11 +277,11 @@ Each visited page retains its scroll position and its sections use their existin
 | tab | controls |
 |---|---|
 | Presets | Searchable thumbnail presets, categories and favorites, selectable save scope, updates, batch application |
-| Pre-Dev | Simulate Capture switch, input balance, RAW controls, perspective, film format and optional tone mask. Simulation adds latitude, metering, film exposure, scene placement and scene curve. |
+| Pre-Dev | Simulate Capture switch, input balance, RAW controls, film format and optional tone mask. Simulation adds latitude, metering, film exposure, scene placement and scene curve. |
 | Film | Film and paper stocks, grain, enlarger |
 | Post-Dev | Global, shadow and highlight white balance, exposure (clipping warning, clarity, texture and single-frame vignette), HSL with point color, channel mixer, curves, colour wheels and strength, local masks when enabled |
 | Effects | Film edge, light leaks, date back, scratches, dust and aging textures |
-| Crop | Crop, straighten, rotate and flip for a single frame, or placement and pair controls on a half-frame pair |
+| Crop | Framing, rotation, flips, perspective, automatic and guided alignment, composition aids and gate preview for one photo, or placement and pair controls on a half-frame pair |
 
 When the photo outgrows the canvas, its navigator appears in the upper left. Returning to fit or below fit fades it out.
 
@@ -292,7 +292,7 @@ Costs, precisely:
 | Camera Temperature · Tint · Lens Correction | a re-decode (`CIRAWFilter`), then a render |
 | other film, print and Pre-Dev parameters | a `params_delta` and a render |
 | Post-Dev | one draw |
-| Crop · Straighten · turns · flips | one draw — geometry sits **after** the engine; `Exporter` applies it to the returned print |
+| Crop · Straighten · turns · flips | One draw per edit. Confirming a film gate or a cropped date back rebuilds the negative. Otherwise the exporter applies geometry to the print. |
 | Original (⎵ held) | one draw — shows the decode instead of the print |
 
 - **Film Format is not metadata.** Format, side and length become one number
@@ -368,17 +368,23 @@ Older sidecars without HSL load neutral. The Post-Dev clipboard group copies
 the complete grade and is included in a fresh selection. Shared CLI/MCP
 schema exposes all 24 values; undo/redo restores the grade without a film render.
 
-Single RAW perspective belongs to the decode (`decode.perspective`, vertical and
-horizontal, ±30 degrees). Both the scene-linear and original-display images use
-the same centred projective correction, preserving the source dimensions, before
-any film or film-edge crop. Existing post-print geometry is unchanged. A zero
-correction returns the original image object; older edits load zero. Decode and
-print identities include the correction. Cache-only encoding omits the field at zero, preserving historical display and
-ordinary-print keys byte for byte; sidecars and MCP still expose both default axes.
-Pairs explicitly zero perspective for composition/cache identity while retaining
-the source/hole's saved setting. An opt-in RAW Perspective clipboard group skips
-non-RAW/pair targets. CLI/MCP reject a non-neutral correction outside a decoded
-single RAW before applying any part of the patch.
+The Crop inspector edits perspective for single RAW and ordinary photos.
+`decode.perspective` holds both tilt angles, aspect, scale, shifts and the fill
+constraint in upright source coordinates (API-SPEC §22). The sliders follow
+quarter turns and reflections on screen. Both the scene-linear and original-display
+images use the same correction at the source dimensions before any film cut.
+Neutral mappings skip resampling and preserve historical cache keys. Earlier
+two-angle edits default to constrained fill. Pairs ignore perspective while
+retaining each source's settings. Clipboard and presets can opt into
+perspective independently of RAW interpretation and lens correction.
+
+`CropWorkspace` holds one photo's geometry and perspective draft. The canvas
+and pointer use the same oriented edit space. The draft samples the inverse
+projection in Metal, including the histogram. An uncut, uncorrected print can
+keep its grade. A film cut or a changed prior correction needs an uncut decode.
+The analysis runs off the main actor and discards results after further edits.
+Return commits both fields in one history step. Escape abandons them. Changing
+photos or entering export finishes the current draft first.
 
 ### 7.3 Resolution: two states, not a ladder
 
@@ -474,7 +480,7 @@ request. Detection errors fail the develop; successful `[]` is legitimate no-fac
 evidence. Face brightness, eligibility and primary selection remain in the engine.
 
 The host detects in the same source domain as its actual linear `EngineFrame`,
-after RAW perspective and any crop/turn/flip baked into a film/date frame.
+after perspective correction and any crop/turn/flip baked into a film/date frame.
 Ordinary post-print crop/rotation remains downstream. Adaptive pair meters use each independently framed source's linear/display
 recipes before pair placement, at the source's framed dimensions. The ordinary
 engine meter performs its own 1600-pixel downscale, independently of Vision's
@@ -560,11 +566,12 @@ the navigator broke while every suite was green (§9).
 | canvas | the output: geometry applied at draw | `Renderer` |
 | navigator | the cropped, turned frame only — it is a map of the canvas | the thumbnail through `Geometry.outputToSourceTransform` |
 | filmstrip, export strip, export grid | the **whole** photograph, the outside of the crop under an 82 % mask, turned and flipped (Capture One's behaviour) | `CropMaskedThumbnail`, with `Session.thumbnailGeometry(for:)`: the live geometry for the open frame, the saved one for the rest |
-| histogram | **known defect:** counts the uncropped print — `encodeHistogram` reads the Layer 2 texture before geometry | pinned by `SurfaceAgreementTests` |
+| histogram | The selected crop, with any draft projection applied | `encodeHistogram`, pinned by `SurfaceAgreementTests` |
 | exported file, agent preview | the output, via `Exporter.filePixels` | pinned by `SurfaceAgreementTests` |
 
-`ThumbnailCache` holds the **uncropped** print thumbnail on purpose; each
-surface applies the geometry itself.
+`ThumbnailCache` holds a print thumbnail. If the film gate or date already
+cut that print, the filmstrip uses identity geometry, including during editing.
+Other prints carry the full frame and each surface applies its own geometry.
 
 ### 7.8 Export
 
@@ -663,7 +670,10 @@ gate; cinema-specific formats and full-width exposure keep their existing gates.
   is the one question ("is the engine's frame cut?"), `Session.canvasGeometry`
   is the identity while the film shows, and the crop tool frames the decode
   over the film print (`filmEdgeFraming`). The date alone, under a crop, a turn
-  or a flip, cuts the frame the same way.
+  or a flip, cuts the frame the same way. A live or full print arriving while
+  editing cannot replace the original photo dimensions. The optional film
+  preview places the draft under the engine's gate and picture mask. In-frame
+  date text is a placement guide. The engine exposes the final date on commit.
 - **Formats** are the engine's table (`overscan.cpp` `kFormats`): 135, 135
   half, XPan, 645, 6×6, 6×7, 6×8, 6×9, 6×12, 6×17. The gate's shape, the edge
   print and the frame number are per stock, measured on the owner's strips;

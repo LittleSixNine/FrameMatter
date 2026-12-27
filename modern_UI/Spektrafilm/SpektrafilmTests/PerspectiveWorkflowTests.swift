@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 LittleSixNine
 // SPDX-License-Identifier: GPL-3.0-or-later
 import CryptoKit
+import CoreGraphics
 import ImageIO
 import XCTest
 
@@ -11,6 +12,127 @@ final class PerspectiveWorkflowTests: XCTestCase {
         while !condition(),Date()<end { try await Task.sleep(for:.milliseconds(50)) }
         guard condition() else { XCTFail("workflow wait timed out"); throw NSError(domain:"PerspectiveWorkflow",code:1) }
     }
+
+    /// A split JPEG makes a projected seam easy to check against the source.
+    /// Test the draft, committed canvas and TIFF through their own draw paths.
+    func testJPEGProjectedDraftMatchesCommittedCanvasAndExport() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "jpeg-crop-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let previous = Sidecar.storeDirectory
+        Sidecar.useStore(at: root.appending(path: "sidecars"))
+        defer { Sidecar.useStore(at: previous); try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "halves.jpg")
+        let rgb = CGColorSpaceCreateDeviceRGB()
+        let card = try XCTUnwrap(CGContext(data: nil, width: 480, height: 320, bitsPerComponent: 8, bytesPerRow: 480 * 4,
+                                          space: rgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        card.setFillColor(gray: 0, alpha: 1)
+        card.fill(CGRect(x: 0, y: 0, width: 480, height: 320))
+        card.setFillColor(gray: 1, alpha: 1)
+        card.fill(CGRect(x: 0, y: 0, width: 240, height: 320))
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(source as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, try XCTUnwrap(card.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+        var saved = Sidecar.newPhoto
+        saved.noFilm = true
+        saved.params.grainActive = false
+        saved.params.glareActive = false
+        try saved.save(for: source)
+        let defaultsName = "jpeg-crop-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = Session(diagnostics: Diagnostics(defaults: defaults),
+                              diskCache: try DiskCacheStore(root: root.appending(path: "cache")), clipboardDefaults: defaults)
+        let renderer = session.renderer
+        session.open(urls: [source])
+        try await wait { session.decoded != nil && renderer.original != nil }
+        XCTAssertTrue(session.canCorrectPerspective)
+        let size = try XCTUnwrap(session.decoded?.pixelSize)
+        let p = RawPerspective(vertical: 18, horizontal: -12, aspect: 13, scale: 110, offsetX: 12, offsetY: -5)
+        var g = Geometry()
+        g.crop = CropRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        g = g.straightened(to: 7, in: size).turned(by: 1)
+        g.flipV = true
+        let output = g.outputSize(for: size)
+        renderer.viewport.backingScale = 1
+        renderer.viewport.resize(viewport: output)
+        session.showInspector(.crop)
+        session.editPerspective = p
+        session.geometry = g
+        XCTAssertTrue(session.sidecar.decode.perspective.isNeutral)
+        XCTAssertTrue(session.sidecar.geometry.isIdentity)
+        session.previewCrop(true)
+        XCTAssertTrue(renderer.fitRotatedPhoto(margin: 0))
+        let draft = try XCTUnwrap(renderer.renderOffscreen(size: output, backingScale: 1)?.makeCGImage())
+        session.commitCrop()
+        let developed = await session.ensureDeveloped()
+        let sid = try XCTUnwrap(developed)
+        try await wait { !session.busy && !session.scheduler.pending && session.canvasIsSettled }
+        XCTAssertTrue(session.flushSave())
+        XCTAssertEqual(Sidecar.load(for: source)?.decode.perspective, p)
+        XCTAssertEqual(Sidecar.load(for: source)?.geometry, g)
+        renderer.viewport.resize(viewport: output)
+        renderer.viewport.fit()
+        let canvas = try XCTUnwrap(renderer.renderOffscreen(size: output, backingScale: 1)?.makeCGImage())
+        var recipe = ExportRecipe()
+        recipe.format = .tiff
+        recipe.colorSpace = .builtIn(CGColorSpace.rommrgb as String)
+        recipe.folder = .fixed(path: root.appending(path: "out").path)
+        recipe.subfolder = ""
+        let context = NamingRule.Context(originalName: "halves", filmStock: session.params.filmStock,
+                                         printStock: session.params.printStock, pixelSize: output, counter: 1, date: Date())
+        let result = try await Exporter.export(session: session, recipe: recipe, context: context, sessionID: sid)
+        guard case .wrote(let files, _, _) = result else { return XCTFail("missing TIFF") }
+        let file = try XCTUnwrap(files.first)
+        let src = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
+        let written = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        let map = p.map(in: size)
+        for (name, image) in [("draft", draft), ("canvas", canvas), ("TIFF", written)] {
+            let w = image.width, h = image.height
+            XCTAssertEqual(CGSize(width: w, height: h), output)
+            let bitmap = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 4 * w,
+                                                 space: rgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            bitmap.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let bytes = try XCTUnwrap(bitmap.data).assumingMemoryBound(to: UInt8.self)
+            var bright = 0, dark = 0, moved = 0
+            for y in stride(from: 10, to: h, by: 17) {
+                for x in stride(from: 10, to: w, by: 19) {
+                    let uv = CGPoint(x: (Double(x) + 0.5) / output.width, y: (Double(y) + 0.5) / output.height)
+                    let corrected = g.sourcePoint(forOutput: uv, imageSize: size)
+                    let flat = map.source(CGPoint(x: corrected.x * size.width, y: corrected.y * size.height))
+                    guard abs(flat.x - size.width / 2) > 5 else { continue }
+                    let expected = flat.x < size.width / 2
+                    if expected { bright += 1 } else { dark += 1 }
+                    if expected != (corrected.x < 0.5) { moved += 1 }
+                    XCTAssertEqual(bytes[(y * w + x) * 4] > 128, expected, "\(name) sample \(x), \(y)")
+                }
+            }
+            XCTAssertGreaterThan(min(bright, dark, moved), 5, name)
+        }
+        session.showInspector(.crop)
+        session.editPerspective = .init()
+        session.geometry = .default
+        session.cancelCrop()
+        XCTAssertEqual(session.geometry, g)
+        XCTAssertEqual(session.decode.perspective, p)
+        session.undo()
+        XCTAssertTrue(session.geometry.isIdentity)
+        XCTAssertTrue(session.decode.perspective.isNeutral)
+        session.redo()
+        XCTAssertEqual(session.geometry, g)
+        XCTAssertEqual(session.decode.perspective, p)
+        let other = root.appending(path: "other.jpg")
+        try FileManager.default.copyItem(at: source, to: other)
+        session.showInspector(.crop)
+        session.geometry.flipH.toggle()
+        let last = session.geometry
+        session.select(other)
+        XCTAssertNil(session.cropVisit)
+        XCTAssertFalse(session.canUndo)
+        XCTAssertEqual(Sidecar.load(for: source)?.geometry, last)
+        XCTAssertTrue(session.geometry.isIdentity)
+        XCTAssertTrue(session.decode.perspective.isNeutral)
+    }
+
     func testRealRAWPreFilmCorrectionCropAndUnwarpedFilmCanvas() async throws {
         guard let raw=ProcessInfo.processInfo.environment["FRAMEMATTER_TEST_RAW"] else { throw XCTSkip("opt-in real RAW path required") }
         let root=FileManager.default.temporaryDirectory.appending(path:"perspective-raw-\(UUID())")

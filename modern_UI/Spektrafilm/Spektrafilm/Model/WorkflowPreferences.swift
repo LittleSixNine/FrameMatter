@@ -120,7 +120,8 @@ extension WorkflowOptions.Edit {
             if stock.isPositive { photo.params.scanFilm = true }
         }
         if let preset, let selected = presets.first(where: { $0.id == preset }) {
-            photo = selected.applied(to: photo, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
+            photo = selected.applied(to: photo, perspectiveAllowed: !HalfFramePair.isPair(url),
+                                     rawAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
             photo.state = .stale
         } else if film != FilmParams.default.filmStock || !paper.isEmpty {
             photo.state = .stale

@@ -133,7 +133,7 @@ enum ClipboardGroup: String, CaseIterable, Codable, Sendable, Identifiable {
         case .scenePlacement: L(.clipScenePlacement)
         case .masks: L(.clipMasks)
         case .rawInterpretation: L("RAW Interpretation", zh: "RAW 解释")
-        case .perspective: L("RAW Perspective", zh: "RAW 透视")
+        case .perspective: L("Perspective", zh: "透视校正")
         case .postDev: L("Post-Dev", zh: "后期调色")
         }
     }
@@ -148,7 +148,7 @@ enum ClipboardGroup: String, CaseIterable, Codable, Sendable, Identifiable {
         case .scenePlacement: L(.clipScenePlacementHelp)
         case .masks: L(.clipMasksHelp)
         case .rawInterpretation: L("Copy the RAW shadow interpretation to RAW targets only.", zh: "仅向 RAW 目标复制阴影解释版本。")
-        case .perspective: L("Copy both perspective axes to single RAW targets only.", zh: "仅向单张 RAW 复制两个透视轴。")
+        case .perspective: L("Copy perspective and framing adjustments to single photos.", zh: "向单张照片复制透视、变形、缩放和位移设置。")
         case .postDev: L("Copy the complete post-print grade, including HSL, vibrance and channel mixing.", zh: "复制完整的成片后调色，包括 HSL、自然饱和度和通道混合。")
         }
     }
@@ -162,10 +162,12 @@ struct SettingsClip: Equatable, Sendable {
     var sourceName: String
 
     /// `target` with this clip's groups written into it, and nothing else.
-    func applied(to target: Sidecar, perspectiveAllowed: Bool = true) -> Sidecar {
+    func applied(to target: Sidecar, perspectiveAllowed: Bool = true, rawAllowed: Bool? = nil) -> Sidecar {
         var out = target
         let s = settings
-        if perspectiveAllowed && groups.contains(.rawInterpretation) { out.decode.rawInterpretation = s.decode.rawInterpretation }
+        if (rawAllowed ?? perspectiveAllowed) && groups.contains(.rawInterpretation) {
+            out.decode.rawInterpretation = s.decode.rawInterpretation
+        }
         if perspectiveAllowed && groups.contains(.perspective) { out.decode.perspective = s.decode.perspective }
         if groups.contains(.postDev) { out.adjustments = s.adjustments }
         if groups.contains(.filmAndPaper) {
@@ -252,15 +254,17 @@ struct SettingsClip: Equatable, Sendable {
 
 // Shared order for the inspector and the preset editor. Only PresetItem IDs are persisted.
 enum PresetSection: String, CaseIterable, Identifiable {
-    case mode, manualInput, inputLatitude, perspective, filmFormat, scenePlacement, sceneCurve
+    case mode, manualInput, inputLatitude, filmFormat, scenePlacement, sceneCurve
     case film, print, grain, enlarger
     case wb2, exposure2, hsl, channelMixer, curve, colorbalance
     case diffusion, doubleExposure, filmEdge, paperBorder, lightLeaks, dateBack, scratches
+    case perspective
     var id: Self { self }
 
     var tab: ParametersTab {
         switch self {
-        case .mode, .manualInput, .inputLatitude, .perspective, .filmFormat, .scenePlacement, .sceneCurve: .preDev
+        case .mode, .manualInput, .inputLatitude, .filmFormat, .scenePlacement, .sceneCurve: .preDev
+        case .perspective: .crop
         case .film, .print, .grain, .enlarger: .film
         case .wb2, .exposure2, .hsl, .channelMixer, .curve, .colorbalance: .postDev
         case .diffusion, .doubleExposure, .filmEdge, .paperBorder, .lightLeaks, .dateBack, .scratches: .effects
@@ -454,9 +458,12 @@ struct DevelopPreset: Identifiable, Codable {
         self.items = items
     }
 
-    func applied(to target: Sidecar, perspectiveAllowed: Bool = true) -> Sidecar {
-        if let items { return applyItems(items, to: target, rawAllowed: perspectiveAllowed) }
-        var result = clip.applied(to: target, perspectiveAllowed: perspectiveAllowed)
+    func applied(to target: Sidecar, perspectiveAllowed: Bool = true, rawAllowed: Bool? = nil) -> Sidecar {
+        if let items {
+            return applyItems(items, to: target, perspectiveAllowed: perspectiveAllowed,
+                              rawAllowed: rawAllowed ?? perspectiveAllowed)
+        }
+        var result = clip.applied(to: target, perspectiveAllowed: perspectiveAllowed, rawAllowed: rawAllowed)
         if includesEffects == false { result.params.diffusion = target.params.diffusion }
         if includesEffects == true {
             result.params.diffusion = settings.params.diffusion
@@ -497,6 +504,8 @@ extension DevelopPreset {
             result.insert(.filters)
         }
         if groups.contains(.scenePlacement) { result.formUnion([.placement, .sceneCurve]) }
+        if groups.contains(.perspective) { result.insert(.perspective) }
+        if groups.contains(.rawInterpretation) { result.insert(.rawInput) }
         if includesEffects == true {
             result.formUnion([.diffusion, .edge, .edgeDetails, .leaks, .aging, .scratches])
         } else if includesEffects == nil && groups.contains(.filmEffects) {
@@ -523,7 +532,7 @@ extension DevelopPreset {
         return edge
     }
 
-    private func applyItems(_ items: Set<PresetItem>, to target: Sidecar, rawAllowed: Bool) -> Sidecar {
+    private func applyItems(_ items: Set<PresetItem>, to target: Sidecar, perspectiveAllowed: Bool, rawAllowed: Bool) -> Sidecar {
         let s = settings
         var out = target
         // Apply framing first so a simultaneous edge-off item cannot hide
@@ -532,7 +541,7 @@ extension DevelopPreset {
         for item in items {
             switch item {
             case .perspective:
-                if rawAllowed { out.decode.perspective = s.decode.perspective }
+                if perspectiveAllowed { out.decode.perspective = s.decode.perspective }
             case .rawInput:
                 if rawAllowed { out.decode.rawInterpretation = s.decode.rawInterpretation }
             case .lensCorrection:

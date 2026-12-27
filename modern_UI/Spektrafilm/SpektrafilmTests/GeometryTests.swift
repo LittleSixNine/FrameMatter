@@ -13,6 +13,54 @@
 import XCTest
 
 final class GeometryTests: XCTestCase {
+    func testCropPerspectiveControlsFollowDisplayedAxes() {
+        let draft = RawPerspective(vertical: 14, horizontal: -9, aspect: 33, scale: 115, offsetX: 1, offsetY: 2)
+        for turns in 0..<4 {
+            for h in [true, false] {
+                for v in [true, false] {
+                    var g = Geometry.default
+                    g.quarterTurns = turns
+                    g.flipH = h
+                    g.flipV = v
+                    let displayed = draft.oriented(by: g)
+                    XCTAssertEqual(displayed.oriented(by: g, inverse: true), draft)
+                    XCTAssertEqual(abs(displayed.vertical), turns % 2 == 0 ? 14 : 9)
+                    let from = g.orient(.zero), to = g.orient(CGPoint(x: 1, y: 2))
+                    XCTAssertEqual(displayed.offsetX, to.x - from.x)
+                    XCTAssertEqual(displayed.offsetY, to.y - from.y)
+                }
+            }
+        }
+    }
+
+    func testEditRectangleMatchesOutputForEveryOrientation() {
+        for k in 0..<4 {
+            for flags in 0..<4 {
+                var g = Geometry(crop: CropRect(x: 0.12, y: 0.23, width: 0.46, height: 0.42),
+                                 angle: 26.6, quarterTurns: k, flipH: flags & 1 != 0, flipV: flags & 2 != 0)
+                g = g.fitted(in: size)
+                let pivot = CGPoint(x: 0.31, y: 0.58)
+                let e = g.corners(in: size).map { g.editPoint(forSource: $0, pivot: pivot, imageSize: size) }
+                let xs = e.map(\.x), ys = e.map(\.y)
+                let p = CGPoint(x: 0.15, y: 0.23)
+                let query = CGPoint(x: xs.min()! + p.x * (xs.max()! - xs.min()!),
+                                    y: ys.min()! + p.y * (ys.max()! - ys.min()!))
+                let a = g.sourcePoint(forEdit: query, pivot: pivot, imageSize: size)
+                let b = g.sourcePoint(forOutput: p, imageSize: size)
+                XCTAssertEqual(a.x, b.x, accuracy: 1e-9)
+                XCTAssertEqual(a.y, b.y, accuracy: 1e-9)
+            }
+        }
+    }
+
+    func testRightTurnAfterMirrorTurnsClockwiseOnScreen() {
+        let g = Geometry(flipH: true)
+        let p = CGPoint(x: 0.25, y: 0.12)
+        let old = g.outputPoint(forSource: p, imageSize: size)
+        let next = g.turned(by: 1).outputPoint(forSource: p, imageSize: size)
+        XCTAssertEqual(next.x, 1 - old.y, accuracy: 1e-9)
+        XCTAssertEqual(next.y, old.x, accuracy: 1e-9)
+    }
 
     /// A 45 MP frame, 3:2. The rotation is rigid in *pixels*, so a
     /// non-square frame is the only honest test subject: on a square one

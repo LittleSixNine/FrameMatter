@@ -471,7 +471,9 @@ extension Session {
     var filmEdgeShowsFilm: Bool { params.cutsFrame && tool != .crop && !sidecar.noFilm }
 
     /// True while the crop tool frames a picture the engine is handed cut.
-    var filmEdgeFraming: Bool { params.cutsFrame && tool == .crop }
+    var filmEdgeFraming: Bool {
+        tool == .crop && (params.cutsFrame || (geometryIsInTheNegative && !geometry.isIdentity))
+    }
 
     /// True when a change of geometry is a change of the negative: the frame
     /// is cut before the engine, or would be once the geometry is not the
@@ -488,7 +490,7 @@ extension Session {
     var printGeometry: Geometry { params.cutsFrame && !sidecar.noFilm ? .default : geometry }
 
     /// The crop the engine's frame is cut with, or nil for the whole decode.
-    var filmEdgeCut: Geometry? { params.cutsFrame ? geometry : nil }
+    var filmEdgeCut: Geometry? { params.cutsFrame ? sidecar.geometry : nil }
 
     /// The framing key the engine's frame must have been cut with for the
     /// session it holds to still be this frame (nil: the whole decode).

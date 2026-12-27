@@ -155,7 +155,7 @@ struct RightPanel: View {
                 guard session.simulatesCapture else { continue }
                 view = AnyView(CameraSection(session: session))
             case .perspective:
-                view = AnyView(PerspectiveSection(session: session))
+                continue // Framing and perspective share the single-photo crop workspace.
             case .filmFormat:
                 view = AnyView(FilmFormatSection(session: session))
             case .scenePlacement:
@@ -208,6 +208,8 @@ struct RightPanel: View {
                 s.append((PairSection.key, AnyView(PairSection(session: session))))
             } else {
                 s.append(("crop", AnyView(CropSection(session: session))))
+                s.append(("perspective", AnyView(PerspectiveSection(session: session))))
+                s.append(("cropAssist", AnyView(CropAssistSection(session: session))))
             }
         }
         return s

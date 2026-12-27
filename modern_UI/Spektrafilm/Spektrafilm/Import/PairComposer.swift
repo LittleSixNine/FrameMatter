@@ -25,7 +25,7 @@ import Foundation
 import ImageIO
 
 enum PairComposer {
-    /// Perspective is a single-RAW edit. Keep it saved on the source/hole, but never bake it into a pair.
+    /// Perspective is a single-photo edit. Keep it saved on the source/hole, but never bake it into a pair.
     static func decodeSettings(for hole: HalfFramePair.Hole) -> DecodeSettings {
         var settings = hole.decode
         settings.perspective = RawPerspective()

@@ -31,6 +31,7 @@ import Foundation
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
+import simd
 
 @MainActor
 @Observable
@@ -243,7 +244,10 @@ final class Session: CanvasHost {
         }
     }
 
-    var canCorrectPerspective: Bool { pair == nil && decoded?.isRAW == true }
+    var canCorrectPerspective: Bool { pair == nil && selection != nil && nativeSourceSize != nil }
+    var canApplyRAW: Bool {
+        pair == nil && (decoded?.isRAW ?? ImageDecoder.rawExtensions.contains(selection?.pathExtension.lowercased() ?? ""))
+    }
 
     var decode: DecodeSettings {
         get {
@@ -266,8 +270,18 @@ final class Session: CanvasHost {
     /// through `Geometry`'s own fitted-by-construction methods, so nothing
     /// assigned here can put a corner outside the frame.
     var geometry: Geometry {
-        get { sidecar.geometry }
-        set { guard newValue != sidecar.geometry else { return }
+        get { cropVisit?.geometry ?? sidecar.geometry }
+        set {
+              if let visit = cropVisit {
+                  guard visit.url == selection, visit.geometry != newValue else { return }
+                  let wasFraming = filmEdgeFraming
+                  visit.geometry = filmEdgeHoldsFrame && newValue.lockedRatio == nil
+                    ? Self.gateFramed(newValue, format: params.filmEdge, imageSize: sourceImageSize) : newValue
+                  renderer.geometry = visit.geometry
+                  if filmEdgeFraming != wasFraming { syncFilmEdgeFraming(); updateCropProjection() }
+                  return
+              }
+              guard newValue != sidecar.geometry else { return }
               pushUndo()
               sidecar.geometry = newValue
               // Before the canvas is told: whether the engine's frame is cut
@@ -305,7 +319,7 @@ final class Session: CanvasHost {
     /// canvas, which the geometry knows nothing about: the crop is still the
     /// photograph's, so it is measured against the photograph.
     var sourceImageSize: CGSize {
-        if filmEdgeShowsFilm, let native = nativeSourceSize { return native }
+        if tool == .crop || filmEdgeShowsFilm, let native = nativeSourceSize { return native }
         return renderer.sourceSize ?? .zero
     }
 
@@ -525,31 +539,80 @@ final class Session: CanvasHost {
             // A pair has no crop: the tool's button and key are its placement
             // mode, where each picture is moved under its own hole.
             if tool == .crop, pair != nil { tool = oldValue; togglePairPlacing(); return }
-            // Entering the crop tool shows the whole frame; leaving it fits
-            // the crop. The renderer does both from this one flag.
             if oldValue == .crop, inspectorTab == .crop, !rightCollapsed {
                 inspectorTab = previousInspectorTab
             }
-            renderer.editingCrop = tool == .crop
-            // Entering the tool pivots on the crop's centre without moving
-            // anything, so no viewport change announces it — take the mirror
-            // straight from the renderer.
-            cropPivot = renderer.cropPivot
-            // What Esc goes back to. Taken on the way *in*, so a crop the user
-            // spent a minute on is not lost by leaving the tool with the
-            // mouse and coming back — only Esc discards, and only back to
-            // where this session of the tool started.
-            cropEntryGeometry = tool == .crop ? geometry : nil
-            // With a film edge, or the date alone, the crop tool frames the
-            // picture over the undeveloped decode, and leaving it develops
-            // the framing.
-            if geometryIsInTheNegative {
-                syncFilmEdgeFraming()
-                if oldValue == .crop { requestPrint(); markStale() }
+            if tool == .crop {
+                comparing = false
+                curvePickerActive = false
+                wbPickerActive = false
+                endPointPreview()
+                cropVisit = CropWorkspace(url: selection, geometry: sidecar.geometry,
+                                          perspective: sidecar.decode.perspective)
+                renderer.cropPhotoSize = nativeSourceSize
+                renderer.geometry = geometry
+                renderer.editingCrop = true
+                cropPivot = renderer.cropPivot
+                if geometryIsInTheNegative { syncFilmEdgeFraming() }
+                updateCropProjection()
+                refreshCropGate()
+            } else if oldValue == .crop {
+                finishCropVisit()
             }
             renderer.needsDraw?()
         }
     }
+
+    private(set) var cropVisit: CropWorkspace?
+    var cropGrid: CropGrid = .thirds
+    var cropShade: Double = 60 { didSet { renderer.cropShade = Float(cropShade / 100) } }
+    private var discardCrop = false
+
+    private func finishCropVisit() {
+        let visit = cropVisit
+        let apply = !discardCrop && visit?.url == selection
+        discardCrop = false
+        visit?.stop()
+        cropVisit = nil
+        straightenPreview = nil
+        renderer.editingCrop = false
+        renderer.cropLocked = false
+        renderer.cropResult = false
+        renderer.cropGate = nil
+        renderer.cropInput = nil
+        renderer.cropProjection = matrix_identity_float3x3
+        renderer.cropPhotoSize = nil
+        let changed = apply && visit?.geometry != sidecar.geometry
+        let projectionChanged = apply && visit?.perspective != sidecar.decode.perspective
+        if let visit, changed || projectionChanged {
+            lastUndoAt = .distantPast
+            pushUndo()
+            sidecar.geometry = visit.geometry
+            sidecar.decode.perspective = visit.perspective
+            resolveFilmEdge()
+            if (params.cropScaleOverride ?? Self.recalculateEffectsAfterCrop) && !params.filmEdge.effective {
+                recomputeFilmFormat(beforeOpen: true)
+            }
+            lastUndoAt = .distantPast
+            scheduleSave()
+        }
+        renderer.geometry = canvasGeometry
+        if geometryIsInTheNegative { syncFilmEdgeFraming() }
+        if projectionChanged {
+            // As with other input edits, a photo still showing its decode
+            // stays in that mode. Reopen re-develops existing prints.
+            markStale()
+            scheduleReopen()
+        } else if changed {
+            if geometryIsInTheNegative || params.filmFormatMM != scheduler.sent.filmFormatMM {
+                requestPrint()
+                markStale()
+            } else if params != scheduler.sent && params.delta(from: scheduler.sent).delta.isEmpty {
+                scheduler.request(params)
+            }
+        }
+    }
+
     /// Show what the crop tool frames under a film edge or the date: the
     /// undeveloped decode while framing, the film canvas otherwise, with the
     /// viewport expressed against whichever it is.
@@ -564,34 +627,19 @@ final class Session: CanvasHost {
         // shape; in the tool the view is locked to the whole photograph.
         renderer.fitRotatedPhoto()
     }
-    /// The crop as it was when the crop tool was entered. See `cancelCrop`.
-    private var cropEntryGeometry: Geometry?
-
-    /// Zoom and pan are the crop tool's business while it is up: the view
-    /// there is fitted to the whole (turned) photograph and the user cannot
-    /// move it — see `Renderer.fitRotatedPhoto`. Every control that would
-    /// move it is disabled and greyed rather than left to no-op, so the
-    /// toolbar says why nothing happens.
     var zoomLocked: Bool { tool == .crop }
 
-    /// Return: keep what is on screen and leave the tool.
     func commitCrop() {
         guard tool == .crop else { return }
-        cropEntryGeometry = nil
         tool = .select
     }
 
-    /// Esc: put the crop back to where the tool was entered and leave.
-    ///
-    /// Not an undo step of its own — `geometry`'s setter already pushes one —
-    /// so ⌘Z after an Esc reaches the edit before the crop, which is what
-    /// "cancel" is supposed to have left behind.
     func cancelCrop() {
         guard tool == .crop else { return }
-        if let g = cropEntryGeometry, g != geometry { geometry = g }
-        cropEntryGeometry = nil
+        discardCrop = true
         tool = .select
     }
+
     /// An observable mirror of the renderer's viewport, so `CropOverlay` can
     /// draw handles in view coordinates. The renderer is not `@Observable`
     /// and should not become so — it is touched per draw.
@@ -781,13 +829,13 @@ final class Session: CanvasHost {
     /// frame on the canvas, so a crop drag shows in the strip as it happens,
     /// and the saved one for every other.
     func thumbnailGeometry(for url: URL) -> Geometry {
-        url == selection ? canvasGeometry
+        url == selection ? (params.cutsFrame && !noFilm ? .default : canvasGeometry)
             : (filmEdgeThumbnails.contains(url) ? .default : (savedGeometry[url] ?? .default))
     }
     var lastRenderMs: Double = 0
     private var statusBase: String?
     var stockWarning: String?
-    var showExport = false
+    var showExport = false { willSet { if newValue { commitCrop() } } }
 
     // MARK: - colour
 
@@ -1248,7 +1296,14 @@ final class Session: CanvasHost {
     private(set) var nativeOriginalInFlight = false
     private var nativeOriginalToken = 0
     private var decodedGeneration = 0
-    private var displaySourceSize: CGSize?
+    private var displaySourceSize: CGSize? {
+        didSet {
+            if tool == .crop, let displaySourceSize {
+                renderer.cropPhotoSize = displaySourceSize
+                updateCropProjection()
+            }
+        }
+    }
     /// Testable counters for the two paths Q5 separates. A display-cache hit
     /// must leave `decodeCount` unchanged.
     private(set) var displayCacheHitCount = 0
@@ -1615,6 +1670,8 @@ final class Session: CanvasHost {
     /// where it went, because it is also what `remove(_:)` calls when the
     /// open frame is the one dropped.
     private func unloadSelection() {
+        cancelCrop()
+        clearFrameHistory()
         cancelBalanceMeasurement()
         if let selection { enqueuePrintWriteback(for: selection) }
         selection = nil
@@ -1749,11 +1806,6 @@ final class Session: CanvasHost {
                 ?? visible.prefix(start).last { !removing.contains($0) }
             guard flushSave() || projects == nil else { return }
             unloadSelection()
-            undoStack.removeAll()
-            undoPairs.removeAll()
-            redoStack.removeAll()
-            redoPairs.removeAll()
-            redoURL = nil
             activeDevelopPresetID = nil
         }
         frames.removeAll { removing.contains($0.id) }
@@ -1864,10 +1916,12 @@ final class Session: CanvasHost {
         catch { projects?.message = error.localizedDescription; return }
         guard url != selection || decoded == nil else { return }
         let sameFrame = url == selection
+        if !sameFrame { commitCrop() }
         guard flushSave() || projects == nil else { return }
         let saved = projects == nil || sameFrame ? loadEdit(for: url) : checked
         renderer.store.dropIdleScratch()
         if let leaving = selection, leaving != url {
+            clearFrameHistory()
             enqueuePrintWriteback(for: leaving)
             renderer.store.dropFullRender()
         }
@@ -3016,6 +3070,7 @@ final class Session: CanvasHost {
         presentedLatitudeExposure = scheduler.sent.simulateCapture ? scheduler.sent.exposureCompensationEV : nil
         renderer.exposurePreviewRequiresMask = scheduler.sent.filmEdge.effective
         renderer.exposurePreviewMask = outcome.pictureMask
+        if tool == .crop { refreshCropGate() }
         let finishingExposure = latitude.pendingExposure != nil && latitude.pendingExposure == presentedLatitudeExposure
         if latitude.pendingExposure == presentedLatitudeExposure {
             latitude.pendingExposure = nil
@@ -3590,7 +3645,7 @@ final class Session: CanvasHost {
         else if wbPickerActive {
             wbPickerActive = false
             // The pointer belongs to the cropped/turned output. The linear
-            // decode already includes RAW perspective, but no canvas geometry.
+            // The decode includes perspective correction but no canvas geometry.
             let source = canvasGeometry.sourcePoint(forOutput: n, imageSize: sourceImageSize)
             measureInputBalance(at: source)
         }
@@ -4441,6 +4496,7 @@ final class Session: CanvasHost {
             )
             renderer.exposurePreviewMask = outcome.pictureMask
             renderer.setFullRender(tex)
+            if tool == .crop { refreshCropGate() }
             // The canvas is the frame at its own resolution now, which is the
             // whole point: nothing on screen is interpolated any more.
             previewSoft = false
@@ -4455,6 +4511,16 @@ final class Session: CanvasHost {
 
     // MARK: - editing history, clipboard, service
 
+    /// A history snapshot is a complete edit for exactly one photo.
+    private func clearFrameHistory() {
+        undoStack.removeAll()
+        undoPairs.removeAll()
+        redoStack.removeAll()
+        redoPairs.removeAll()
+        redoURL = nil
+        lastUndoAt = .distantPast
+    }
+
     /// Snapshot before a mutation, coalesced. A slider drag sets its value
     /// dozens of times and only the state before the drag is worth keeping.
     private func pushUndo() {
@@ -4467,14 +4533,14 @@ final class Session: CanvasHost {
         if undoStack.count > 60 { undoStack.removeFirst(); undoPairs.removeFirst() }
     }
 
-    var canUndo: Bool { !undoStack.isEmpty }
-    var canRedo: Bool { !redoStack.isEmpty && redoURL == selection }
+    var canUndo: Bool { tool != .crop && !undoStack.isEmpty }
+    var canRedo: Bool { tool != .crop && !redoStack.isEmpty && redoURL == selection }
 
     /// Undo is a deterministic re-render from a snapshot: the params are tiny,
     /// the service never needs to know, and grain is baked into its cached
     /// negative so a reprint is stable (HANDOFF §5).
     func undo() {
-        guard !batchExporting, selection != nil, let previous = undoStack.popLast() else { return }
+        guard !batchExporting, tool != .crop, selection != nil, let previous = undoStack.popLast() else { return }
         redoURL = selection
         redoStack.append(sidecar)
         redoPairs.append(pair.flatMap { p in selection.map { ($0, p) } })
@@ -4725,7 +4791,7 @@ final class Session: CanvasHost {
     @discardableResult
     private func pasteLive(_ clip: SettingsClip, preset: DevelopPreset? = nil) -> Bool {
         let prior = sidecar
-        let next = preset?.applied(to: prior, perspectiveAllowed: canCorrectPerspective) ?? clip.applied(to: prior, perspectiveAllowed: canCorrectPerspective)
+        let next = preset?.applied(to: prior, perspectiveAllowed: canCorrectPerspective, rawAllowed: canApplyRAW) ?? clip.applied(to: prior, perspectiveAllowed: canCorrectPerspective, rawAllowed: canApplyRAW)
         // Identical settings can still mean "develop" on a fresh decode.
         // Record pending film work on disk too, in case the next click moves away.
         let needsFirstPrint = clip.groups.contains(.filmAndPaper) && prior.state == .unprocessed
@@ -4791,7 +4857,7 @@ final class Session: CanvasHost {
             noteFailure(error, operation: "paste", frame: url.lastPathComponent)
             return .failed
         }
-        var next = preset?.applied(to: current, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased())) ?? clip.applied(to: current, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
+        var next = preset?.applied(to: current, perspectiveAllowed: !HalfFramePair.isPair(url), rawAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased())) ?? clip.applied(to: current, perspectiveAllowed: !HalfFramePair.isPair(url), rawAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
         guard next != current || (clip.groups.contains(.filmAndPaper) && current.state == .unprocessed)
         else { return .unchanged }
         next.state = .stale

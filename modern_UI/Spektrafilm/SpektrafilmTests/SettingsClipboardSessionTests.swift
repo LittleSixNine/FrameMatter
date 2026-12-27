@@ -474,8 +474,11 @@ final class SettingsClipboardSessionTests: XCTestCase {
         target.params.dateBack.text = "destination"
         let preset = DevelopPreset(name: "Frame", source: source,
                                    items: [.paperBorder, .dateBack, .perspective, .lensCorrection])
-        let jpeg = preset.applied(to: target, perspectiveAllowed: false)
-        XCTAssertEqual(jpeg.decode, target.decode)
+        let jpeg = preset.applied(to: target, perspectiveAllowed: true, rawAllowed: false)
+        XCTAssertEqual(jpeg.decode.perspective, source.decode.perspective)
+        XCTAssertFalse(jpeg.decode.lensCorrection)
+        XCTAssertEqual(preset.applied(to: target, perspectiveAllowed: false).decode, target.decode)
+        XCTAssertEqual(preset.previewInput(for: target, rawAllowed: false).decode.perspective, source.decode.perspective)
         XCTAssertEqual(jpeg.paperBorder, .insW)
         XCTAssertTrue(jpeg.params.dateBack.active)
         XCTAssertEqual(jpeg.params.dateBack.text, "destination")
@@ -495,11 +498,14 @@ final class SettingsClipboardSessionTests: XCTestCase {
         XCTAssertTrue(PresetItem.style.isSuperset(of: PresetSection.filmFormat.items))
         XCTAssertFalse(PresetItem.full.contains(.second))
         XCTAssertEqual(PresetSection.allCases.map(\.rawValue), [
-            "mode", "manualInput", "inputLatitude", "perspective", "filmFormat", "scenePlacement", "sceneCurve",
+            "mode", "manualInput", "inputLatitude", "filmFormat", "scenePlacement", "sceneCurve",
             "film", "print", "grain", "enlarger",
             "wb2", "exposure2", "hsl", "channelMixer", "curve", "colorbalance",
-            "diffusion", "doubleExposure", "filmEdge", "paperBorder", "lightLeaks", "dateBack", "scratches"
+            "diffusion", "doubleExposure", "filmEdge", "paperBorder", "lightLeaks", "dateBack", "scratches",
+            "perspective"
         ])
+        XCTAssertEqual(ParametersTab.crop.presetSections, [.perspective])
+        XCTAssertFalse(ParametersTab.preDev.presetItems.contains(.perspective))
     }
 
     func testPresetLeafScopeRoundTripsAndDoesNotOverwriteItsNeighbours() throws {

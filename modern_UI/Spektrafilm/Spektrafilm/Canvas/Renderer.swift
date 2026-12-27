@@ -31,6 +31,7 @@ import Foundation
 import Metal
 import MetalKit
 import QuartzCore
+import simd
 
 /// The ground behind the picture — the letterbox around a frame that does not
 /// fill the canvas — **in the working space's encoding**.
@@ -96,6 +97,12 @@ struct CanvasUniforms {
     var exposurePreviewMasked: UInt32 = 0
     /// xy = origin, zw = extent of the cropped photo on the sheet (zero when off).
     var paperPhotoRect = SIMD4<Float>.zero
+
+    var editBox = SIMD4<Float>.zero
+    var filmGate = SIMD4<Float>.zero
+    var cropShade: Float = 0.6
+    var previewCrop: UInt32 = 0
+    var turnGate: UInt32 = 0
 
     mutating func setPaper(_ style: PaperBorder, photo: CGSize) {
         let r = style.photoRect(for: photo)
@@ -296,7 +303,11 @@ final class Renderer: NSObject {
             // and menu hand `session.geometry` a new value, the canvas
             // gestures do the same, and an undo writes this property
             // directly — a hook on any one of those would miss the others.
-            if editingCrop, geometry.angle != oldValue.angle {
+            if editingCrop, geometry.quarterTurns != oldValue.quarterTurns ||
+                geometry.flipH != oldValue.flipH || geometry.flipV != oldValue.flipV || cropResult || cropLocked {
+                refreshLogicalSize()
+                fitRotatedPhoto()
+            } else if editingCrop, geometry.angle != oldValue.angle {
                 repivotToCropCentre(from: oldValue)
                 // …and then re-lock the view to the whole photograph, but
                 // only once the rotation has ended: while a hand is still
@@ -321,6 +332,7 @@ final class Renderer: NSObject {
             // Entering the tool pivots on the crop's own centre, so the
             // photo turns about the middle of the frame the user is looking
             // at. Leaving re-enters the tool's contract from scratch anyway.
+            rotationHeld = false
             if editingCrop { cropPivot = geometry.centre }
             layer2Dirty = true
             refreshLogicalSize()
@@ -329,9 +341,59 @@ final class Renderer: NSObject {
             // size changes, which is why entering the tool at 400 % with a
             // full-frame 0° crop used to arrive at 400 %.
             if editingCrop { fitRotatedPhoto() }
+            else {
+                cropInspecting = false
+                viewport.fit()
+                onViewportChanged?()
+            }
             needsDraw?()
         }
     }
+    // A live film print arriving while framing must not resize the bare photograph.
+    var cropPhotoSize: CGSize? {
+        didSet {
+            if editingCrop, let cropPhotoSize, sourceSize != cropPhotoSize {
+                sourceSize = cropPhotoSize
+                refreshLogicalSize()
+                fitRotatedPhoto()
+            }
+        }
+    }
+    var cropShade: Float = 0.6 { didSet { needsDraw?() } }
+    var cropInput: MTLTexture? { didSet { needsDraw?() } }
+    var cropProjection = matrix_identity_float3x3 {
+        didSet { histogramSource = nil; needsDraw?() }
+    }
+    var cropGate: CGRect? { didSet { fitRotatedPhoto() } }
+    var cropLocked = false
+    var cropResult = false { didSet { fitRotatedPhoto() } }
+    private(set) var cropInspecting = false
+
+    /// Inspect the pixel under the pointer without changing the selected area.
+    /// A rotated photograph may extend beyond the unit square, so clamping to
+    /// the unrotated viewport here would move that pixel away from the pointer.
+    func toggleCropDetail(at point: CGPoint) {
+        guard editingCrop, !cropResult, viewport.scale > 0 else { return }
+        if cropInspecting { fitRotatedPhoto(); return }
+        let pixel = viewport.imagePoint(atView: point)
+        viewport.scale = max(viewport.hundredScale, viewport.scale * 2)
+        viewport.offset = CGPoint(x: point.x - pixel.x * viewport.scale, y: point.y - pixel.y * viewport.scale)
+        cropInspecting = true
+        onViewportChanged?()
+        needsDraw?()
+    }
+
+    // The film texture is the actual print. Only rotate the carrier if the
+    // gate changed orientation during the edit. Never reflect its lettering.
+    private var gateLayout: (rect: CGRect, turned: Bool)? {
+        guard editingCrop, cropResult, let r = cropGate, let film = base,
+              exposurePreviewMask != nil, let size = sourceSize, r.width > 0, r.height > 0 else { return nil }
+        let photo = geometry.outputSize(for: size)
+        let w = r.width * CGFloat(film.width), h = r.height * CGFloat(film.height)
+        let turned = (w > h) != (photo.width > photo.height) && abs(w - h) > 1
+        return (turned ? CGRect(x: 1 - r.maxY, y: r.minX, width: r.height, height: r.width) : r, turned)
+    }
+
     /// The crop tool's pivot, source-normalised (see `CanvasUniforms.pivot`).
     /// The canvas converts its drags through the same point, so a gesture and
     /// the picture it is dragging cannot disagree about where the centre is.
@@ -374,7 +436,22 @@ final class Renderer: NSObject {
     @discardableResult
     func fitRotatedPhoto(margin: CGFloat = Renderer.cropLockMargin) -> Bool {
         guard editingCrop, let sourceSize else { return false }
-        viewport.fit(toNormalised: geometry.editBounds(pivot: cropPivot, in: sourceSize), margin: margin)
+        cropInspecting = false
+        var box = geometry.editBounds(pivot: cropPivot, in: sourceSize)
+        if cropLocked && !cropResult {
+            let centre = geometry.editPoint(forSource: geometry.centre, pivot: cropPivot, imageSize: sourceSize)
+            let r = geometry.editCropRect(pivot: cropPivot, in: sourceSize)
+            let w = max(r.width, box.width), h = max(r.height, box.height)
+            box = CGRect(x: centre.x - w / 2, y: centre.y - h / 2, width: w, height: h)
+        }
+        if cropResult {
+            box = geometry.editCropRect(pivot: cropPivot, in: sourceSize)
+            if let gate = gateLayout?.rect {
+                let w = box.width / gate.width, h = box.height / gate.height
+                box = CGRect(x: box.minX - w * gate.minX, y: box.minY - h * gate.minY, width: w, height: h)
+            }
+        }
+        viewport.fit(toNormalised: box, margin: margin)
         onViewportChanged?()
         needsDraw?()
         return true
@@ -539,11 +616,15 @@ final class Renderer: NSObject {
         // `logical` is the live tier's source size, fixed per frame. The
         // first image of a frame passes it (and refits); later live prints
         // and every detail swap pass nil so the view does not move.
-        if let logical { sourceSize = logical }
+        if editingCrop, let cropPhotoSize { sourceSize = cropPhotoSize }
+        else if let logical { sourceSize = logical }
         else if sourceSize == nil, let texture { sourceSize = CGSize(width: texture.width, height: texture.height) }
         else if let texture, let previous { conformSourceSize(to: texture, previous: previous) }
         refreshLogicalSize()
-        if texture != nil, logical != nil, let (zoom, center) = nextView {
+        if editingCrop {
+            nextView = nil
+            if !rotationHeld { fitRotatedPhoto() }
+        } else if texture != nil, logical != nil, let (zoom, center) = nextView {
             nextView = nil
             viewport.fit()
             if let zoom {
@@ -603,7 +684,7 @@ final class Renderer: NSObject {
         showsFullRender = texture != nil
         // The native render is the frame's own pixels, so when its shape is
         // not the frame's the frame is it (see `conformSourceSize`).
-        if let texture, let size = sourceSize, !editingCrop || !showOriginal, !noFilm,
+        if let texture, let size = sourceSize, !editingCrop, !noFilm,
            !Renderer.sameShape(size, CGSize(width: texture.width, height: texture.height)) {
             sourceSize = CGSize(width: texture.width, height: texture.height)
             refreshLogicalSize()
@@ -816,7 +897,8 @@ final class Renderer: NSObject {
         // Reuse export's geometry mapping on this command buffer. Keep the
         // intermediate near the histogram's sample budget, even for a full RAW.
         var src = input
-        if !geometry.isIdentity {
+        let projected = editingCrop && cropProjection != matrix_identity_float3x3
+        if !geometry.isIdentity || projected {
             let size = CGSize(width: input.width, height: input.height)
             let output = geometry.outputSize(for: size)
             let step = max(1, ceil(sqrt(output.width * output.height / 200_000)))
@@ -825,6 +907,10 @@ final class Renderer: NSObject {
             guard let mapped = store.makeWritable(width: w, height: h),
                   let pass = cb.makeComputeCommandEncoder() else { return }
             var uniform = geometry.uniform(for: size)
+            if projected {
+                uniform.project = 1
+                uniform.cropProjection = cropProjection
+            }
             pass.setComputePipelineState(geometryPipeline)
             pass.setTexture(input, index: 0)
             pass.setTexture(mapped, index: 1)
@@ -987,16 +1073,28 @@ final class Renderer: NSObject {
         u.scale = Float(display.scale * backingScale)
         // Source texture pixels actually spanned by the output, so the
         // sampler choice survives both the detail-tier swap and the crop.
-        let spanned = editingCrop ? CGFloat(shown.width) : CGFloat(shown.width) * geometry.crop.width
+        let textureSize = CGSize(width: shown.width, height: shown.height)
+        let spanned = editingCrop ? geometry.editSize(textureSize).width : geometry.outputSize(for: textureSize).width
         u.magnification = Float(display.scale * backingScale * output / max(spanned, 1))
-        u.geometry = geometry.uniform(for: CGSize(width: shown.width, height: shown.height))
+        u.geometry = geometry.uniform(for: editingCrop ? sourceSize ?? textureSize : textureSize)
+        if editingCrop {
+            u.cropShade = cropShade
+            u.geometry.cropProjection = cropProjection
+            u.previewCrop = cropResult ? 1 : 0
+            let r = geometry.editCropRect(pivot: cropPivot, in: sourceSize ?? textureSize)
+            u.editBox = SIMD4(Float(r.minX), Float(r.minY), Float(r.width), Float(r.height))
+            if let (gate, turn) = gateLayout {
+                u.filmGate = SIMD4(Float(gate.minX), Float(gate.minY), Float(gate.width), Float(gate.height))
+                u.turnGate = turn ? 1 : 0
+            }
+        }
         if let paper = displayedPaper {
             let photo = geometry.outputSize(for: CGSize(width: shown.width, height: shown.height))
             u.setPaper(paper, photo: photo)
             u.magnification = u.scale * u.imageSize.x * u.paperPhotoRect.z / max(1, Float(photo.width))
         }
         u.editingCrop = editingCrop ? 1 : 0
-        u.compare = compareMode.rawValue
+        u.compare = editingCrop ? 0 : compareMode.rawValue
         u.showClipping = showClipping && !showOriginal && !editingCrop ? 1 : 0
         u.compareSplit = comparePosition
         u.pivot = SIMD2(Float(cropPivot.x), Float(cropPivot.y))
@@ -1011,7 +1109,7 @@ final class Renderer: NSObject {
     /// the whole frame while the crop is being edited, the crop's output
     /// otherwise. Fit and zoom then mean what they say in both states.
     func logicalSize(forSource size: CGSize) -> CGSize {
-        if editingCrop { return size }
+        if editingCrop { return geometry.editSize(size) }
         let photo = geometry.outputSize(for: size)
         return (paperTexture == nil ? nil : paperBorder)?.outputSize(for: photo) ?? photo
     }
@@ -1028,7 +1126,10 @@ final class Renderer: NSObject {
         }
         var shown: MTLTexture? = nil
         if let base = canvasInput {
-            if showOriginal, let original {
+            if editingCrop, let cropInput {
+                shown = cropInput
+                encodeHistogramIfNeeded(cb, src: cropInput)
+            } else if showOriginal, let original {
                 shown = original
                 // The plot follows the picture: Space and the split's left
                 // half show the decode, so the histogram has to describe the
@@ -1089,6 +1190,7 @@ final class Renderer: NSObject {
         enc.setFragmentTexture(before, index: 1)
         enc.setFragmentTexture(mask, index: 2)
         enc.setFragmentTexture(paper ?? image, index: 3)
+        enc.setFragmentTexture(uniforms.filmGate.z > 0 ? (base ?? image) : image, index: 4)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
     }
@@ -1282,7 +1384,10 @@ final class Renderer: NSObject {
         var shown: MTLTexture? = nil
         // The same swap `draw` makes while Space is held, so a capture of
         // "show original" shows the original rather than the print.
-        if base != nil, showOriginal, let original {
+        if editingCrop, let cropInput {
+            shown = cropInput
+            if !presetCard { encodeHistogram(cb, src: cropInput) }
+        } else if base != nil, showOriginal, let original {
             shown = original
             // The capture is of the original, so the plot it carries must be
             // the original's too (the same swap `draw` makes).

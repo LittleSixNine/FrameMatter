@@ -263,6 +263,16 @@ struct CanvasArea: View {
     private var showsNavigator: Bool {
         session.selection != nil && !session.zoomLocked && session.viewportSnapshot.imageOverflowsCanvas
     }
+    // Keep the top-right grip visible on upright and nearly square frames.
+    private var cropNeedsCorner: Bool {
+        guard let visit = session.cropVisit else { return false }
+        if visit.preview { return true }
+        let v = session.viewportSnapshot
+        let r = visit.geometry.editCropRect(pivot: session.cropPivot, in: session.sourceImageSize)
+        let corner = v.viewPoint(atImage: CGPoint(x: r.maxX * v.image.width, y: r.minY * v.image.height))
+        let stack = CanvasBadges.stackHeight(badges: session.canvasBadges.count, histogram: true)
+        return corner.x > v.viewport.width - CanvasBadges.reservedWidth - 10 && corner.y < stack + 10
+    }
     @Environment(\.snapshotMode) private var snapshotMode
     @FocusState private var latitudeButtonFocused: Bool
 
@@ -335,7 +345,7 @@ struct CanvasArea: View {
             // it moved here from the right rail. No ground and no grid -- it
             // sits on the surround like the text below it. Not a hit target.
             VStack(alignment: .trailing, spacing: CanvasBadges.spacing) {
-                if session.selection != nil {
+                if session.selection != nil && !cropNeedsCorner {
                     HistogramPlot(bins: session.histogram, channels: [.rgb],
                                   showGrid: false, showGround: false)
                         .frame(width: CanvasBadges.histogram.width,
@@ -356,11 +366,11 @@ struct CanvasArea: View {
                         if !Task.isCancelled { session.importNotice = nil }
                     }
                 }
-                if WorkflowPreferences.shared.value.display.info, let file = session.selection {
+                if !cropNeedsCorner, WorkflowPreferences.shared.value.display.info, let file = session.selection {
                     let size = session.decoded?.pixelSize ?? .zero
                     badge(file.lastPathComponent + "  " + String(Int(size.width)) + " × " + String(Int(size.height)))
                 }
-                ForEach(session.canvasBadges, id: \.self) { badge($0) }
+                if !cropNeedsCorner { ForEach(session.canvasBadges, id: \.self) { badge($0) } }
             }
             .padding(CanvasBadges.inset)
             .allowsHitTesting(false)
@@ -412,7 +422,7 @@ struct CanvasArea: View {
                     .id(session.selection)
                 }
                 HStack(alignment: .bottom, spacing: 6) {
-                    CanvasZoomControls(session: session)
+                    if session.tool != .crop { CanvasZoomControls(session: session) }
                     if showsLatitude, session.latitude.overlay == .collapsed {
                         latitudeButton
                     }
@@ -421,8 +431,10 @@ struct CanvasArea: View {
             .padding(CanvasBadges.inset)
         }
         .overlay(alignment: .bottomTrailing) {
-            OriginalPreviewButton(session: session)
-                .padding(CanvasBadges.inset)
+            if session.tool != .crop {
+                OriginalPreviewButton(session: session)
+                    .padding(CanvasBadges.inset)
+            }
         }
     }
 

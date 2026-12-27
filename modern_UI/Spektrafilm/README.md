@@ -210,6 +210,25 @@ top-left origin. `RendererTests.testOffscreenRenderOrientation` and
 | `⌥⌘R` | restart the render service |
 | `⌘O` `⌘E` | open, export |
 
+### Crop a single photo
+
+Press `C` for Crop. Select a ratio or save a custom one. With Film Edge
+active, the gate sets the ratio. The orientation button swaps the gate's
+sides, while the rotate and mirror buttons transform the photo.
+
+Use **Draw line** along a horizon or an upright edge. **Guided** takes two
+to four lines on edges that should be parallel. **Auto level** and **Auto**
+look for reliable edges locally and leave uncertain photos alone. The
+Perspective controls work on RAW, JPEG, HEIC, PNG and TIFF. Constrain Crop
+fills empty corners automatically. Turning it off can leave black areas.
+
+Double-click to check detail and again to return. Arrow keys nudge one
+pixel, or ten with Shift. Lock Frame moves the photo under the selection.
+Preview hides the grid and allows dragging and scrolling or pinching to
+reframe. Film Edge Preview uses the current film gate. A date inside the
+photo is an approximate placement guide. Confirm to develop the final image.
+Return accepts the draft in one undo step. Escape discards it.
+
 ---
 
 ### 3.1 Versioned RAW input and adaptive defaults (2.0 branch)
@@ -610,10 +629,11 @@ Multi-selection enables applying the preset to the selected photographs through 
 existing sidecar write path, reporting any write failures.
 New presets directly expose the scope checklist with film format, film, paper, printing,
 grain and the grade selected. The second exposure source requires explicit selection.
-The four tabs follow the inspector order. Both input modes are listed, while
+The tabs follow the inspector order. Both input modes are listed, while
 crop stays with the destination. Cards with multiple controls start collapsed.
 The film format card includes optical effects and remains part of Film Style.
-RAW perspective, RAW interpretation and lens correction skip non-RAW targets.
+Perspective applies to single photos. RAW interpretation and lens correction
+skip non-RAW targets.
 Paper borders and date back settings are selectable. Automatic dates resolve
 from each target photograph. Legacy presets retain their original
 groups and effect flags until the user changes their scope.

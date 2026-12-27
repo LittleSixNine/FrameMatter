@@ -122,6 +122,32 @@ final class CompareAndFlagsTests: XCTestCase {
 
     // MARK: the crop keys
 
+    func testCropHelpDistinguishesSearchesAndYieldsToManualGuides() async throws {
+        let session = Session()
+        // No source pixels means neither search can return a reference.
+        session.selection = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).jpg")
+        session.showInspector(.crop)
+        defer { session.cancelCrop() }
+        let visit = try XCTUnwrap(session.cropVisit)
+        session.analyseCrop(levelOnly: true)
+        let levelPrompt = try XCTUnwrap(visit.analysisPrompt)
+        await visit.analysisTask?.value
+        XCTAssertNil(visit.analysisPrompt)
+        XCTAssertTrue(try XCTUnwrap(visit.message).contains(L("Draw line", zh: "画线拉直")))
+
+        session.analyseCrop(levelOnly: false)
+        XCTAssertNotEqual(try XCTUnwrap(visit.analysisPrompt), levelPrompt)
+        await visit.analysisTask?.value
+        XCTAssertTrue(try XCTUnwrap(visit.message).contains(L("Guided", zh: "引导校正")))
+
+        session.analyseCrop(levelOnly: false)
+        session.cropLineMode(.guides)
+        await visit.analysisTask?.value
+        XCTAssertEqual(visit.mode, .guides)
+        XCTAssertNil(visit.analysisPrompt)
+        XCTAssertNil(visit.message)
+    }
+
     func testReturnKeepsTheCropAndEscPutsItBack() {
         let session = Session()
         let before = session.geometry

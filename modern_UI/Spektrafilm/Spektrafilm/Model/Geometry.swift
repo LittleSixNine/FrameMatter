@@ -47,6 +47,7 @@
 
 import CoreGraphics
 import Foundation
+import simd
 
 // MARK: - aspect
 
@@ -187,10 +188,9 @@ struct Geometry: Codable, Equatable, Sendable {
     /// sidecar written before this field existed still opens.
     var intendedSize: CGSize? = nil
     /// A ratio the crop is held to that no preset names — width ÷ height of
-    /// the crop rectangle in source pixels, before the quarter turns. Set
-    /// while Film Edge frames the picture in its gate (6×7 is 1.241, 645 is
-    /// 1.349), and it wins over `aspect` while set. Optional for the same
-    /// reason `intendedSize` is: an absent key decodes.
+    /// the crop rectangle in source pixels, before the quarter turns. Used
+    /// for a custom ratio or the film gate. It wins over `aspect` while set.
+    /// Older sidecars omit this optional field.
     var lockedRatio: Double? = nil
 
     static let `default` = Geometry()
@@ -210,6 +210,13 @@ struct Geometry: Codable, Equatable, Sendable {
     var centre: CGPoint { CGPoint(x: crop.x + crop.width / 2, y: crop.y + crop.height / 2) }
 
     // MARK: corners and fit
+
+    func editCropRect(pivot: CGPoint, in size: CGSize) -> CGRect {
+        let c = editPoint(forSource: centre, pivot: pivot, imageSize: size)
+        let extent = editSize(CGSize(width: crop.width, height: crop.height))
+        return CGRect(x: c.x - extent.width / 2, y: c.y - extent.height / 2,
+                      width: extent.width, height: extent.height)
+    }
 
     /// The four corners of the oriented rectangle, normalised, clockwise from
     /// top-left in the crop's own frame. `imageSize` is needed because the
@@ -349,6 +356,7 @@ struct Geometry: Codable, Equatable, Sendable {
     // that lets you judge a straighten against a level frame). That screen is
     // edit space, related to the source by a rotation about a pivot `P`:
     //
+    //      Before the final quarter turns and reflections:
     //      edit → source:   S(e) = P + R(+θ)(e − P)
     //      source → edit:   E(s) = P + R(−θ)(s − P)
     //
@@ -367,13 +375,13 @@ struct Geometry: Codable, Equatable, Sendable {
     /// Edit space → source, the mapping the canvas samples the photograph
     /// through while the crop tool is up (S above).
     func sourcePoint(forEdit e: CGPoint, pivot: CGPoint, imageSize: CGSize) -> CGPoint {
-        rotate(e, about: pivot, by: angle, in: imageSize)
+        rotate(unorient(e), about: pivot, by: angle, in: imageSize)
     }
 
     /// Source → edit space (E above): where a source point is drawn while the
     /// crop tool is up, and therefore where every overlay handle goes.
     func editPoint(forSource s: CGPoint, pivot: CGPoint, imageSize: CGSize) -> CGPoint {
-        rotate(s, about: pivot, by: -angle, in: imageSize)
+        orient(rotate(s, about: pivot, by: -angle, in: imageSize))
     }
 
     /// The box the **whole photograph** occupies in edit space: its four
@@ -439,7 +447,11 @@ struct Geometry: Codable, Equatable, Sendable {
         let target = new.centre
         guard pivot != target else { return nil }
         let shift = pivotShift(from: pivot, to: target, angle: old.angle, in: imageSize)
-        return (target, CGSize(width: -shift.width * scale, height: -shift.height * scale))
+        let v = old.orient(CGPoint(x: shift.width / max(1, imageSize.width),
+                                   y: shift.height / max(1, imageSize.height)))
+        let origin = old.orient(.zero), edit = old.editSize(imageSize)
+        return (target, CGSize(width: -(v.x - origin.x) * edit.width * scale,
+                               height: -(v.y - origin.y) * edit.height * scale))
     }
 
     /// Which grip a source-normalised point is on, or `.body` for inside the
@@ -765,6 +777,7 @@ struct Geometry: Codable, Equatable, Sendable {
     /// not leave the crop pointing at a different part of the picture.
     func turned(by steps: Int) -> Geometry {
         var g = self
+        if steps % 2 != 0 { (g.flipH, g.flipV) = (flipV, flipH) }
         g.quarterTurns = ((g.quarterTurns + steps) % 4 + 4) % 4
         return g
     }
@@ -788,17 +801,7 @@ struct Geometry: Codable, Equatable, Sendable {
     /// once here so the test and the Metal kernel cannot drift: the kernel is
     /// a transliteration of this and `GeometryTests` pins the pairs.
     func sourcePoint(forOutput p: CGPoint, imageSize: CGSize) -> CGPoint {
-        var u = p
-        // 1. undo the flips
-        if flipH { u.x = 1 - u.x }
-        if flipV { u.y = 1 - u.y }
-        // 2. undo the quarter turns, into the crop's own unrotated frame
-        switch ((quarterTurns % 4) + 4) % 4 {
-        case 1: u = CGPoint(x: u.y, y: 1 - u.x)
-        case 2: u = CGPoint(x: 1 - u.x, y: 1 - u.y)
-        case 3: u = CGPoint(x: 1 - u.y, y: u.x)
-        default: break
-        }
+        let u = unorient(p)
         // 3. crop-local pixels about the centre, then the rotation
         let w = max(imageSize.width, 1), h = max(imageSize.height, 1)
         let px = (u.x - 0.5) * crop.width * w
@@ -826,16 +829,43 @@ struct Geometry: Codable, Equatable, Sendable {
         let ca = cos(a), sa = sin(a)
         let px = dx * ca - dy * sa, py = dx * sa + dy * ca
         // 2. crop-local → 0…1 across the crop
-        var u = CGPoint(x: px / (crop.width * w) + 0.5, y: py / (crop.height * h) + 0.5)
-        // 3. undo the quarter turns — the inverse of turning by k is turning
-        //    by 4 − k, in the same forward form.
+        let u = CGPoint(x: px / (crop.width * w) + 0.5, y: py / (crop.height * h) + 0.5)
+        return orient(u)
+    }
+
+    // Normalized output orientation is identical for the whole edit surface
+    // and the final crop. Reflections are relative to screen axes.
+    var swapsAxes: Bool { quarterTurns % 2 != 0 }
+    var handedness: Double { flipH == flipV ? 1 : -1 }
+
+    func editSize(_ size: CGSize) -> CGSize {
+        swapsAxes ? CGSize(width: size.height, height: size.width) : size
+    }
+
+    func unorient(_ p: CGPoint) -> CGPoint {
+        var u = p
+        // 1. undo the flips
+        if flipH { u.x = 1 - u.x }
+        if flipV { u.y = 1 - u.y }
+        // 2. undo the quarter turns, into the crop's own unrotated frame
+        switch ((quarterTurns % 4) + 4) % 4 {
+        case 1: u = CGPoint(x: u.y, y: 1 - u.x)
+        case 2: u = CGPoint(x: 1 - u.x, y: 1 - u.y)
+        case 3: u = CGPoint(x: 1 - u.y, y: u.x)
+        default: break
+        }
+        return u
+    }
+
+    func orient(_ p: CGPoint) -> CGPoint {
+        var u = p
+        // Apply the turn, then reflect.
         switch (4 - (((quarterTurns % 4) + 4) % 4)) % 4 {
         case 1: u = CGPoint(x: u.y, y: 1 - u.x)
         case 2: u = CGPoint(x: 1 - u.x, y: 1 - u.y)
         case 3: u = CGPoint(x: 1 - u.y, y: u.x)
         default: break
         }
-        // 4. undo the flips
         if flipH { u.x = 1 - u.x }
         if flipV { u.y = 1 - u.y }
         return u
@@ -874,7 +904,8 @@ struct Geometry: Codable, Equatable, Sendable {
         var quarterTurns: UInt32 = 0
         var flips: UInt32 = 0                     // bit 0 = horizontal, bit 1 = vertical
         var active: UInt32 = 0
-        var pad: UInt32 = 0
+        var project: UInt32 = 0
+        var cropProjection = matrix_identity_float3x3
     }
 
     func uniform(for imageSize: CGSize) -> Uniform {

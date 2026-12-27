@@ -296,7 +296,7 @@ enum ImageDecoder {
                 try checkpoint()
             }
         } else {
-            source = try decodeFlat(url, sourceEXIF: sourceEXIF, checkpoint: checkpoint)
+            source = try decodeFlat(url, perspective: settings.perspective, sourceEXIF: sourceEXIF, checkpoint: checkpoint)
         }
         if !settings.manualInput.isNeutral {
             return try source.adjustingInput(settings.manualInput)
@@ -384,7 +384,7 @@ enum ImageDecoder {
                             asShotTemperature: asShotT, asShotTint: asShotTint)
     }
 
-    private static func decodeFlat(_ url: URL, sourceEXIF: [CFString: Any]?,
+    private static func decodeFlat(_ url: URL, perspective: RawPerspective, sourceEXIF: [CFString: Any]?,
                                    checkpoint: () throws -> Void) throws -> DecodedImage {
         try checkpoint()
         guard let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
@@ -402,7 +402,9 @@ enum ImageDecoder {
                 image = ci.matchedToWorkingSpace(from: pp) ?? ci
             }
         }
-        // A flat file is already a rendering: there is no second look to take.
+        // Apply once in upright pixels. The scene and display share the same
+        // projection, including for EXIF-rotated JPEG and HEIC photographs.
+        image = try perspective.applying(to: image)
         return DecodedImage(linear: image, display: image, pixelSize: image.extent.size,
                             isRAW: false, sourceURL: url, sourceEXIF: sourceEXIF,
                             asShotTemperature: nil, asShotTint: nil)

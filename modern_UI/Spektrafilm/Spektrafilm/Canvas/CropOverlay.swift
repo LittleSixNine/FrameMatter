@@ -1,123 +1,159 @@
-//  CropOverlay.swift — the crop's handles, its grid, and the straighten line.
-//
-//  Drawn in SwiftUI over the `MTKView` rather than in the shader. The shader
-//  already does the part that has to be per-pixel — dimming everything
-//  outside the oriented rectangle — and everything left is thin lines that
-//  want to be crisp at any zoom and never want to be resampled with the
-//  image. Metal would draw them into the same texture the image is in.
-//
-//  It hit-tests nothing (`allowsHitTesting(false)`): the mouse belongs to
-//  `CanvasNSView`, which owns the gesture and does its hit testing against
-//  `Geometry` in normalised space. Two views both claiming the pointer is the
-//  bug this arrangement exists to avoid.
-
+// The Metal view handles pointer events and shading. The overlay shares its
+// edit rectangle, including orientation, so lines remain sharp in points.
 import SwiftUI
 
 struct CropOverlay: View {
     @Bindable var session: Session
 
     var body: some View {
-        GeometryReader { geo in
+        GeometryReader { proxy in
             let v = session.viewportSnapshot
             let size = session.sourceImageSize
             let g = session.geometry
-            if size.width > 1, v.image.width > 1 {
-                let corners = g.corners(in: size).map { view($0, g, size, v) }
+            if let visit = session.cropVisit, size.width > 1, v.image.width > 1 {
+                let r = g.editCropRect(pivot: session.cropPivot, in: size)
+                let box = CGRect(x: v.offset.x + r.minX * v.image.width * v.scale,
+                                 y: v.offset.y + r.minY * v.image.height * v.scale,
+                                 width: r.width * v.image.width * v.scale,
+                                 height: r.height * v.image.height * v.scale)
                 ZStack {
-                    outline(corners)
-                    thirds(g, size, v)
-                    grips(g, size, v)
-                    straightenLine(g, size, v)
-                }
-                .compositingGroup()
+                    if visit.preview {
+                        dateGuide(in: box)
+                    } else {
+                        Path(box).stroke(Theme.selectionFrame, lineWidth: 1)
+                            .shadow(color: .black.opacity(0.5), radius: 1)
+                        grid(in: box)
+                        if !visit.locked && visit.mode == .frame { grips(in: box) }
+                        guideLines(visit, g, size, v)
+                    }
+                    if let hint = hint(visit) {
+                        Text(hint).font(Theme.Font.caption).foregroundStyle(Theme.text)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .frame(maxWidth: max(1, proxy.size.width - 48))
+                            .position(x: proxy.size.width / 2, y: max(22, proxy.size.height - 30))
+                    }
+                }.frame(width: proxy.size.width, height: proxy.size.height)
+            }
+        }.allowsHitTesting(false)
+    }
+
+    private func hint(_ visit: CropWorkspace) -> String? {
+        if let prompt = visit.analysisPrompt { return prompt }
+        if visit.edge && visit.gate == nil { return L("Preparing film preview…", zh: "正在准备片边预览…") }
+        if let message = visit.message { return message }
+        if visit.mode == .guides {
+            switch visit.guides.count {
+            case 0:
+                return L("Trace one edge of a wall, door or window.",
+                         zh: "沿墙面、门框或窗框的一条边拖出第一条引导线。")
+            case 1:
+                return L("Trace a second edge that should be parallel to the first. Choose one well apart from it.",
+                         zh: "沿另一条本应与它平行的边画第二条线。两条线尽量离得远一些。")
+            case 2:
+                return L("If the edges should be parallel, click Apply lines. Add a second pair to correct both directions.",
+                         zh: "如果这两条边本应平行，点「按引导线校正」。也可以再画一组，校正另一个方向。")
+            case 3:
+                return L("Add a fourth line to complete two pairs of parallel edges, then click Apply lines.",
+                         zh: "画第四条线，凑齐横竖两组平行边，再点「按引导线校正」。")
+            default:
+                return L("Click Apply lines to correct perspective, or Clear to start over.",
+                         zh: "点「按引导线校正」调整透视，或点「清除」重新画线。")
             }
         }
-        .allowsHitTesting(false)
+        if visit.mode == .ruler {
+            return L("Drag along the horizon or an upright edge. Release to straighten.",
+                     zh: "沿地平线或门框竖边拖出一条线，松开鼠标即可拉直。")
+        }
+        if visit.preview { return L("Drag to move · Scroll to scale", zh: "拖动照片调整位置 · 滚动或捏合缩放") }
+        return nil
     }
 
-    /// Source-normalised → view points, **through E**.
-    ///
-    /// The canvas draws the photograph turned about the pivot, so the crop
-    /// frame is level on screen; E is that turn, and this is the whole of why
-    /// the frame below comes out square. The viewport is expressed against
-    /// the whole frame while the crop tool is up
-    /// (`Renderer.logicalSize(forSource:)`), which is what lets an edit-space
-    /// point be read as an image point directly.
-    ///
-    /// Note it is E applied to points that are *already* the crop's own
-    /// corners — `E(rotated(p)) = E(C) + (p − C)` — so a point given in the
-    /// crop's own 0…1 frame lands where it belongs rather than at the origin.
-    private func view(_ n: CGPoint, _ g: Geometry, _ size: CGSize, _ v: ViewportState) -> CGPoint {
-        let e = g.editPoint(forSource: n, pivot: session.cropPivot, imageSize: size)
-        return v.viewPoint(atImage: CGPoint(x: e.x * v.image.width, y: e.y * v.image.height))
-    }
-
-    private func path(_ pts: [CGPoint]) -> Path {
-        var p = Path()
-        guard let first = pts.first else { return p }
-        p.move(to: first)
-        pts.dropFirst().forEach { p.addLine(to: $0) }
-        p.closeSubpath()
-        return p
-    }
-
-    private func outline(_ corners: [CGPoint]) -> some View {
-        path(corners)
-            .stroke(Theme.selectionFrame, lineWidth: 1)
-            .shadow(color: .black.opacity(0.5), radius: 1)
-    }
-
-    /// The rule-of-thirds grid, drawn in the crop's own frame and carried to
-    /// the screen by `view` — which is what makes it come out square rather
-    /// than turned with the photograph. Every crop tool shows one and it is
-    /// the only reason to draw inside the rectangle at all.
-    private func thirds(_ g: Geometry, _ size: CGSize, _ v: ViewportState) -> some View {
+    private func grid(in box: CGRect) -> some View {
         Path { p in
-            for t in [1.0 / 3, 2.0 / 3] {
-                let a = view(g.rotated(CGPoint(x: g.crop.x + g.crop.width * t, y: g.crop.y), in: size), g, size, v)
-                let b = view(g.rotated(CGPoint(x: g.crop.x + g.crop.width * t, y: g.crop.y + g.crop.height), in: size), g, size, v)
-                p.move(to: a); p.addLine(to: b)
-                let c = view(g.rotated(CGPoint(x: g.crop.x, y: g.crop.y + g.crop.height * t), in: size), g, size, v)
-                let d = view(g.rotated(CGPoint(x: g.crop.x + g.crop.width, y: g.crop.y + g.crop.height * t), in: size), g, size, v)
-                p.move(to: c); p.addLine(to: d)
+            let stops: [Double]
+            switch session.cropGrid {
+            case .thirds: stops = [1.0 / 3, 2.0 / 3]
+            case .golden: stops = [0.381966, 0.618034]
+            case .centre: stops = [0.5]
+            case .fine: stops = (1..<10).map { Double($0) / 10 }
+            case .none: return
+            case .diagonals:
+                p.move(to: box.origin)
+                p.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
+                p.move(to: CGPoint(x: box.maxX, y: box.minY))
+                p.addLine(to: CGPoint(x: box.minX, y: box.maxY))
+                return
             }
-        }
-        .stroke(Theme.selectionFrame.opacity(0.35), lineWidth: 0.5)
+            for t in stops {
+                let x = box.minX + t * box.width, y = box.minY + t * box.height
+                p.move(to: CGPoint(x: x, y: box.minY))
+                p.addLine(to: CGPoint(x: x, y: box.maxY))
+                p.move(to: CGPoint(x: box.minX, y: y))
+                p.addLine(to: CGPoint(x: box.maxX, y: y))
+            }
+        }.stroke(Theme.selectionFrame.opacity(0.56), lineWidth: 0.6)
+            .shadow(color: .black.opacity(0.6), radius: 1)
     }
 
-    /// Corner brackets and edge bars, at the handle positions. No
-    /// `rotationEffect` any more: the frame is level on screen whatever the
-    /// straighten angle is, so a bar along an edge is simply a bar.
-    private func grips(_ g: Geometry, _ size: CGSize, _ v: ViewportState) -> some View {
-        ZStack {
-            ForEach(CropHandle.allCases.filter { $0 != .body }, id: \.rawValue) { h in
-                let pos = h.position
-                let n = g.rotated(CGPoint(x: g.crop.x + g.crop.width * pos.x,
-                                          y: g.crop.y + g.crop.height * pos.y), in: size)
-                let p = view(n, g, size, v)
-                // A corner is a square block; an edge grip is a bar lying
-                // along the edge it moves.
-                Rectangle()
-                    .fill(Theme.selectionFrame)
-                    .frame(width: h.isCorner ? 11 : (h.movesLeading || h.movesTrailing ? 4 : 22),
-                           height: h.isCorner ? 11 : (h.movesLeading || h.movesTrailing ? 22 : 4))
-                    .shadow(color: .black.opacity(0.5), radius: 1)
-                    .position(p)
-            }
+    private func grips(in box: CGRect) -> some View {
+        ForEach(CropHandle.allCases.filter { $0 != .body }, id: \.rawValue) { h in
+            let pos = h.position
+            Rectangle().fill(Theme.selectionFrame)
+                .frame(width: h.isCorner ? 11 : (h.movesLeading || h.movesTrailing ? 4 : 22),
+                       height: h.isCorner ? 11 : (h.movesLeading || h.movesTrailing ? 22 : 4))
+                .shadow(color: .black.opacity(0.5), radius: 1)
+                .position(x: box.minX + pos.x * box.width, y: box.minY + pos.y * box.height)
         }
     }
 
-    /// The ⌘ line being drawn. Stored in the photograph's own coordinates and
-    /// drawn through E, so it sits under the cursor whatever the angle is —
-    /// and so does the straighten it produces.
-    @ViewBuilder
-    private func straightenLine(_ g: Geometry, _ size: CGSize, _ v: ViewportState) -> some View {
-        if let line = session.straightenPreview {
-            Path { p in
-                p.move(to: view(line.from, g, size, v))
-                p.addLine(to: view(line.to, g, size, v))
+    private func guideLines(_ visit: CropWorkspace, _ g: Geometry, _ size: CGSize, _ v: ViewportState) -> some View {
+        func view(_ n: CGPoint) -> CGPoint {
+            let e = g.editPoint(forSource: n, pivot: session.cropPivot, imageSize: size)
+            return v.viewPoint(atImage: CGPoint(x: e.x * v.image.width, y: e.y * v.image.height))
+        }
+        return Path { p in
+            if visit.mode == .guides {
+                let projection = visit.perspective.map(in: size)
+                @MainActor func placed(_ n: CGPoint) -> CGPoint {
+                    let q = projection.corrected(CGPoint(x: n.x * size.width, y: n.y * size.height))
+                    return view(CGPoint(x: q.x / size.width, y: q.y / size.height))
+                }
+                for guide in visit.guides {
+                    p.move(to: placed(guide.from))
+                    p.addLine(to: placed(guide.to))
+                }
             }
-            .stroke(Theme.accent, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            if let line = session.straightenPreview {
+                p.move(to: view(line.from))
+                p.addLine(to: view(line.to))
+            }
+        }.stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [6, 3]))
+            .shadow(color: .black, radius: 1)
+    }
+
+    // In-frame dates are in the exposure, unlike the carrier. Show the
+    // approximate space they occupy, without exposing text into the draft.
+    @ViewBuilder private func dateGuide(in box: CGRect) -> some View {
+        let d = session.params.dateBack
+        let edge = session.params.filmEdge
+        if !session.noFilm, d.effective(filmEdge: edge), d.effectivePlacement == .frame,
+           d.face != .data, !d.printedText.isEmpty, let format = d.cameraFormat(filmEdge: edge),
+           !format.printsInMargin {
+            let turn = format == .f135Half ? box.width > box.height : box.height > box.width
+            let w = turn ? box.height : box.width, h = turn ? box.width : box.height
+            let px = max(w, h) / format.gateMM.long
+            let right = d.corner == .br || d.corner == .tr
+            let bottom = d.corner == .br || d.corner == .bl
+            let x = d.marginPercent.map { w * $0 / 200 } ?? d.insetXMM * px
+            let y = d.marginPercent.map { h * $0 / 200 } ?? d.insetYMM * px
+            Text(d.printedText).font(.system(size: max(3, 1.55 * px * d.size), design: .monospaced))
+                .foregroundStyle(.orange).shadow(radius: 1)
+                .padding(.horizontal, x).padding(.vertical, y)
+                .frame(width: w, height: h, alignment: Alignment(horizontal: right ? .trailing : .leading,
+                                                               vertical: bottom ? .bottom : .top))
+                .clipped().rotationEffect(.degrees(turn ? 90 : 0))
+                .position(x: box.midX, y: box.midY)
         }
     }
 }

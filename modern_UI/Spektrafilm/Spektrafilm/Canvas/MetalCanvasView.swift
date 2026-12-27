@@ -36,6 +36,10 @@ protocol CanvasHost: AnyObject {
     /// Return: keep the crop and leave the tool. Esc: put the crop back the
     /// way it was on entering the tool, and leave. Both are no-ops outside
     /// the crop tool.
+    var cropVisit: CropWorkspace? { get }
+    func finishCropLine(_ line: StraightenLine)
+    func scaleCrop(by factor: CGFloat)
+    func nudgeCrop(dx: Int, dy: Int)
     func commitCrop()
     func cancelCrop()
     /// The line being drawn for a ⌘-drag straighten, or nil. Published so
@@ -63,6 +67,10 @@ protocol CanvasHost: AnyObject {
 /// picks a hole, and in its placement mode a drag moves the picture under the
 /// hole and the wheel scales it.
 extension CanvasHost {
+    var cropVisit: CropWorkspace? { nil }
+    func finishCropLine(_ line: StraightenLine) {}
+    func scaleCrop(by factor: CGFloat) {}
+    func nudgeCrop(dx: Int, dy: Int) {}
     func clicked(normalised: CGPoint?) {}
     /// True when the host takes this drag; the view then reports its moves
     /// instead of panning.
@@ -96,6 +104,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
     private var maskDrag: MaskHandle?
 
     private enum CropDrag {
+        case under(CGPoint, Geometry, ViewportState)
         case handle(CropHandle, origin: Geometry, grabOffset: CGSize)
         /// A fresh rectangle being drawn level on screen: `from` is the
         /// **edit-space** point the drag started at.
@@ -256,10 +265,13 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
 
     override func scrollWheel(with e: NSEvent) {
         guard let renderer else { return }
-        // Locked in the crop tool: the view is fitted to the whole photograph
-        // and the user cannot move it (see `Renderer.fitRotatedPhoto`). The
-        // wheel does nothing at all there rather than fighting the lock.
-        guard host?.tool != .crop else { return }
+        if host?.tool == .crop {
+            if host?.cropVisit?.preview == true {
+                let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 4
+                host?.scaleCrop(by: pow(1.0025, Double(-dy)))
+            }
+            return
+        }
         let p = local(e)
         if let host, !e.modifierFlags.contains(.command), !e.modifierFlags.contains(.option) {
             // The same way round, and at the same rate, as the canvas's own
@@ -282,7 +294,12 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
 
     override func magnify(with e: NSEvent) {
         guard let renderer else { return }
-        guard host?.tool != .crop else { return }   // locked, as above
+        if host?.tool == .crop {
+            if host?.cropVisit?.preview == true {
+                host?.scaleCrop(by: 1 + e.magnification)
+            }
+            return
+        }
         if let host, host.placementZoomed(by: Double(1 + e.magnification),
                                           at: unclampedNormalised(atView: local(e), renderer)) { return }
         renderer.viewport.zoom(by: 1 + e.magnification, about: local(e))
@@ -297,9 +314,10 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         guard let renderer, let host else { return }
         let p = local(e)
         if e.clickCount == 2 {
-            // Locked in the crop tool: the view is fitted to the whole
-            // photograph and the user cannot move it.
-            guard host.tool != .crop else { return }
+            if host.tool == .crop {
+                renderer.toggleCropDetail(at: p)
+                return
+            }
             renderer.viewport.toggleHundred(about: p)
             host.viewportChanged()
             scheduleDraw()
@@ -327,7 +345,12 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
             // leaves the picture level at `θ + λ` — with the points put
             // through S first this would be `θ + (λ + θ)` and the straighten
             // would overshoot by twice the angle it started from.
-            if e.modifierFlags.contains(.command) {
+            guard size.width > 0, size.height > 0 else { return }
+            if let visit = host.cropVisit, visit.preview || (visit.locked && visit.mode == .frame) {
+                cropDrag = .under(p, g, v)
+                return
+            }
+            if e.modifierFlags.contains(.command) || (host.cropVisit?.mode ?? .frame) != .frame {
                 let from = editPoint(atView: p, v)
                 cropDrag = .straighten(from: from, origin: g)
                 let s = g.sourcePoint(forEdit: from, pivot: host.cropPivot, imageSize: size)
@@ -469,6 +492,10 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         if let drag = cropDrag, host.tool == .crop {
             let size = host.sourceImageSize
             switch drag {
+            case .under(let start, let origin, let v):
+                let from = origin.sourcePoint(forEdit: editPoint(atView: start, v), pivot: host.cropPivot, imageSize: size)
+                let to = origin.sourcePoint(forEdit: editPoint(atView: p, v), pivot: host.cropPivot, imageSize: size)
+                host.geometryChanged(origin.moved(by: CGSize(width: from.x - to.x, height: from.y - to.y), in: size))
             case .handle(.body, let origin, let grab):
                 // Unclamped: `moved` clamps the crop's centre per axis, which
                 // is exact at any angle; clamping the pointer as well would be
@@ -488,7 +515,8 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
                 // axis-aligned to the frame instead; zeroing it now would
                 // spin the picture under the rectangle the user just drew.
                 let to = editPoint(atView: p, renderer.viewport)
-                let w = abs(to.x - from.x), h = abs(to.y - from.y)
+                let a = host.geometry.unorient(from), b = host.geometry.unorient(to)
+                let w = abs(b.x - a.x), h = abs(b.y - a.y)
                 guard w * size.width > Geometry.minSide, h * size.height > Geometry.minSide else { return }
                 let centre = CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
                 let s = host.geometry.sourcePoint(forEdit: centre, pivot: host.cropPivot, imageSize: size)
@@ -496,7 +524,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
                 // spaces one unit of x is one width of the source.
                 host.geometryChanged(host.geometry.redrawn(
                     as: CropRect(x: s.x - w / 2, y: s.y - h / 2, width: w, height: h),
-                    in: size, anchor: anchorFor(from: from, to: to)))
+                    in: size, anchor: anchorFor(from: a, to: b)))
             case .rotate(let origin, let centre, let from):
                 // The picture follows the hand: a clockwise drag turns the
                 // photograph clockwise, which is a *smaller* angle (positive
@@ -506,7 +534,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
                 var delta = CanvasNSView.bearing(from: centre, to: p) - from
                 while delta > 180 { delta -= 360 }
                 while delta <= -180 { delta += 360 }
-                host.geometryChanged(origin.straightened(to: origin.angle - delta, in: size))
+                host.geometryChanged(origin.straightened(to: origin.angle - origin.handedness * delta, in: size))
             case .straighten(let from, _):
                 // The preview is stored in source space, like every other
                 // overlay line, and drawn back through E — so it sits under
@@ -548,8 +576,13 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
             // through S instead, the same sum would overshoot by θ: the drawn
             // line's slope in the photo is already `λ + θ`.
             let to = editPoint(atView: local(e), renderer.viewport)
-            if let deg = Geometry.straightenAngle(from: from, to: to, in: host.sourceImageSize) {
-                host.geometryChanged(origin.straightened(to: origin.angle + deg, in: host.sourceImageSize))
+            let size = host.sourceImageSize
+            let guides = host.cropVisit?.mode == .guides
+            host.finishCropLine(StraightenLine(
+                from: origin.sourcePoint(forEdit: from, pivot: host.cropPivot, imageSize: size),
+                to: origin.sourcePoint(forEdit: to, pivot: host.cropPivot, imageSize: size)))
+            if !guides, let deg = Geometry.straightenAngle(from: from, to: to, in: origin.editSize(size)) {
+                host.geometryChanged(origin.straightened(to: origin.angle + origin.handedness * deg, in: size))
             }
         }
         cropDrag = nil
@@ -586,6 +619,10 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
     /// it turns the photograph, and ⌥ draws a new rectangle anywhere.
     private func cropCursor(at p: CGPoint) -> NSCursor {
         guard let renderer, let host else { return .arrow }
+        if let visit = host.cropVisit {
+            if visit.mode != .frame { return .crosshair }
+            if visit.preview || visit.locked { return .openHand }
+        }
         if NSEvent.modifierFlags.contains(.option) { return .crosshair }
         let n = sourcePoint(atView: p, renderer, host)
         let tolerance = CanvasNSView.handleGrab / max(renderer.viewport.scale, 1e-6)
@@ -691,6 +728,12 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
 
     override func keyDown(with e: NSEvent) {
         guard let renderer, let host else { return }
+        if host.tool == .crop, (123...126).contains(e.keyCode) {
+            let n = e.modifierFlags.contains(.shift) ? 10 : 1
+            host.nudgeCrop(dx: e.keyCode == 123 ? -n : e.keyCode == 124 ? n : 0,
+                           dy: e.keyCode == 126 ? -n : e.keyCode == 125 ? n : 0)
+            return
+        }
         switch e.keyCode {
         case 49: host.toggledOriginal(true)                              // space
         case 123: host.stepFrame(-1)                                     // ←

@@ -99,7 +99,8 @@ struct DevelopPresetsSection: View {
             .padding(.top, 14).padding(.bottom, 12)
 
             if let active = session.developPresets.first(where: { $0.id == session.activeDevelopPresetID }) {
-                let saved = active.applied(to: session.sidecar, perspectiveAllowed: session.canCorrectPerspective)
+                let saved = active.applied(to: session.sidecar, perspectiveAllowed: session.canCorrectPerspective,
+                                           rawAllowed: session.canApplyRAW)
                 let modified = saved.params != session.params || saved.adjustments != session.adjustments
                     || saved.decode != session.sidecar.decode || saved.paperBorder != session.sidecar.paperBorder
                 VStack(spacing: 0) {
@@ -329,7 +330,8 @@ struct DevelopPresetsSection: View {
                 if result == nil {
                     let engine = client ?? EngineClient(device: device)
                     client = engine
-                    let input = preset.previewInput(for: job.target, perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
+                    let input = preset.previewInput(for: job.target, perspectiveAllowed: !HalfFramePair.isPair(url),
+                                                    rawAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
                     if let card = try await worker.render(input, target: job.target, session: session, url: url, client: engine) {
                         try Task.checkCancellation()
                         result = NSImage(cgImage: card, size: .zero)
@@ -504,8 +506,8 @@ final class PresetPreviewCache {
     }
 
     static func key(for preset: DevelopPreset, target: Sidecar, url: URL) -> String {
-        let applied = preset.previewInput(for: target,
-            perspectiveAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
+        let applied = preset.previewInput(for: target, perspectiveAllowed: !HalfFramePair.isPair(url),
+            rawAllowed: ImageDecoder.rawExtensions.contains(url.pathExtension.lowercased()))
         // Keep file state and render inputs; library names, stars and categories do not change pixels.
         var look = Sidecar()
         look.params = applied.params
@@ -537,7 +539,7 @@ private struct PresetScopeBadges: View {
     let items: Set<PresetItem>
 
     var body: some View {
-        let input = !items.isDisjoint(with: Set(ParametersTab.preDev.presetItems)
+        let input = !items.isDisjoint(with: Set(ParametersTab.preDev.presetItems + ParametersTab.crop.presetItems)
             .subtracting(PresetSection.filmFormat.items).subtracting([.mode]))
         let effects = !items.isDisjoint(with: ParametersTab.effects.presetItems)
         if items.contains(.mode) || input || effects {
@@ -819,7 +821,7 @@ extension DevelopPreset {
 
     // Thumbnail previews isolate the saved look. Applying the preset to
     // the canvas still merges only the selected fields into the live edit.
-    func previewInput(for target: Sidecar, perspectiveAllowed: Bool = true) -> Sidecar {
+    func previewInput(for target: Sidecar, perspectiveAllowed: Bool = true, rawAllowed: Bool? = nil) -> Sidecar {
         var base = Sidecar.newPhoto
         base.geometry = target.geometry
         base.heldCrop = target.heldCrop
@@ -831,7 +833,7 @@ extension DevelopPreset {
         base.params.filmEdge.frameSeed = target.params.filmEdge.frameSeed
         base.params.filmEdge.gateSeed = target.params.filmEdge.gateSeed
         base.params.filmEdge.frameNumber = target.params.filmEdge.frameNumber
-        return applied(to: base, perspectiveAllowed: perspectiveAllowed)
+        return applied(to: base, perspectiveAllowed: perspectiveAllowed, rawAllowed: rawAllowed)
     }
 
     @MainActor static func previewSettings(_ applied: Sidecar, target: Sidecar, size: CGSize,
